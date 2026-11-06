@@ -15,9 +15,12 @@ from .device_interface import (DeviceInterface, Target, Motor, ServoConfig, Step
                                BoardTimeSync, BoardCapabilities, DigitalPulseStatus,
                                PelletBootChain, PelletBootChainReport,
                                SyncClapObservation, SyncBarcodeReport,
+                               IoDigitalState, IoAnalogBlock, IoAnalogStopped, IoPulseStatus,
+                               IoCommandResult, IoModuleState,
                                Tone, AnalogOutput, AnalogOutputs, PressureReading,
                                ColorLed, StepperStatus, StepperFault, ServoStatus, Status,
                                CAPABILITY_STEPPER_MOTION_SAFETY)
+from .io_module import IoModule, IoModuleBank, is_io_module_address
 from .emulation_interface import EmulationInterface
 from .can_device import CanDevice, HAVE_CAN_DEVICE, sequence_stepper_targets
 from .can_failure import CanFailure, CanFailureKind

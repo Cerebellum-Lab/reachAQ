@@ -81,6 +81,24 @@ class SystemStatusMessageKind(IntEnum):
     PELLET_BOOT_CHAIN = 314
     """A pellet 2.4.0 BOOT_CHAIN report as a device.PelletBootChainReport (stage 0, MCUboot, running build)."""
 
+    IO_DIGITAL_STATE = 315
+    """An IO module's GPIO_READ as an IoDigitalState: every digital input and TTL output level."""
+
+    IO_ANALOG_BLOCK = 316
+    """An IO module's ANALOG_BLOCK as an IoAnalogBlock: raw ADC counts, two scans per block."""
+
+    IO_ANALOG_STOPPED = 317
+    """An IO module's analog stream stopped, as an IoAnalogStopped (by its flag, or by silence)."""
+
+    IO_PULSE_STATUS = 318
+    """A TTL pulse phase on an IO module, as an IoPulseStatus."""
+
+    IO_COMMAND_RESULT = 319
+    """How a command to an IO module ended (accepted, refused, or unconfirmed), as an IoCommandResult."""
+
+    IO_MODULE_STATE = 320
+    """An IO module's state as the host knows it, as an IoModuleState."""
+
     COLOR_LED = 403
     """Message is the original ColorLed message"""
 

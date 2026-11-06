@@ -57,7 +57,14 @@ from .device_interface import (
     SyncClapObservation,
     DigitalPulseStatus,
     PressureReading,
+    IoDigitalState,
+    IoAnalogBlock,
+    IoAnalogStopped,
+    IoPulseStatus,
+    IoCommandResult,
+    IoModuleState,
 )
+from .io_module import IoModuleBank
 
 
 logger = get_verbose_logger(__name__)
@@ -363,7 +370,9 @@ class CanDevice(Device):
                  failure_callback: Optional[Callable[[CanFailure], None]] = None,
                  operation_callback: Optional[Callable[..., None]] = None,
                  estop_callback: Optional[Callable[[str, Tuple[Motor, ...], bool], None]] = None,
-                 hold_until_release: bool = False):
+                 hold_until_release: bool = False,
+                 io_module_enabled: bool = False,
+                 io_module_max_on_cap_s: float = 10.0):
         """
         Initialize the CANbus device interface.
 
@@ -378,10 +387,14 @@ class CanDevice(Device):
             hold_until_release: After a stop, refuse motion here until release_estop, on every
                 firmware (only 2.3.1's ESTOP latches on the board). False: only what was
                 accepted before the stop is refused.
+            io_module_enabled: Read the IO modules (board type 2) on the bus. SocketCAN only.
+            io_module_max_on_cap_s: The longest a power output may be left on, in seconds.
         """
         self._can_transport_configuration = can_transport or CanTransportConfiguration.from_environment()
         self._required_targets = tuple(required_targets or (Target.PELLET_DEVICE,))
         self._interface: Union[CanInterface, EmulationInterface] = self._make_device_interface(force_emulation)
+        if io_module_enabled:
+            self._enable_io_modules(io_module_max_on_cap_s)
 
         super().__init__(self._interface, api)
 
@@ -507,6 +520,21 @@ class CanDevice(Device):
 
     def is_motor_required(self, motor: Motor) -> bool:
         return self.is_target_required(target_of_motor(motor))
+
+    @property
+    def io_modules(self) -> Optional[IoModuleBank]:
+        """The IO modules on the bus, or None when they are not enabled or not possible."""
+        return getattr(self._interface, "io_modules", None)
+
+    def _enable_io_modules(self, max_on_cap_s: float) -> None:
+        interface = self._interface
+        if (isinstance(interface, CanInterface)
+                and self._can_transport_configuration.kind == CanTransportKind.SOCKETCAN):
+            interface.enable_io_modules(max_on_cap_s=max_on_cap_s)
+        else:
+            logger.warning(
+                "IO modules are enabled, but they need the SocketCAN transport (this is %s): "
+                "they will not be used", self._can_transport_configuration.kind.value)
 
     def _make_device_interface(self, force_emulation: bool) -> Union[CanInterface, EmulationInterface]:
         transport = self._can_transport_configuration
@@ -805,6 +833,24 @@ class CanDevice(Device):
             ),
             SyncBarcodeReport: lambda message: self._api.send_message(
                 SystemStatusMessageKind.SYNC_BARCODE_REPORT, message,
+            ),
+            IoDigitalState: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_DIGITAL_STATE, message,
+            ),
+            IoAnalogBlock: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_ANALOG_BLOCK, message,
+            ),
+            IoAnalogStopped: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_ANALOG_STOPPED, message,
+            ),
+            IoPulseStatus: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_PULSE_STATUS, message,
+            ),
+            IoCommandResult: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_COMMAND_RESULT, message,
+            ),
+            IoModuleState: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_MODULE_STATE, message,
             ),
 
             StepperFault: self._handle_stepper_fault,

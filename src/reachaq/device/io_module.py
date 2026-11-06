@@ -1,0 +1,178 @@
+"""IO modules on the CAN bus: one object per board, and the entry point for their frames.
+
+An IO module (board type 2, addresses 8-11) speaks the pellet's message types, so the pellet's
+handlers cannot read its frames: an ACK matches by uuid alone, capabilities and pulse status
+resolve their target through the pellet address. ``CanInterface`` hands every IO-address frame
+to ``IoModuleBank.translate`` instead, which keeps what the board says to that board and
+returns at most one Source per frame.
+
+What a frame cannot return one-to-one (a status inferred from a later frame, a stop found by
+silence) goes to the board's ``outbox``, and the supervisor posts it.
+"""
+
+from __future__ import annotations
+
+import collections
+import threading
+from typing import Callable, Deque, Dict, List, Optional, Tuple
+
+from .device_interface import (IoAnalogBlock, IoAnalogStopped, IoDigitalState, IoPulseStatus,
+                               Source)
+from .io_module_protocol import (IO_MODULE_BOARD_TYPE, NUCLEO_H1_CHANNEL_MAP, IoChannelMap,
+                                 decode_analog_flags)
+from .socketcan_jerrycan import JerryCANCmdType, JerryCANMsg
+
+#: Bit 0 of the timing trailer's flags: the board merged several changes into this message.
+_TIMING_FLAG_COALESCED = 0x01
+
+#: ``GPIO_PULSE_STATUS.phase`` (``JERRYCAN_GPIO_PULSE_PHASE``). The SocketCAN decoder leaves it
+#: a plain int.
+_PULSE_PHASES = {0: "rejected", 1: "asserted", 2: "completed"}
+
+
+def is_io_module_address(address: int) -> bool:
+    """True for the addresses of IO modules: board type 2, bits 2-3 of the 5-bit address."""
+    return (int(address) >> 2) & 0x3 == IO_MODULE_BOARD_TYPE
+
+
+class IoModule:
+    """What the host knows of one IO module from the frames it has sent.
+
+    Written by the CAN reader thread and read by others: each field is one assignment, and
+    ``outbox`` is a deque.
+    """
+
+    def __init__(self, address: int):
+        self.address = address
+        self.boot_id: Optional[int] = None
+        self.capabilities: Optional[int] = None
+        self.wire_schema_version: Optional[int] = None
+        #: Host time (``perf_counter`` seconds) the last frame carrying the board's timing
+        #: arrived. The host's own frames are looped back to the reader without it, so they
+        #: are no sign that the board is there.
+        self.last_frame_host_perf: Optional[float] = None
+        #: Board time (us) of that frame.
+        self.last_board_us: Optional[int] = None
+        #: Set when the board has answered a heartbeat of ours. A heartbeat frame without the
+        #: board's timing is our own, looped back, and does not count.
+        self.echo_seen = threading.Event()
+        self.last_echo_board_us: Optional[int] = None
+        #: Sources a frame could not return, for the supervisor to post.
+        self.outbox: Deque[Source] = collections.deque()
+
+    def note_frame(self, message: JerryCANMsg, host_perf: float) -> None:
+        """Record what every frame from this board says of the board, before its type is read."""
+        if not message.board_timing_valid:
+            return
+        timing = message.timing
+        self.last_frame_host_perf = host_perf
+        self.boot_id = int(timing.boot_id)
+        self.last_board_us = int(timing.board_time_us)
+
+    def note_echo(self, board_us: int) -> None:
+        self.last_echo_board_us = board_us
+        self.echo_seen.set()
+
+    def drain_outbox(self) -> List[Source]:
+        """Take everything in the outbox, oldest first. Safe against a concurrent append."""
+        drained = []
+        while True:
+            try:
+                drained.append(self.outbox.popleft())
+            except IndexError:
+                return drained
+
+
+class IoModuleBank:
+    """The IO modules on one bus, and the one place their frames are read."""
+
+    def __init__(self, jc, channel_map: IoChannelMap = NUCLEO_H1_CHANNEL_MAP, max_on_cap_s: float = 10.0):
+        # Nothing is sent in this class yet; the control path will use these.
+        self.jc = jc
+        self.channel_map = channel_map
+        self.max_on_cap_s = max_on_cap_s
+        self._boards: Dict[int, IoModule] = {}
+        self._boards_lock = threading.Lock()
+        self._handlers: Dict[int, Callable[[IoModule, JerryCANMsg], Optional[Source]]] = {
+            JerryCANCmdType.GPIO_READ: self._digital_state,
+            JerryCANCmdType.ANALOG_BLOCK: self._analog_block,
+            JerryCANCmdType.GPIO_PULSE_STATUS: self._pulse_status,
+            JerryCANCmdType.ACKNOWLEDGE: self._acknowledge,
+            JerryCANCmdType.HEARTBEAT: self._heartbeat,
+            JerryCANCmdType.CAPABILITIES_RESPONSE: self._capabilities,
+        }
+
+    def board(self, address: int) -> IoModule:
+        """The module at ``address``, made on first use."""
+        if not is_io_module_address(address):
+            raise ValueError(f"address {address} is not an IO module's")
+        board = self._boards.get(address)
+        if board is None:  # once per module; every later frame skips the lock
+            with self._boards_lock:
+                board = self._boards.setdefault(address, IoModule(address))
+        return board
+
+    def boards(self) -> Tuple[IoModule, ...]:
+        """The modules seen or asked for so far, by address."""
+        with self._boards_lock:
+            return tuple(self._boards[address] for address in sorted(self._boards))
+
+    def translate(self, message: JerryCANMsg) -> Optional[Source]:
+        """Read one frame from an IO module. Returns its Source, or None when it is consumed or ignored."""
+        board = self.board(int(message.dst_id))
+        board.note_frame(message, message.index / 1e9)
+        handler = self._handlers.get(message.type)
+        return None if handler is None else handler(board, message)
+
+    @staticmethod
+    def _digital_state(board: IoModule, message: JerryCANMsg) -> IoDigitalState:
+        coalesced = message.board_timing_valid and bool(message.timing.flags & _TIMING_FLAG_COALESCED)
+        return IoDigitalState(
+            board_address=board.address, state=int(message.gpio_read.state), coalesced=coalesced,
+        )
+
+    @staticmethod
+    def _analog_block(board: IoModule, message: JerryCANMsg) -> Source:
+        block = message.analog_block
+        flags = decode_analog_flags(block.flags)
+        if flags.stopped:
+            # The board's last frame of a stream: no samples, only why it stopped.
+            return IoAnalogStopped(
+                board_address=board.address, reason_code=flags.reason_code, reason=flags.reason,
+                detected_by="flag",
+            )
+        return IoAnalogBlock(
+            board_address=board.address, instance=int(block.instance),
+            channel_count=int(block.channel_count), scan_count=int(block.scan_count),
+            scan_period_us=int(block.scan_period_us), samples=tuple(block.samples),
+        )
+
+    def _pulse_status(self, board: IoModule, message: JerryCANMsg) -> IoPulseStatus:
+        status = message.gpio_pulse_status
+        phase = int(status.phase)
+        return IoPulseStatus(
+            board_address=board.address, gpio_idx=int(status.gpio_idx),
+            channel=self.channel_map.channel_of_index(int(status.gpio_idx)),
+            uuid=int(message.uuid), duration_us=int(status.duration_us),
+            phase=_PULSE_PHASES.get(phase, f"unknown_{phase}"), error=int(status.error),
+        )
+
+    @staticmethod
+    def _acknowledge(board: IoModule, message: JerryCANMsg) -> None:
+        # Not an Acknowledge: the pellet's matches by uuid alone, and the IO module's belong to
+        # its own requests.
+        return None
+
+    @staticmethod
+    def _heartbeat(board: IoModule, message: JerryCANMsg) -> None:
+        if message.board_timing_valid:
+            board.note_echo(int(message.timing.board_time_us))
+        return None
+
+    @staticmethod
+    def _capabilities(board: IoModule, message: JerryCANMsg) -> None:
+        response = message.capabilities_response
+        board.capabilities = int(response.capabilities)
+        board.wire_schema_version = int(response.wire_schema_version)
+        board.boot_id = int(response.boot_id)
+        return None

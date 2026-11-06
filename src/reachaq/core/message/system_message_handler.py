@@ -57,6 +57,12 @@ class SystemMessageHandler(MessageHandler):
             SystemStatusMessageKind.SYNC_BARCODE_REPORT,
             SystemStatusMessageKind.PELLET_STEPPER_FAULT,
             SystemStatusMessageKind.PELLET_BOOT_CHAIN,
+            SystemStatusMessageKind.IO_DIGITAL_STATE,
+            SystemStatusMessageKind.IO_ANALOG_BLOCK,
+            SystemStatusMessageKind.IO_ANALOG_STOPPED,
+            SystemStatusMessageKind.IO_PULSE_STATUS,
+            SystemStatusMessageKind.IO_COMMAND_RESULT,
+            SystemStatusMessageKind.IO_MODULE_STATE,
         }:
             # The decoded-message event carries this timestamp-sensitive state to
             # acquisition consumers.  It has no legacy UI property of its own.

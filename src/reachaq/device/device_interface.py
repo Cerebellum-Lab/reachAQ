@@ -330,6 +330,101 @@ class SyncBarcodeReport(Source):
     tick: int = 0
 
 
+# IO module Sources. They carry no `target`: the pellet is the only Target, and an IO module
+# is named by its CAN `board_address` (8-11) instead.
+
+@dataclass
+class IoDigitalState(Source):
+    """Every readable pin of an IO module: bit n of `state` is GPIO index n.
+
+    OBSERVED when a digital input changed, SAMPLED for the 100 ms periodic read. `coalesced` is
+    the board's flag that it merged several changes into this one under its message rate cap.
+    """
+    board_address: int = 0
+    state: int = 0
+    coalesced: bool = False
+
+
+@dataclass
+class IoAnalogBlock(Source):
+    """Raw 12-bit ADC counts from an IO module, `scan_count` scans of `channel_count` channels.
+
+    `samples` is scan-major: scan 0 channels 0..n-1, then scan 1. Its board time (SAMPLED) is
+    the first scan's trigger; the next scan is `scan_period_us` later.
+    """
+    board_address: int = 0
+    instance: int = 0
+    channel_count: int = 0
+    scan_count: int = 0
+    scan_period_us: int = 0
+    samples: Tuple[int, ...] = ()
+
+
+@dataclass
+class IoAnalogStopped(Source):
+    """An IO module's analog stream stopped, and does not restart until the board resets.
+
+    `detected_by` is "flag" when the board said so in its last ANALOG_BLOCK (and gave the
+    reason), or "silence" when the host found the blocks gone.
+    """
+    board_address: int = 0
+    reason_code: int = 0
+    reason: str = ""
+    detected_by: str = ""
+
+
+@dataclass
+class IoPulseStatus(Source):
+    """One phase of a TTL pulse on an IO module: "rejected", "asserted" or "completed".
+
+    `channel` is the operator's name for the output, None for a pin that is no digital input
+    or TTL output. A pulse is matched by (`uuid`, `gpio_idx`), never by arrival order.
+    """
+    board_address: int = 0
+    gpio_idx: int = 0
+    channel: Optional[str] = None
+    uuid: int = 0
+    duration_us: int = 0
+    phase: str = ""
+    error: int = 0
+
+
+@dataclass
+class IoCommandResult(Source):
+    """How a command to an IO module ended: `outcome`, and `refusal` when it did not take effect.
+
+    `error` is the board's return code (negative for a refusal), `request` what was asked.
+    """
+    board_address: int = 0
+    command: str = ""
+    channel: Optional[str] = None
+    uuid: int = 0
+    outcome: str = ""
+    error: int = 0
+    refusal: Optional[str] = None
+    request: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclass
+class IoModuleState(Source):
+    """An IO module as the host knows it: what it reported, and what the host allows it."""
+    board_address: int = 0
+    boot_id: Optional[int] = None
+    capabilities: Optional[int] = None
+    wire_schema_version: Optional[int] = None
+    commands_allowed: bool = False
+    heartbeat_active: bool = False
+    #: The duty last accepted for each power output, in permyriad.
+    duties: Tuple[int, ...] = (0, 0, 0, 0)
+    period_us: Optional[int] = None
+    estop_latched: bool = False
+    board_fault: bool = False
+    analog_state: str = "waiting"
+    analog_stop_reason: Optional[str] = None
+    silent: bool = False
+    detail: str = ""
+
+
 @dataclass
 class DigitalPulseStatus(Source):
     # None when the board reported a line that is not a stimulus output.

@@ -44,7 +44,7 @@ else:
 
 from reachaq.core import get_perf_now, Offset3DTuple
 from reachaq.core.logging import get_verbose_logger
-from .can_transport import CanTransportConfiguration
+from .can_transport import CanTransportConfiguration, CanTransportKind
 from .can_ownership import CanChannelOwnership, CanChannelInUseError
 from .device_interface import (
     DeviceInterface,
@@ -77,6 +77,8 @@ from .device_interface import (
     CAPABILITY_STEPPER_MOTION_SAFETY,
 )
 from .board_clock import BoardClockModel, BoardSequenceTracker
+from .io_module import IoModuleBank, is_io_module_address
+from .io_module_protocol import NUCLEO_H1_CHANNEL_MAP, IoChannelMap
 from .stepper_motor import mm_to_turns, turns_to_mm
 from .socketcan_jerrycan import SocketCanJerryCAN
 from . import socketcan_jerrycan
@@ -450,6 +452,10 @@ class CanInterface(DeviceInterface):
         # None until the board has answered (firmware 2.2.0 and older never does).
         self._board_capabilities: Optional[int] = None
         self._foreign_board_addresses = set()
+        # None until enable_io_modules(). Until then the IO modules' frames are foreign
+        # traffic, as for any board without a driver; after it, their own bank reads them.
+        self._io_modules: Optional[IoModuleBank] = None
+        self._io_translate_failures = set()
         # One clock and one sequence per board address: a second board's
         # trailer is not a reboot of the first.
         self._board_clocks: Dict[int, BoardClockModel] = {}
@@ -552,6 +558,25 @@ class CanInterface(DeviceInterface):
             )
             if kind is not None
         )
+        # What an IO module's frame still gets from the handlers above when IO modules are
+        # enabled; every other type is read by the IO bank. Later tasks add to it.
+        self._io_passthrough_types = frozenset(self._any_board_types)
+
+    def enable_io_modules(self, channel_map: IoChannelMap = NUCLEO_H1_CHANNEL_MAP,
+                          max_on_cap_s: float = 10.0) -> IoModuleBank:
+        """Read the IO modules' frames (board type 2) instead of ignoring them.
+
+        SocketCAN only. Replaces any bank enabled before.
+        """
+        if self._can_transport.kind != CanTransportKind.SOCKETCAN:
+            raise ValueError("IO modules need the SocketCAN transport")
+        self._io_modules = IoModuleBank(self._jc, channel_map, max_on_cap_s)
+        return self._io_modules
+
+    @property
+    def io_modules(self) -> Optional[IoModuleBank]:
+        """The IO module bank, or None while IO modules are not enabled."""
+        return self._io_modules
 
     def __allow_fake_status_time(self, motor):
         if _debug_path_fake_status_timeout.exists():
@@ -1789,7 +1814,10 @@ class CanInterface(DeviceInterface):
         sequence_status = self._observe_board_sequence(message)
         if _is_pellet_by_addr(message.dst_id):
             self._check_pellet_identity(message, sequence_status)
-        if not _is_pellet_by_addr(message.dst_id) and message.type not in self._any_board_types:
+        if self._io_modules is not None and is_io_module_address(message.dst_id):
+            if message.type not in self._io_passthrough_types:
+                return self._translate_io(message, sequence_status)
+        elif not _is_pellet_by_addr(message.dst_id) and message.type not in self._any_board_types:
             self._ignore_foreign_board(message.dst_id)
             return None
         handler = self._handlers.get(message.type, None)
@@ -1798,11 +1826,7 @@ class CanInterface(DeviceInterface):
             return None
         res = handler(message)
         if res is not None:
-            if not isinstance(res, Source):
-                raise TypeError(f"CAN decoder returned unsupported value: {type(res)}")
-            res.timestamp_ns = self._get_timestamp_ns(message)
-            res.index = self._get_index(message)
-            self._apply_board_timing(res, message, sequence_status)
+            self._stamp_source(res, message, sequence_status)
         return res
 
     def _refuse_backend_without_stop(self, capabilities: int) -> None:
@@ -1845,6 +1869,36 @@ class CanInterface(DeviceInterface):
                 request()
             except Exception as error:
                 logger.warning("Could not ask the pellet board again (%s): %s", request.__name__, error)
+
+    def _stamp_source(self, source: Any, message, sequence_status: dict) -> None:
+        if not isinstance(source, Source):
+            raise TypeError(f"CAN decoder returned unsupported value: {type(source)}")
+        source.timestamp_ns = self._get_timestamp_ns(message)
+        source.index = self._get_index(message)
+        self._apply_board_timing(source, message, sequence_status)
+
+    def _translate_io(self, message, sequence_status: dict) -> Optional[Any]:
+        """Read an IO module's frame with the IO bank.
+
+        An IO module streams hundreds of frames a second and is not the pellet: a frame the
+        bank cannot read must cost read() neither the rest of its batch nor a log line per
+        frame, so the first failure for each (address, type) is logged and the frame dropped.
+        """
+        try:
+            res = self._io_modules.translate(message)
+            if res is not None:
+                self._stamp_source(res, message, sequence_status)
+            return res
+        except Exception:
+            key = (int(message.dst_id), int(message.type))
+            if key not in self._io_translate_failures:
+                self._io_translate_failures.add(key)
+                logger.exception(
+                    "Dropping a %s frame from IO module %d that could not be read "
+                    "(logged once per address and type)",
+                    getattr(message.type, "name", message.type), message.dst_id,
+                )
+            return None
 
     def _ignore_foreign_board(self, address: int) -> None:
         """Skip traffic from a board this host has no driver for.
