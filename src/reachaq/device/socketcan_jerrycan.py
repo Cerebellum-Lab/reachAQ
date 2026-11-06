@@ -1195,11 +1195,11 @@ class SocketCanJerryCAN:
         )
         self._error_notice_log[description] = (now + _ERROR_NOTICE_LOG_PERIOD_S, 0)
 
-    def Heartbeat(self) -> int:
+    def Heartbeat(self, dst_id: int = 0x1F) -> int:
         msg = JerryCANMsg()
         msg.type = JerryCANCmdType.HEARTBEAT
         msg.heartbeat.rsvd = 0xFF
-        return self.SendMessage(msg, 0x1F)
+        return self.SendMessage(msg, dst_id)
 
     def EStop(self, enable: bool) -> int:
         msg = JerryCANMsg()
@@ -1381,4 +1381,11 @@ class SocketCanJerryCAN:
         msg.type = JerryCANCmdType.GPIO_PULSE
         msg.uuid = uuid
         msg.gpio_pulse = GPIOPulse(instance, gpio_idx, duration_us)
+        return self.SendMessage(msg, dst_id)
+
+    def PwmSet(self, dst_id: int, channel: int, duty_permyriad: int, period_us: int, uuid: int) -> int:
+        msg = JerryCANMsg()
+        msg.type = JerryCANCmdType.PWM_SET
+        msg.uuid = uuid
+        msg.pwm_set = PwmSet(channel, duty_permyriad, period_us)
         return self.SendMessage(msg, dst_id)
