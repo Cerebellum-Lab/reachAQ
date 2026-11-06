@@ -159,3 +159,162 @@ class FirmwareCompatibilityPolicy:
                 else "Exact firmware version is listed in the compatibility policy"
             ),
         )
+
+
+#: CAN addresses of the IO modules: board type 2, bits 2-3 of the 5-bit address. The policy
+#: refuses anything else before it looks at a mask.
+IO_MODULE_ADDRESSES = range(8, 12)
+
+
+def _capability_names(mask: int) -> Tuple[str, ...]:
+    return tuple(name for name, bit in CAPABILITY_BITS.items() if mask & bit)
+
+
+class IoModuleCompatibilityPolicy:
+    """The IO module's allowlist, apart from the pellet's.
+
+    The IO image has no MCUboot, so BOOTLOADER_COMMAND VERSION gets no answer and there is
+    no version to key on. A board is allowed when its node, its exact capability mask and
+    its wire schema all match one listed image. The mask is exact, not a minimum: a bit the
+    policy does not name (a ``custom_build`` image, say) fails it until the policy lists it.
+    """
+
+    def __init__(self, images: Tuple[dict, ...]):
+        self._images = tuple(images)
+
+    @classmethod
+    def load(cls, path=None):
+        path = Path(path) if path else (
+            Path(__file__).resolve().parents[4]
+            / "config/io-module-firmware-compatibility.yaml"
+        )
+        with path.open("r", encoding="utf-8") as stream:
+            record = yaml.safe_load(stream) or {}
+        if record.get("schema_version") != 1:
+            raise ValueError("Unsupported IO module firmware compatibility schema")
+        if record.get("board_type") != "io_module":
+            raise ValueError("IO module firmware policy must declare board_type io_module")
+        images = []
+        names = set()
+        for item in record.get("images") or ():
+            name = str(item.get("image", "")).strip()
+            if not name or name in names:
+                raise ValueError("IO module firmware policy images must be nonempty and unique")
+            names.add(name)
+            if item.get("version") is not None:
+                # evaluate() takes no version, so a listed one would be silently unenforced.
+                raise ValueError(
+                    f"IO module image {name} names a version; versions cannot be checked yet"
+                )
+            for key in (
+                "wire_schema_version", "timekeeper_node",
+                "timekeeper_capabilities", "listener_capabilities",
+            ):
+                if type(item.get(key)) is not int:
+                    raise ValueError(f"IO module image {name} needs an integer {key}")
+            if item["timekeeper_node"] not in IO_MODULE_ADDRESSES:
+                raise ValueError(
+                    f"IO module image {name} timekeeper_node is not an IO module address"
+                )
+            images.append(dict(item))
+        if not images:
+            raise ValueError("IO module firmware compatibility policy is empty")
+        return cls(images)
+
+    def evaluate(
+        self,
+        address: int,
+        capabilities: Optional[int],
+        wire_schema_version: Optional[int],
+    ) -> FirmwareCompatibility:
+        if address not in IO_MODULE_ADDRESSES:
+            return FirmwareCompatibility(
+                version="",
+                supported=False,
+                board_type="io_module",
+                reason=(
+                    f"Address {address} is not an IO module node "
+                    f"({IO_MODULE_ADDRESSES[0]}-{IO_MODULE_ADDRESSES[-1]})"
+                ),
+            )
+        if capabilities is None:
+            return FirmwareCompatibility(
+                version="",
+                supported=False,
+                board_type="io_module",
+                reason="The IO module has not answered the capabilities request",
+            )
+        if wire_schema_version is None:
+            return FirmwareCompatibility(
+                version="",
+                supported=False,
+                board_type="io_module",
+                reported_capabilities=_capability_names(int(capabilities)),
+                reason="The IO module has not reported a wire schema version",
+            )
+        # The first image that admits the board decides. When none does, the first image's
+        # refusal is the one reported: images are listed newest first, as the pellet's are.
+        first_refusal = None
+        for image in self._images:
+            result = self._evaluate_image(
+                image, address, int(capabilities), wire_schema_version,
+            )
+            if result.supported:
+                return result
+            first_refusal = first_refusal or result
+        return first_refusal
+
+    @staticmethod
+    def _evaluate_image(
+        image, address, capabilities, wire_schema_version,
+    ) -> FirmwareCompatibility:
+        is_timekeeper = address == image["timekeeper_node"]
+        expected = image[
+            "timekeeper_capabilities" if is_timekeeper else "listener_capabilities"
+        ]
+        reported = _capability_names(capabilities)
+        required = _capability_names(expected)
+        missing = tuple(name for name in required if name not in reported)
+        refusal = {
+            "version": "",
+            "supported": False,
+            "board_type": "io_module",
+            "wire_schema_version": wire_schema_version,
+            "reported_capabilities": reported,
+            "required_capabilities": required,
+            "missing_capabilities": missing,
+        }
+        if wire_schema_version != image["wire_schema_version"]:
+            return FirmwareCompatibility(
+                **refusal,
+                reason=(
+                    f"Wire schema {wire_schema_version} does not match qualified "
+                    f"schema {image['wire_schema_version']}"
+                ),
+            )
+        if capabilities != expected:
+            role = (
+                f"the timekeeper (node {address})" if is_timekeeper
+                else f"a node that only listens (node {address}; the timekeeper is node "
+                     f"{image['timekeeper_node']})"
+            )
+            lacks = expected & ~capabilities
+            extra = capabilities & ~expected
+            detail = (
+                (f"; lacks bits 0x{lacks:x}" if lacks else "")
+                + (f"; unexpected bits 0x{extra:x}" if extra else "")
+            )
+            return FirmwareCompatibility(
+                **refusal,
+                reason=(
+                    f"Capabilities 0x{capabilities:x} differ from the exact mask "
+                    f"0x{expected:x} for {role}{detail}"
+                ),
+            )
+        return FirmwareCompatibility(
+            **{**refusal, "supported": True},
+            qualification_status=str(image.get("qualification_status", "unknown")),
+            hardware_release=str(image.get("hardware_release", "")),
+            limitations=tuple(image.get("limitations", ())),
+            reason="Exact capability mask is listed in the compatibility policy",
+        )

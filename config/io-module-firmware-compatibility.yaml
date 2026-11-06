@@ -1,0 +1,13 @@
+schema_version: 1
+board_type: io_module
+images:
+  - image: h1-nucleo
+    version: null  # no MCUboot: BOOTLOADER_COMMAND VERSION gets no answer, so the mask is the identity
+    wire_schema_version: 1
+    timekeeper_node: 8
+    timekeeper_capabilities: 0x37
+    listener_capabilities: 0x17
+    hardware_release: feat/io-module-firmware d9d4a02 (unreleased)
+    qualification_status: hardware_pending
+    limitations:
+      - Nothing has run on a board yet; H1 Tasks 9-11 and this plan's Task 19 qualify it.

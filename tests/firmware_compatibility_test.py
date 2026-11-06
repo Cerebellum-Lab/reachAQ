@@ -1,5 +1,11 @@
 import threading
-from reachaq.app.model.firmware_compatibility import FirmwareCompatibilityPolicy
+from pathlib import Path
+
+import pytest
+
+from reachaq.app.model.firmware_compatibility import (
+    FirmwareCompatibilityPolicy, IoModuleCompatibilityPolicy,
+)
 
 
 def test_policy_accepts_exact_legacy_version_with_visible_fallback():
@@ -258,3 +264,177 @@ def test_bit_6_does_not_collide_with_the_bits_reserved_for_timing_and_io():
     assert CAPABILITY_BITS["stepper_motion_safety"] == 1 << 9
     assert not {1 << 7, 1 << 8} & set(CAPABILITY_BITS.values())
     assert len(set(CAPABILITY_BITS.values())) == len(CAPABILITY_BITS)
+# The IO module's allowlist. The image has no MCUboot, so BOOTLOADER_COMMAND VERSION gets
+# no answer and the policy keys on what the board does report: its node, the exact
+# capability mask and the wire schema. 0x37 and 0x17 are the firmware README's (section
+# Timekeeper): the timekeeper at node 8 reports 0x37, a node that only listens 0x17.
+
+CONFIG = Path(__file__).resolve().parents[1] / "config"
+IO_POLICY_FILE = CONFIG / "io-module-firmware-compatibility.yaml"
+PELLET_POLICY_FILE = CONFIG / "pellet-firmware-compatibility.yaml"
+
+SYNTHETIC_IO_POLICY = """
+schema_version: 1
+board_type: io_module
+images:
+  - image: {image}
+    version: null
+    wire_schema_version: {wire}
+    timekeeper_node: {timekeeper}
+    timekeeper_capabilities: {timekeeper_mask}
+    listener_capabilities: {listener_mask}
+    hardware_release: synthetic
+    qualification_status: test_only
+"""
+
+
+def _write_io_policy(tmp_path, **overrides):
+    values = dict(image="synthetic", wire=1, timekeeper=8,
+                  timekeeper_mask="0x77", listener_mask="0x07")
+    values.update(overrides)
+    path = tmp_path / "io-policy.yaml"
+    path.write_text(SYNTHETIC_IO_POLICY.format(**values), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("address,capabilities,allowed,reason_part", [
+    (8, 0x37, True, ""), (9, 0x17, True, ""), (11, 0x17, True, ""),
+    (8, 0x17, False, "timekeeper"), (9, 0x37, False, "timekeeper"),
+    (8, 0x37 | 1 << 11, False, "0x837"), (8, 0x37 | 1 << 6, False, "0x77"),
+    (8, 0x07, False, "0x7"), (8, None, False, "not answered")])
+def test_io_policy_is_an_exact_mask(address, capabilities, allowed, reason_part):
+    result = IoModuleCompatibilityPolicy.load().evaluate(address, capabilities, 1)
+
+    assert result.commands_allowed is allowed
+    assert result.supported is allowed
+    assert result.board_type == "io_module"
+    assert reason_part in result.reason
+    if allowed:
+        assert result.missing_capabilities == ()
+        assert result.qualification_status == "hardware_pending"
+        assert result.hardware_release == "feat/io-module-firmware d9d4a02 (unreleased)"
+        assert result.limitations
+
+
+def test_io_policy_names_what_each_node_reports():
+    policy = IoModuleCompatibilityPolicy.load()
+
+    timekeeper = policy.evaluate(8, 0x37, 1)
+    listener = policy.evaluate(10, 0x17, 1)
+
+    assert timekeeper.reported_capabilities == (
+        "timing_trailer", "time_sync", "finite_stim3_pulse", "sync_listener", "timekeeper",
+    )
+    assert listener.reported_capabilities == (
+        "timing_trailer", "time_sync", "finite_stim3_pulse", "sync_listener",
+    )
+    assert timekeeper.wire_schema_version == listener.wire_schema_version == 1
+
+
+def test_io_policy_says_which_capabilities_the_node_lacks():
+    result = IoModuleCompatibilityPolicy.load().evaluate(8, 0x17, 1)
+
+    assert not result.commands_allowed
+    assert result.missing_capabilities == ("timekeeper",)
+
+
+@pytest.mark.parametrize("address", [0, 7, 12, 16])
+def test_io_policy_rejects_an_address_that_is_not_an_io_module(address):
+    result = IoModuleCompatibilityPolicy.load().evaluate(address, 0x17, 1)
+
+    assert not result.commands_allowed
+    assert result.board_type == "io_module"
+    assert "8-11" in result.reason
+
+
+def test_io_policy_rejects_another_wire_schema():
+    result = IoModuleCompatibilityPolicy.load().evaluate(8, 0x37, 2)
+
+    assert not result.commands_allowed
+    assert result.wire_schema_version == 2
+    assert "Wire schema 2" in result.reason
+
+
+def test_io_policy_rejects_a_board_that_reports_no_wire_schema():
+    """An exact allowlist cannot match a board that does not say which schema it speaks."""
+    result = IoModuleCompatibilityPolicy.load().evaluate(8, 0x37, None)
+
+    assert not result.commands_allowed
+    assert "wire schema" in result.reason.lower()
+
+
+def test_io_policy_loads_from_its_own_file_and_rejects_a_bad_schema(tmp_path):
+    policy = IoModuleCompatibilityPolicy.load(
+        _write_io_policy(tmp_path, timekeeper=9, timekeeper_mask="0x77", listener_mask="0x07"))
+
+    # The masks and the timekeeper node come from the file, not from the code.
+    assert policy.evaluate(9, 0x77, 1).commands_allowed
+    assert policy.evaluate(8, 0x07, 1).commands_allowed
+    assert not policy.evaluate(9, 0x37, 1).commands_allowed
+    assert not policy.evaluate(8, 0x77, 1).commands_allowed
+
+    bad = tmp_path / "bad-schema.yaml"
+    bad.write_text(
+        _write_io_policy(tmp_path).read_text(encoding="utf-8").replace(
+            "\nschema_version: 1", "\nschema_version: 2"), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema"):
+        IoModuleCompatibilityPolicy.load(bad)
+
+
+@pytest.mark.parametrize("edit", [
+    ("board_type: io_module", "board_type: pellet_module"),
+    ("images:", "images: []\nunused:"),
+    ("timekeeper_node: 8", "timekeeper_node: 7"),
+    ("timekeeper_node: 8", "timekeeper_node: 12"),
+    ("wire_schema_version: 1", "wire_schema_version: one"),
+    ("timekeeper_capabilities: 0x77", "timekeeper_capabilities: all"),
+    ("version: null", "version: 1.0.0"),
+])
+def test_io_policy_refuses_a_policy_it_cannot_enforce(tmp_path, edit):
+    path = _write_io_policy(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8").replace(*edit), encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        IoModuleCompatibilityPolicy.load(path)
+
+
+def test_io_policy_refuses_two_images_with_one_name(tmp_path):
+    path = _write_io_policy(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text + text.split("images:\n")[1], encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        IoModuleCompatibilityPolicy.load(path)
+
+
+def test_io_policy_allows_a_board_that_matches_any_listed_image(tmp_path):
+    path = _write_io_policy(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8") + """  - image: second
+    version: null
+    wire_schema_version: 1
+    timekeeper_node: 8
+    timekeeper_capabilities: 0x37
+    listener_capabilities: 0x17
+    hardware_release: second
+    qualification_status: test_only
+""", encoding="utf-8")
+    policy = IoModuleCompatibilityPolicy.load(path)
+
+    assert policy.evaluate(8, 0x77, 1).hardware_release == "synthetic"
+    assert policy.evaluate(8, 0x37, 1).hardware_release == "second"
+    assert not policy.evaluate(8, 0x17, 1).commands_allowed
+
+
+def test_pellet_policy_is_untouched():
+    """The IO module's file is separate: the pellet allowlist gains no entry from it."""
+    pellet = FirmwareCompatibilityPolicy.load()
+
+    for reported in ("h1-nucleo", "io_module", "", "0x37"):
+        result = pellet.evaluate(reported, wire_schema_version=1, capabilities=0x37)
+        assert not result.commands_allowed
+    assert "io_module" not in PELLET_POLICY_FILE.read_text(encoding="utf-8")
+    # Neither loader takes the other's file.
+    with pytest.raises(ValueError):
+        FirmwareCompatibilityPolicy.load(IO_POLICY_FILE)
+    with pytest.raises(ValueError):
+        IoModuleCompatibilityPolicy.load(PELLET_POLICY_FILE)
