@@ -119,3 +119,22 @@ def test_encode_pwm_set():
 
     assert can_id == _can_id(JerryCANCmdType.PWM_SET, IO_MODULE_ADDRESS)
     assert data == struct.pack("<BHI", 2, 2500, 1000) + b"\x5a"
+
+
+def _stopped_payload(flags):
+    # README d9d4a02: the one frame sent when the analog stream stops itself. 38 B payload with
+    # instance 0, channel_count 8, scan_count 0, scan_period_us 1000 and all 16 slots 0, then uuid
+    # and a TX_QUEUE trailer, padded by the board to DLC 64.
+    payload = struct.pack("<BBBBH16H", 0, 8, 0, flags, 1000, *([0] * 16))
+    return payload + b"\x00" + _trailer(JerryCANTimestampKind.TX_QUEUE) + bytes(5)
+
+
+def test_decode_stopped_analog_block_has_no_samples():
+    message = socketcan_jerrycan.decode_frame(
+        _can_id(JerryCANCmdType.ANALOG_BLOCK, IO_MODULE_ADDRESS), _stopped_payload(0x11),
+    )
+
+    block = message.analog_block
+    assert block.flags == 0x11 and block.samples == ()
+    assert (block.channel_count, block.scan_count, block.scan_period_us) == (8, 0, 1000)
+    assert message.timing.kind == JerryCANTimestampKind.TX_QUEUE
