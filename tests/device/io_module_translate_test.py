@@ -14,8 +14,8 @@ from io_module_fakes import io_frame
 
 from reachaq.core import SystemStatusMessageKind
 from reachaq.core.message.system_message_handler import SystemMessageHandler
-from reachaq.device import (BoardCapabilities, CanDevice, CanTransportConfiguration, DeviceApi,
-                                Heartbeat, SyncBarcodeReport, SyncClapObservation, Target)
+from reachaq.device import (BoardCapabilities, BoardTimeSync, CanDevice, CanTransportConfiguration,
+                                DeviceApi, Heartbeat, SyncBarcodeReport, SyncClapObservation, Target)
 from reachaq.device.can_interface import CanInterface
 from reachaq.device.device_interface import (IoAnalogBlock, IoAnalogStopped, IoCommandResult,
                                                  IoDigitalState, IoModuleState, IoPulseStatus)
@@ -294,6 +294,150 @@ def test_io_frame_counts_on_its_own_sequence_tracker():
 
     assert pellet_gaps == [0, 0, 0]
     assert io_gaps == [0, 1, 0]
+
+
+# --- clocking each module ---------------------------------------------------------------------
+
+class _FakeJc:
+    """The two requests the clock exchange sends, recorded."""
+
+    def __init__(self):
+        self.time_syncs = []
+        self.capabilities = []
+
+    def TimeSync(self, dst_id, request_id, host_send_perf_ns):
+        self.time_syncs.append((dst_id, request_id, host_send_perf_ns))
+        return 0
+
+    def RequestCapabilities(self, dst_id):
+        self.capabilities.append(dst_id)
+        return 0
+
+
+def _clocked_interface(pellet_address=2, **kwargs):
+    interface = _interface(**kwargs)
+    interface._jc = _FakeJc()
+    interface.pellet_address = pellet_address
+    return interface
+
+
+def _sync_response(request, address, *, receive_us=1_000_000, queue_us=1_000_200, rtt_ns=2_000_000,
+                   boot_id=0xB007):
+    """The answer to the request ``_FakeJc`` recorded, as the reader sees it ``rtt_ns`` later."""
+    _, request_id, host_send_ns = request
+    frame = io_frame(
+        JerryCANCmdType.TIME_SYNC_RESPONSE, struct.pack("<IQQ", request_id, receive_us, queue_us),
+        address=address, kind=JerryCANTimestampKind.TX_QUEUE, boot_id=boot_id, board_us=queue_us,
+    )
+    frame.index = host_send_ns + rtt_ns
+    return frame
+
+
+def test_io_time_sync_fits_its_own_clock_not_the_pellet():
+    interface = _clocked_interface()
+    assert interface.request_clock_sync() and interface.request_clock_sync(IO_MODULE)
+    pellet_request, io_request = interface._jc.time_syncs
+    interface._translate(_sync_response(pellet_request, 2, boot_id=7))
+    pellet_estimate = interface._board_clock(2).estimate
+
+    result = interface._translate(_sync_response(io_request, IO_MODULE))
+
+    assert isinstance(result, BoardTimeSync)
+    assert (result.board_address, result.target, result.request_id) == (IO_MODULE, None, io_request[1])
+    assert result.clock_model["boot_id"] == 0xB007
+    assert interface._board_clock(IO_MODULE).estimate.boot_id == 0xB007
+    # The pellet's estimate is the very object it was before the IO module answered.
+    assert interface._board_clock(2).estimate is pellet_estimate
+    # The IO board's own frames now land on host time through its own clock.
+    assert result.timestamp_method == "board_clock_affine"
+    assert result.board_clock_model_id == interface._board_clock(IO_MODULE).estimate.model_id
+    assert result.board_aligned_perf_time - io_request[2] / 1e9 == pytest.approx(0.0011, abs=1e-6)
+    reading = interface._translate(io_frame(
+        JerryCANCmdType.GPIO_READ, _gpio_read(0), kind=JerryCANTimestampKind.OBSERVED, board_us=1_500_100,
+    ))
+    assert reading.board_clock_model_id == result.board_clock_model_id
+    assert reading.board_aligned_perf_time - io_request[2] / 1e9 == pytest.approx(0.501, abs=1e-6)
+
+
+def test_pellet_time_sync_unchanged():
+    interface = _clocked_interface(pellet_address=2)
+
+    assert interface.request_clock_sync()
+    assert interface.request_clock_sync(2)
+    assert [request[0] for request in interface._jc.time_syncs] == [2, 2]
+    result = interface._translate(_sync_response(interface._jc.time_syncs[0], 2, boot_id=7))
+
+    assert isinstance(result, BoardTimeSync)
+    assert (result.target, result.board_address) == (Target.PELLET_DEVICE, 2)
+    assert result.clock_model["boot_id"] == 7
+    assert interface._board_clock(2).estimate is not None
+    assert interface._board_clock(IO_MODULE).estimate is None
+
+
+def test_clock_requests_need_an_address_to_ask():
+    interface = _clocked_interface()
+    interface._pellet_addr = None
+
+    assert not interface.request_clock_sync() and not interface.request_capabilities()
+    assert interface._jc.time_syncs == [] and interface._jc.capabilities == []
+    # An IO module is asked by its own address, whether or not the pellet has been found.
+    assert interface.request_clock_sync(IO_MODULE) and interface.request_capabilities(IO_MODULE)
+    assert [request[0] for request in interface._jc.time_syncs] == [IO_MODULE]
+    assert interface._jc.capabilities == [IO_MODULE]
+
+
+def test_capabilities_are_asked_of_the_pellet_unless_told_otherwise():
+    interface = _clocked_interface(pellet_address=2)
+
+    assert interface.request_capabilities() and interface.request_capabilities(9)
+    assert interface._jc.capabilities == [2, 9]
+
+
+def test_rejected_io_exchange_does_not_abort_read(caplog):
+    interface = _clocked_interface()
+    interface._is_open = True
+    assert interface.request_clock_sync(IO_MODULE)
+    # The board "sent" before it "received": the exchange is out of order and observe() refuses it.
+    bad = _sync_response(interface._jc.time_syncs[0], IO_MODULE, receive_us=2_000, queue_us=1_000)
+    batch = [bad, io_frame(JerryCANCmdType.HEARTBEAT, b"\xff", address=PELLET, kind=JerryCANTimestampKind.TX_QUEUE)]
+    interface._read_msgs = lambda max_count, collect_ms: list(batch)
+
+    with caplog.at_level(logging.WARNING):
+        result = interface.read(max_count=2)
+
+    assert [type(item) for item in result] == [BoardTimeSync, Heartbeat]
+    assert (result[0].board_address, result[0].clock_model) == (IO_MODULE, {})
+    assert result[0].timestamp_method == "host_receive_perf_time"
+    assert interface._board_clock(IO_MODULE).estimate is None
+    assert len([r for r in caplog.records if "Rejected board time-sync exchange" in r.getMessage()]) == 1
+
+
+def test_io_time_sync_frame_reaches_recorder_kind():
+    received = []
+    device = _socketcan_device(DeviceApi(message_callback=lambda k, m: received.append((k, m))),
+                               io_module_enabled=True)
+    interface = device.device_interface
+    interface._get_index = lambda item: item.index
+    interface._get_timestamp_ns = lambda item: item.timestamp_ns
+    interface._jc = _FakeJc()
+    assert interface.request_clock_sync(IO_MODULE)
+
+    device.notify_data([interface._translate(_sync_response(interface._jc.time_syncs[0], IO_MODULE))])
+
+    assert [kind for kind, _ in received] == [SystemStatusMessageKind.BOARD_TIME_SYNC]
+    assert (received[0][1].board_address, received[0][1].target) == (IO_MODULE, None)
+
+
+def test_io_disabled_time_sync_from_an_io_module_is_still_foreign(caplog):
+    interface = _clocked_interface(io=False)
+    assert interface.request_clock_sync(IO_MODULE)
+
+    with caplog.at_level(logging.WARNING):
+        result = interface._translate(_sync_response(interface._jc.time_syncs[0], IO_MODULE))
+
+    assert result is None
+    assert interface._board_clock(IO_MODULE).estimate is None
+    assert len([r for r in caplog.records if "no driver for that board" in r.getMessage()]) == 1
 
 
 # --- what a module remembers of its frames --------------------------------------------------

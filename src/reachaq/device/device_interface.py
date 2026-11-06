@@ -156,6 +156,8 @@ class BoardTimeSync(Source):
     request_receive_time_us: int = 0
     response_queue_time_us: int = 0
     clock_model: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    #: The board that answered. ``target`` names only the pellet, so an IO module has this alone.
+    board_address: Optional[int] = None
 
 
 @dataclass

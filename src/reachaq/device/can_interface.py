@@ -559,8 +559,13 @@ class CanInterface(DeviceInterface):
             if kind is not None
         )
         # What an IO module's frame still gets from the handlers above when IO modules are
-        # enabled; every other type is read by the IO bank. Later tasks add to it.
-        self._io_passthrough_types = frozenset(self._any_board_types)
+        # enabled; every other type is read by the IO bank. Later tasks add to it. A time-sync
+        # answer is here and not in _any_board_types: it fits the clock of the board that sent
+        # it, but with IO modules off it is foreign traffic like the rest.
+        self._io_passthrough_types = self._any_board_types.union(
+            kind for kind in (getattr(cmd_type, "TIME_SYNC_RESPONSE", None),)
+            if kind is not None
+        )
 
     def enable_io_modules(self, channel_map: IoChannelMap = NUCLEO_H1_CHANNEL_MAP,
                           max_on_cap_s: float = 10.0) -> IoModuleBank:
@@ -1759,11 +1764,14 @@ class CanInterface(DeviceInterface):
         uuid = CanInterface.next_uuid()
         return pulse(addr, 0, gpio_index, duration_us, uuid) == 0
 
-    def request_capabilities(self) -> bool:
+    def request_capabilities(self, address: Optional[int] = None) -> bool:
+        """Ask the board at ``address`` for its capabilities; the pellet when no address is given."""
         request = getattr(self._jc, "RequestCapabilities", None)
-        if request is None or self.pellet_address is None:
+        if address is None:
+            address = self.pellet_address
+        if request is None or address is None:
             return False
-        return request(self.pellet_address) == 0
+        return request(address) == 0
 
     def request_boot_chain(self) -> bool:
         """Ask the pellet board for its BOOT_CHAIN report (pellet 2.4.0; moves nothing).
@@ -1782,15 +1790,21 @@ class CanInterface(DeviceInterface):
             return False
         return self._jc.BootloaderCommand(self.pellet_address, boot_chain, uuid=CanInterface.next_uuid()) == 0
 
-    def request_clock_sync(self) -> bool:
+    def request_clock_sync(self, address: Optional[int] = None) -> bool:
+        """Send one time-sync request to the board at ``address``; the pellet when no address is given.
+
+        Request ids are unique across boards, so the answer finds its request whoever sends it.
+        """
         request = getattr(self._jc, "TimeSync", None)
-        if request is None or self.pellet_address is None:
+        if address is None:
+            address = self.pellet_address
+        if request is None or address is None:
             return False
         request_id = self._next_time_sync_request_id
         self._next_time_sync_request_id = (request_id + 1) & 0xFFFFFFFF
         host_send_ns = time.perf_counter_ns()
         self._time_sync_requests[request_id] = host_send_ns
-        if request(self.pellet_address, request_id, host_send_ns) != 0:
+        if request(address, request_id, host_send_ns) != 0:
             self._time_sync_requests.pop(request_id, None)
             return False
         while len(self._time_sync_requests) > 128:
@@ -1990,15 +2004,18 @@ class CanInterface(DeviceInterface):
             except ValueError as error:
                 # One bad exchange must not abort read(): open() and the
                 # 30 s resync both run through it.
-                logger.warning("Rejected board time-sync exchange %d: %s", request_id, error)
+                logger.warning("Rejected board time-sync exchange %d from board %d: %s",
+                               request_id, message.dst_id, error)
             else:
                 model = dataclasses.asdict(estimate)
+        # Only the pellet is a Target; an IO module is named by its address alone.
         return BoardTimeSync(
-            target=_addr2tgt(message.dst_id),
+            target=_addr2tgt(message.dst_id) if _is_pellet_by_addr(message.dst_id) else None,
             request_id=request_id,
             request_receive_time_us=int(response.request_receive_time_us),
             response_queue_time_us=int(response.response_queue_time_us),
             clock_model=model,
+            board_address=int(message.dst_id),
         )
 
     def _translate_capabilities(self, message) -> BoardCapabilities:
