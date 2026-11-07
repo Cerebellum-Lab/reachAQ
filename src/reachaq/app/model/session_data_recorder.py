@@ -434,7 +434,7 @@ class SessionDataRecorder:
         # The IO modules' channel names as plain data, from the hardware model at arm.
         self._io_channel_map = None
         # The IO modules' analog blocks are spooled to disk by a writer of their own, opened at
-        # arm when the model has modules. Read by the CAN thread without the lock: a reference.
+        # arm when the model has modules. Read by the message handler's thread without the lock: a reference.
         self._io_analog_spool: Optional[IoAnalogSpool] = None
         # The session's analog stops, oldest first, as dicts (see _record_io_analog_stop).
         self._io_analog_stops = []
@@ -698,7 +698,8 @@ class SessionDataRecorder:
         io_channel_map = self._io_channel_map_record()
         io_analog_resumptions = self._io_analog_monitor_resumptions()
         # Closed with the recorder's lock free: it waits for the spool's writer, which is
-        # writing to disk. Closing again answers the same, so a stop that is retried is safe.
+        # writing to disk. Closing again is safe, so a stop that is retried is: it answers with the same
+        # blocks kept, and with `late_blocks` (a count) as it has become.
         io_analog_snapshot = self._close_io_analog_spool()
         with self._locked_then_log() as failures:
             if not self._armed or self._project is None or self._start_perf is None:
@@ -1502,7 +1503,8 @@ class SessionDataRecorder:
     def _record_io_analog(self, data, perf_time, wall_time) -> None:
         """Hand an ANALOG_BLOCK to the analog spool, out of the device ring.
 
-        The blocks come 500 a second, on the CAN decode thread. The spool only
+        The blocks come 500 a second, on the MessageHandler thread, which delivers
+        the decoded messages and is not the CAN decode thread. The spool only
         queues, so this does no disk work, and the one lock it takes is the gap
         note's. Between sessions, and for a session with no IO modules, there is
         no spool and the block is dropped. What the sequence tracker saw is
@@ -1582,8 +1584,9 @@ class SessionDataRecorder:
         """End the analog spool, if one is open, and say what it kept.
 
         The spool stays where it is until the session is cleared, so a second call
-        answers the same. Call it with the recorder's lock free: it waits for the
-        spool's writer, which is writing to disk.
+        is safe and keeps the same blocks; only its `late_blocks` can differ, being
+        the blocks that came after the first call. Call it with the recorder's lock
+        free: the first call waits for the spool's writer, which is writing to disk.
         """
         spool = self._io_analog_spool
         return None if spool is None else spool.close()
@@ -3301,6 +3304,8 @@ class SessionDataRecorder:
         if snapshot is not None:
             diagnostics["rejectedBlocks"] = int(snapshot.rejected_blocks)
             diagnostics["overrunBlocks"] = int(snapshot.overrun_blocks)
+            # Counted, not warned of: Stop closes the spool on a thread of its own while the module
+            # streams every 2 ms, so a healthy session has some, and they are past its end.
             diagnostics["lateBlocks"] = int(snapshot.late_blocks)
             if snapshot.error:
                 failures.append(f"the analog spool failed: {snapshot.error}")
@@ -3312,10 +3317,6 @@ class SessionDataRecorder:
                 warnings.append(
                     f"{snapshot.overrun_blocks} analog block(s) were dropped because the disk "
                     "writer fell behind")
-            if snapshot.late_blocks:
-                warnings.append(
-                    f"{snapshot.late_blocks} analog block(s) arrived after the spool closed and "
-                    "were not recorded")
         if file_error:
             failures.append(f"io_analog.h5 could not be read back: {file_error}")
         elif not blocks and not (snapshot is not None and snapshot.error):

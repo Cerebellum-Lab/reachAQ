@@ -1561,25 +1561,39 @@ def _io_recorded_stops(context, warnings):
     From the analog source's `diagnostics.stops` in the stream manifest, which holds the stops
     the stream never came back from, and from the device ledger's IO_ANALOG_STOPPED rows, which
     hold those and the gaps found by silence. A stop in both is one. A manifest that cannot be
-    read costs the rule the first, which it says in `warnings`, and not its result.
+    read, or whose sources are not the shape the recorder writes them in, costs the rule the
+    first, which it says in `warnings`, and not its result.
     """
     found = {}
+    unread = []
     try:
         sources = context.json("streams/stream_manifest.json").get("enabledSources", ())
+        if not isinstance(sources, (list, tuple)):
+            unread.append("enabledSources is not a list")
+            sources = ()
     except (OSError, ValueError, AttributeError, TypeError) as error:
-        warnings.append(
-            f"streams/stream_manifest.json could not be read ({type(error).__name__}), so the analog "
-            "stops it holds are not known")
+        unread.append(type(error).__name__)
         sources = ()
     for source in sources:
         if not isinstance(source, dict) or source.get("kind") != "io_analog":
             continue
-        for stop in (source.get("diagnostics") or {}).get("stops") or ():
+        diagnostics = source.get("diagnostics")
+        stops = diagnostics.get("stops") if isinstance(diagnostics, dict) else None
+        if (diagnostics is not None and not isinstance(diagnostics, dict)) or (
+            stops is not None and not isinstance(stops, (list, tuple))
+        ):
+            unread.append("the analog source's diagnostics.stops is not a list")
+            continue
+        for stop in stops or ():
             try:
                 address, offset = int(stop["boardAddress"]), float(stop["offsetSeconds"])
             except (KeyError, TypeError, ValueError):
                 continue
             found[(address, round(offset, 6))] = str(stop.get("reason") or "unknown")
+    if unread:
+        warnings.append(
+            f"streams/stream_manifest.json could not be read ({'; '.join(dict.fromkeys(unread))}), so the "
+            "analog stops it holds are not known")
     device = context.path("streams/device.csv")
     if device.is_file():
         with device.open("r", encoding="utf-8", newline="") as stream:

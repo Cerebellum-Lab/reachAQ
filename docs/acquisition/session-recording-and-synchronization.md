@@ -472,18 +472,21 @@ the modes (`volts` or `fsr`, per input) come from the hardware configuration; th
 NUCLEO board has no divider, so its ratio is 1. A block is kept when its
 `captured_event_perf_time` is inside the canonical boundary, both ends included.
 
-The CAN decode thread only queues each block. A writer thread of its own writes
-the queue to a capture file under the session's `.staging` directory every half
-second, never under the recorder's lock; at Stop the capture is cut to the
-boundary, published as `io_analog.h5` and deleted. If the disk stalls, up to
+The message handler's thread (not the CAN decode thread) only queues each
+block. A writer thread of its own writes the queue to a capture file under the
+session's `.staging` directory every half second, never under the recorder's
+lock; at Stop the capture is cut to the boundary, published as `io_analog.h5`
+and deleted. If the disk stalls, up to
 30,000 blocks (60 s) wait in memory. Beyond that the oldest are dropped and
 counted as `overrunBlocks`.
 
 The source is `io_module.analog` (kind `io_analog`); `sampleCount` is the blocks
 in the file, and `diagnostics` holds `blocks`, `gapBlocks`, `rejectedBlocks`,
-`overrunBlocks`, `lateBlocks` (blocks that reached the spool after Stop closed it) and
-`stops` (`boardAddress`, `bootId`, `boardTimeUs`, `reason`,
-`detectedBy`, `offsetSeconds`). What each does to the session:
+`overrunBlocks`, `lateBlocks` and `stops` (`boardAddress`, `bootId`, `boardTimeUs`,
+`reason`, `detectedBy`, `offsetSeconds`). `lateBlocks` counts the blocks that
+reached the spool after Stop closed it. They are past the end of the session and
+no warning follows: the module streams every 2 ms while Stop closes the spool, so
+a healthy session has some. What the rest do to the session:
 
 - A **stop** the stream did not come back from fails the source, naming the
   board, the time, the reason and whether the board's flag or the host's silence
@@ -496,9 +499,8 @@ in the file, and `diagnostics` holds `blocks`, `gapBlocks`, `rejectedBlocks`,
   It is a warning, and it keeps its `IO_ANALOG_STOPPED` row in `device.csv`.
 - A **gap**, a step in `board_time_us` of a whole number of blocks over one, is a
   warning, counted in `gapBlocks` and the source's `gapCount`. It never makes the
-  session incomplete, as a recovered NI-DAQ gap does not. Dropped blocks, blocks
-  that did not fit their group's shape (`rejectedBlocks`) and blocks that reached
-  the spool after it closed (`lateBlocks`) warn too.
+  session incomplete, as a recovered NI-DAQ gap does not. Dropped blocks and blocks
+  that did not fit their group's shape (`rejectedBlocks`) warn too.
 - A spool that fails (a disk error) leaves no `io_analog.h5`. The source fails
   with the error, and the rest of the session is finalized.
 

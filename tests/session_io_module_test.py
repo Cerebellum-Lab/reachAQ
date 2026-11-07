@@ -1628,7 +1628,9 @@ def _one_block_snapshot(tmp_path, **counts):
     return dataclasses.replace(spool.close(), **counts)
 
 
-def test_blocks_that_came_after_the_spool_closed_are_counted_and_warn(tmp_path):
+def test_blocks_that_came_after_the_spool_closed_are_counted_and_do_not_warn(tmp_path):
+    # Stop runs on another thread while the module streams every 2 ms, so a healthy session has some:
+    # they are past the end of the session, and nothing recorded is lost with them.
     project = _project(tmp_path, 62)
     snapshot = _one_block_snapshot(tmp_path, late_blocks=4)
 
@@ -1640,8 +1642,52 @@ def test_blocks_that_came_after_the_spool_closed_are_counted_and_warn(tmp_path):
     analog = _sources(result)["io_module.analog"]
     assert analog["diagnostics"]["lateBlocks"] == 4
     assert analog["failure"] is None
-    assert any("4 analog block(s)" in warning and "after the spool closed" in warning
-               for warning in analog["warnings"]), analog["warnings"]
+    assert not analog["warnings"], analog["warnings"]
+    assert result["sessionComplete"] is True
+
+
+def test_a_module_that_streams_while_stop_closes_the_spool_leaves_the_source_without_a_warning(
+        tmp_path, monkeypatch):
+    # Every healthy IO session is like this one: the blocks go on arriving, on the message handler's thread,
+    # while Stop closes the spool on its own. Those are past the end of the session.
+    entered, release = threading.Event(), threading.Event()
+    original = IoAnalogSpool._write_batch
+
+    def slow(self, batch):
+        entered.set()
+        release.wait(30)
+        original(self, batch)
+
+    monkeypatch.setattr(IoAnalogSpool, "_write_batch", slow)
+    captured = _spy_on_the_writer(monkeypatch)
+    project = _project(tmp_path, 63)
+    recorder = _recorder(**_io_hardware())
+    results, stopper = [], threading.Thread(target=lambda: results.append(recorder.stop(11.0)), daemon=True)
+    try:
+        recorder.arm(project, source_manifest=IO_SOURCES)
+        recorder.commit_start(START_PERF, START_WALL)
+        _stream(recorder, (1, 2, 3))
+        spool = recorder._io_analog_spool
+        stopper.start()
+        deadline = time.monotonic() + 10
+        while not spool._closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert spool._closed, "stop never closed the spool"
+        assert entered.wait(10), "the writer never took the blocks"
+        for sequence in range(6_000, 6_005):    # board time 12 s: past the end of the session at 11.0
+            _post_analog(recorder, _io_block(12.0 + sequence * 1e-6, sequence=sequence), 12.0)
+    finally:
+        release.set()
+        stopper.join(30)
+        recorder.close()
+
+    (result,) = results
+    analog = _sources(result)["io_module.analog"]
+    assert captured["io_analog_snapshot"].late_blocks == 5
+    assert analog["diagnostics"]["lateBlocks"] == 5
+    assert analog["sampleCount"] == 3
+    assert analog["failure"] is None
+    assert not analog["warnings"], analog["warnings"]
     assert result["sessionComplete"] is True
 
 

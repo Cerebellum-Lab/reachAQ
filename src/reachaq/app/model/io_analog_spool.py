@@ -1,7 +1,7 @@
 """Spooling of an IO module's analog blocks to HDF5 without stalling the CAN reader.
 
-A module streams 500 ANALOG_BLOCKs a second from boot. They arrive on the CAN decode thread, which
-must not wait for a disk, so ``IoAnalogSpool.append`` only queues. A writer thread of the spool's
+A module streams 500 ANALOG_BLOCKs a second from boot. They arrive on the MessageHandler thread, which
+delivers every decoded message and must not wait for a disk, so ``IoAnalogSpool.append`` only queues. A writer thread of the spool's
 own drains the queue into a capture file every half second. The spool's lock guards the queue and
 the counters and is never held across a disk call, so a stalled disk costs the oldest queued blocks,
 counted, and not the reader. The recorder's lock is not taken here at all.
@@ -89,12 +89,12 @@ def _finite(value) -> Optional[float]:
 
 
 class IoAnalogSpool:
-    """Queue ANALOG_BLOCKs on the CAN thread; write them to ``path`` on a thread of its own.
+    """Queue ANALOG_BLOCKs on the MessageHandler thread; write them to ``path`` on a thread of its own.
 
     The file is made by the writer when the first block reaches it, so a spool that is opened and
     sees nothing leaves nothing on disk. ``close`` ends the writer after a last drain and says what
-    was kept; it can be called again and answers the same, with the blocks that came since counted
-    as ``late_blocks``.
+    was kept; it can be called again and keeps the same blocks, with those that came since counted
+    as ``late_blocks`` (so that count is the one thing two answers can differ in).
     """
 
     def __init__(self, path: Path, *, flush_seconds: float = 0.5, max_queued_blocks: int = 30_000):

@@ -1884,6 +1884,65 @@ def test_a_stream_manifest_that_cannot_be_read_costs_the_rule_its_stops_and_not_
     assert result.observed["analog_blocks"] == 100
 
 
+def _with_analog_source(root, change):
+    """The stream manifest of `root` with its io_analog source (or the whole list, when `change` gives one) changed."""
+    path = root / "streams/stream_manifest.json"
+    sources = json.loads(path.read_text(encoding="utf-8"))["enabledSources"]
+    replaced = change(sources)
+    _publish_stream_manifest(root, enabledSources=replaced)
+
+
+def _in_the_analog_source(**fields):
+    def change(sources):
+        return [{**source, **fields} if source["kind"] == "io_analog" else source for source in sources]
+    return change
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda sources: None, id="enabledSources_null"),
+    pytest.param(lambda sources: 3, id="enabledSources_a_number"),
+    pytest.param(lambda sources: "io_analog", id="enabledSources_a_string"),
+    pytest.param(lambda sources: {"io_analog": {}}, id="enabledSources_an_object"),
+    pytest.param(_in_the_analog_source(diagnostics=["not", "an", "object"]), id="diagnostics_a_list"),
+    pytest.param(_in_the_analog_source(diagnostics="stops"), id="diagnostics_a_string"),
+    pytest.param(_in_the_analog_source(diagnostics={"stops": 3}), id="stops_a_number"),
+    pytest.param(_in_the_analog_source(diagnostics={"stops": "adc_overrun"}), id="stops_a_string"),
+    pytest.param(_in_the_analog_source(diagnostics={"stops": {"boardAddress": 8}}), id="stops_an_object"),
+])
+def test_a_stream_manifest_of_the_wrong_shape_costs_the_rule_its_stops_and_not_its_result(tmp_path, change):
+    # Readable JSON that is not what the recorder writes: the rule says so, and is still a result.
+    root = _io_session(tmp_path)
+    _with_analog_source(root, change)
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "stream_manifest.json" in result.message and "stops" in result.message
+    assert result.observed["analog_blocks"] == 100
+
+
+def test_stops_that_are_not_objects_are_skipped_and_the_others_are_kept(tmp_path):
+    stops = [3, "x", None, ["boardAddress"], _io_stop(0.2)]
+    root = _io_session(tmp_path)
+    _with_analog_source(root, _in_the_analog_source(diagnostics={"blocks": 100, "stops": stops}))
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert result.observed["stops"] == 1
+
+
+def test_a_manifest_with_no_stops_or_no_diagnostics_says_nothing(tmp_path):
+    # Absent, or null, is "none recorded": it is what the recorder writes for a session without stops.
+    for name, diagnostics in (("none", None), ("empty", {}), ("null_stops", {"stops": None})):
+        root = _io_session(tmp_path / name)
+        _with_analog_source(root, _in_the_analog_source(diagnostics=diagnostics))
+
+        result = _rule(root, "io_module.streams")
+
+        assert result.status.value == "pass", (name, result.message)
+
+
 def test_a_stream_manifest_that_cannot_be_read_still_has_the_stops_of_the_device_ledger(tmp_path):
     root = _io_session(tmp_path, end=20.2, device_stops=[(0.2, 8)])
     _write(root / "streams/stream_manifest.json", "{ this is not json")
