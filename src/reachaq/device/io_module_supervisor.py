@@ -19,6 +19,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Dict, Iterable, Optional
 
 from .device_interface import IoModuleState, Source
+from .io_module_control import BOARD_FAULT_DETAIL
 from .io_module_protocol import HEARTBEAT_RENEW_S
 
 if TYPE_CHECKING:
@@ -408,7 +409,8 @@ class IoModuleSupervisor:
             heartbeat_active=control.lease.active, duties=control.duties, period_us=control.period_us,
             estop_latched=control.estop_latched, board_fault=control.board_fault,
             analog_state=analog_state, analog_stop_reason=analog_stop_reason,
-            silent=watch.silent.failed, detail=board.failure,
+            silent=watch.silent.failed,
+            detail=board.failure or (BOARD_FAULT_DETAIL if control.board_fault else ""),
         )
 
     @staticmethod

@@ -47,6 +47,9 @@ ECHO_GAP_LIMIT_US = 1_900_000
 #: New boots this close together, in seconds, are a storm. Also the most often it is logged.
 RESET_WINDOW_S = 10.0
 
+#: What ``IoModuleState.detail`` says of a module with ``board_fault`` when nothing else has gone wrong.
+BOARD_FAULT_DETAIL = "board fault: its watchdog did not start"
+
 #: The frames of one stop, and the seconds between them. The board acknowledges none and can drop
 #: one when it is busy (README, Power outputs).
 _ESTOP_FRAMES = 3

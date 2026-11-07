@@ -30,8 +30,10 @@ from reachaq.device.device_interface import (
     IoAnalogStopped,
     IoCommandResult,
     IoDigitalState,
+    IoModuleState,
     IoPulseStatus,
 )
+from reachaq.device.io_module_control import BOARD_FAULT_DETAIL
 from reachaq.device.io_module_monitors import AnalogStreamMonitor
 from reachaq.device.io_module_protocol import NUCLEO_H1_CHANNEL_MAP
 from reachaq.device.socketcan_jerrycan import JerryCANTimestampKind
@@ -54,6 +56,7 @@ from reachaq.session_validation import ValidationProfile, validate_session
 DIGITAL = SystemStatusMessageKind.IO_DIGITAL_STATE
 ANALOG = SystemStatusMessageKind.IO_ANALOG_BLOCK
 ANALOG_STOPPED = SystemStatusMessageKind.IO_ANALOG_STOPPED
+MODULE_STATE = SystemStatusMessageKind.IO_MODULE_STATE
 
 #: The session starts at perf 10.0 and wall 100.0, so an event's wall time is 90.0 more than its perf.
 START_PERF, START_WALL = 10.0, 100.0
@@ -1286,6 +1289,237 @@ def _stream(recorder, sequences, *, address=8, boot=7):
     for sequence in sequences:
         perf = 10.5 + sequence * 0.002
         _post_analog(recorder, _io_block(perf, address=address, boot=boot, sequence=sequence), perf)
+
+
+def _post_state(recorder, perf, *, address=8, **fields):
+    """An IO_MODULE_STATE as the supervisor posts it: not from a frame, so it has the handler's time."""
+    recorder._on_device_message(MODULE_STATE, IoModuleState(board_address=address, **fields), perf, perf + 90.0)
+
+
+def _with_streams(*states, before_start=()):
+    """(post, before_start) for a session with data in both IO streams and these (perf, fields) states."""
+    def post(recorder):
+        _stream(recorder, range(1, 4))
+        _post_digital(recorder, _digital(1, 10.2), 10.2)
+        for perf, fields in states:
+            _post_state(recorder, perf, **fields)
+
+    def before(recorder):
+        for perf, fields in before_start:
+            _post_state(recorder, perf, **fields)
+
+    return post, before
+
+
+def _record_with_states(tmp_path, *states, before_start=(), source_manifest=IO_SOURCES, end_perf=11.0):
+    post, before = _with_streams(*states, before_start=before_start)
+    return _record(tmp_path, 90, post, before_start=before, recorder_kwargs=_io_hardware(),
+                   source_manifest=source_manifest, end_perf=end_perf)
+
+
+#: What a module's state says of what went wrong, from the supervisor, and the fault it is reported as.
+MODULE_FAULTS = {
+    "silent, with its lease stopped": (dict(silent=True, detail="module silent"), "module silent"),
+    "silent, with no lease to stop": (dict(silent=True), "module silent"),
+    "outputs may be off": (
+        dict(detail="outputs may be off: 2.50 s between the board's heartbeat answers"),
+        "outputs may be off: 2.50 s between the board's heartbeat answers",
+    ),
+    "board fault": (dict(board_fault=True, detail=BOARD_FAULT_DETAIL), BOARD_FAULT_DETAIL),
+    "reset with outputs on": (dict(detail="board reset with outputs on"), "board reset with outputs on"),
+    "reset storm": (dict(detail="module reset 3 times in 10 s"), "module reset 3 times in 10 s"),
+}
+
+
+@pytest.mark.parametrize("fault", MODULE_FAULTS)
+def test_a_module_failing_in_the_session_makes_it_incomplete_and_names_the_board(tmp_path, fault):
+    fields, detail = MODULE_FAULTS[fault]
+
+    result, session_dir = _record_with_states(tmp_path, (10.5, dict(address=9, **fields)))
+
+    digital = _sources(result)["io_module.digital"]
+    assert digital["persistenceStatus"] == "failed"
+    assert digital["failure"] == f"board 9 failed at +0.500 s: {detail}"
+    assert digital["sampleCount"] == 1  # what was recorded stays, and is called incomplete
+    assert result["sessionComplete"] is False
+    assert result["incompleteReasons"] == (f"io_module.digital incomplete: {digital['failure']}",)
+    assert _sources(result)["io_module.analog"]["persistenceStatus"] == "written"
+    stream_manifest = json.loads((session_dir / "streams" / "stream_manifest.json").read_text())
+    assert stream_manifest["sessionComplete"] is False
+    assert _alignment(session_dir)["incompleteReasons"] == list(result["incompleteReasons"])
+    report = validate_session(session_dir, profile=ValidationProfile.QUICK, selected_rules=("sources.contract",))
+    contract = next(item for item in report.results if item.rule_id == "sources.contract")
+    assert contract.status.value == "fail"
+    assert f"io_module.digital: board 9 failed at +0.500 s: {detail}" in contract.message
+
+
+def test_a_healthy_session_is_complete_whatever_its_states_say(tmp_path):
+    result, _ = _record_with_states(
+        tmp_path,
+        (10.2, dict(duties=(2500, 0, 0, 0), heartbeat_active=True, commands_allowed=True)),
+        (10.4, dict(duties=(0, 0, 0, 0), heartbeat_active=True, commands_allowed=True)),
+        (10.6, dict(estop_latched=True, commands_allowed=True)),  # an operator's stop is not a failure
+    )
+
+    assert result["sessionComplete"] is True
+    assert result["incompleteReasons"] == ()
+    assert _sources(result)["io_module.digital"]["persistenceStatus"] == "written"
+
+
+def test_a_reset_with_outputs_off_leaves_the_session_complete(tmp_path):
+    # The state of such a reset has a new boot, and no detail.
+    result, _ = _record_with_states(tmp_path, (10.2, dict(boot_id=1)), (10.5, dict(boot_id=2)))
+
+    assert result["sessionComplete"] is True
+
+
+def test_a_silence_that_recovers_still_counts(tmp_path):
+    # Data was lost while it lasted.
+    result, _ = _record_with_states(tmp_path, (10.2, dict(silent=True)), (10.4, dict(silent=False)))
+
+    assert _sources(result)["io_module.digital"]["failure"] == "board 8 failed at +0.200 s: module silent"
+    assert result["sessionComplete"] is False
+
+
+def test_a_fault_cleared_before_the_start_does_not_count(tmp_path):
+    result, _ = _record_with_states(
+        tmp_path,
+        (10.5, dict(duties=(2500, 0, 0, 0))),
+        before_start=((9.0, dict(silent=True, detail="module silent")), (9.5, dict())),
+    )
+
+    assert result["sessionComplete"] is True
+    assert _sources(result)["io_module.digital"]["failure"] is None
+
+
+def test_a_fault_past_the_end_does_not_count(tmp_path):
+    result, _ = _record_with_states(tmp_path, (11.5, dict(silent=True)))
+
+    assert result["sessionComplete"] is True
+
+
+def test_a_fault_on_the_start_and_on_the_end_counts(tmp_path):
+    result, _ = _record_with_states(
+        tmp_path, (START_PERF, dict(detail="board reset with outputs on")), (11.0, dict(silent=True)))
+
+    assert _sources(result)["io_module.digital"]["failure"] == (
+        "board 8 failed at +0.000 s: board reset with outputs on; board 8 failed at +1.000 s: module silent")
+
+
+def test_a_fault_timed_in_the_session_that_arrives_before_the_start_is_committed_counts(tmp_path):
+    # The start is committed after the first frames it is timed by.
+    result, _ = _record_with_states(tmp_path, before_start=((10.1, dict(silent=True)),))
+
+    assert _sources(result)["io_module.digital"]["failure"] == "board 8 failed at +0.100 s: module silent"
+
+
+def test_a_fault_seen_before_the_start_is_not_what_keeps_one_in_the_session_from_counting(tmp_path):
+    result, _ = _record_with_states(
+        tmp_path, (10.3, dict(silent=True)), before_start=((9.0, dict(silent=True)), (9.5, dict())))
+
+    assert _sources(result)["io_module.digital"]["failure"] == "board 8 failed at +0.300 s: module silent"
+
+
+def test_each_fault_is_named_once_per_board_and_detail(tmp_path):
+    result, _ = _record_with_states(
+        tmp_path,
+        (10.1, dict(silent=True)),
+        (10.2, dict(silent=False)),
+        (10.3, dict(silent=True)),
+        (10.4, dict(address=9, silent=True)),
+        (10.5, dict(detail="module reset 2 times in 10 s")),
+        (10.6, dict(detail="module reset 3 times in 10 s")),
+        (10.7, dict(detail="module reset 3 times in 10 s", boot_id=3)),
+    )
+
+    assert _sources(result)["io_module.digital"]["failure"] == (
+        "board 8 failed at +0.100 s: module silent; "
+        "board 9 failed at +0.400 s: module silent; "
+        "board 8 failed at +0.500 s: module reset 2 times in 10 s; "
+        "board 8 failed at +0.600 s: module reset 3 times in 10 s")
+
+
+def test_a_detail_and_a_silence_are_two_faults_and_the_silences_own_detail_is_one(tmp_path):
+    result, _ = _record_with_states(
+        tmp_path,
+        (10.1, dict(silent=True, detail="module silent")),
+        (10.2, dict(address=9, silent=True, detail="the CAN reader thread is stale")),
+    )
+
+    assert _sources(result)["io_module.digital"]["failure"] == (
+        "board 8 failed at +0.100 s: module silent; "
+        "board 9 failed at +0.200 s: the CAN reader thread is stale; "
+        "board 9 failed at +0.200 s: module silent")
+
+
+def test_a_state_keeps_its_device_row_fault_or_not(tmp_path):
+    result, session_dir = _record_with_states(
+        tmp_path, (10.2, dict()), (10.5, dict(silent=True)), (10.7, dict(detail="board reset with outputs on")))
+
+    _, rows = _csv_rows(session_dir / "streams" / "device.csv")
+    states = [row for row in rows if row["kind"] == "IO_MODULE_STATE"]
+    assert [float(row["perf_time"]) for row in states] == [10.2, 10.5, 10.7]
+    assert [json.loads(row["payload_json"])["silent"] for row in states] == [False, True, False]
+
+
+def test_a_fault_before_arming_or_between_sessions_is_not_kept(tmp_path):
+    recorder = _recorder(**_io_hardware())
+    try:
+        _post_state(recorder, 10.5, silent=True)
+        project = _project(tmp_path, 91)
+        recorder.arm(project, source_manifest=IO_SOURCES)
+        recorder.commit_start(START_PERF, START_WALL)
+        _stream(recorder, range(1, 4))
+        _post_digital(recorder, _digital(1, 10.2), 10.2)
+        result = recorder.stop(11.0)
+        assert result["sessionComplete"] is True
+    finally:
+        recorder.close()
+
+
+def test_each_session_gets_its_own_faults(tmp_path):
+    recorder = _recorder(**_io_hardware())
+    try:
+        recorder.arm(_project(tmp_path, 92), source_manifest=IO_SOURCES)
+        recorder.commit_start(START_PERF, START_WALL)
+        _stream(recorder, range(1, 4))
+        _post_digital(recorder, _digital(1, 10.2), 10.2)
+        _post_state(recorder, 10.5, silent=True)
+        assert recorder.stop(11.0)["sessionComplete"] is False
+
+        recorder.arm(_project(tmp_path, 93), source_manifest=IO_SOURCES)
+        recorder.commit_start(START_PERF, START_WALL)  # the same perf times: only a list kept would count
+        _stream(recorder, range(1, 4))
+        _post_digital(recorder, _digital(1, 10.2), 10.2)
+        assert recorder.stop(11.0)["sessionComplete"] is True
+    finally:
+        recorder.close()
+
+
+def test_a_failure_the_source_already_has_is_kept_beside_the_faults(tmp_path):
+    project = _project(tmp_path, 94)
+    recorder = _recorder(**_io_hardware())
+    try:
+        recorder.arm(project, source_manifest=IO_SOURCES)
+        recorder.commit_start(START_PERF, START_WALL)
+        recorder.set_source_result("io_module.digital", failure="its writer failed")
+        _stream(recorder, range(1, 4))
+        _post_digital(recorder, _digital(1, 10.2), 10.2)
+        _post_state(recorder, 10.5, silent=True)
+        result = recorder.stop(11.0)
+    finally:
+        recorder.close()
+
+    assert _sources(result)["io_module.digital"]["failure"] == (
+        "its writer failed; board 8 failed at +0.500 s: module silent")
+
+
+def test_a_fault_with_no_digital_source_to_fail_still_makes_the_session_incomplete(tmp_path):
+    # IO enabled after the session's manifest was made: the module is on the bus, and the session has no source for it.
+    result, _ = _record_with_states(tmp_path, (10.5, dict(silent=True)), source_manifest=())
+
+    assert result["sessionComplete"] is False
+    assert result["incompleteReasons"] == ("board 8 failed at +0.500 s: module silent",)
 
 
 def test_a_stopped_stream_makes_the_session_incomplete(tmp_path):

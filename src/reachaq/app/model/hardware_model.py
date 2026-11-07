@@ -35,7 +35,7 @@ from reachaq.device.can_device import (DISCONNECT_STOP_REASON, default_cover_pel
 from reachaq.device.compound_movement_file import CompoundMovements
 from reachaq.device.motor_configuration_file import MotorConfigurationFile
 from reachaq.device.motor_steps import MotorSteps
-from reachaq.device.io_module_control import IoModuleControl
+from reachaq.device.io_module_control import BOARD_FAULT_DETAIL, IoModuleControl
 from reachaq.device.io_module_monitors import AnalogStop
 from reachaq.device.io_module_protocol import IoChannelMap
 from reachaq.behavior import PelletDeviceProtocol
@@ -103,7 +103,8 @@ def _io_module_faults(state: IoModuleState, verdict: Optional[FirmwareCompatibil
             f"Module {address} missed its heartbeat ({state.detail}). Every power output is treated "
             "as off and will not be turned back on automatically.",
         ))
-    elif state.detail and not (state.silent and state.detail == _MODULE_SILENT):
+    elif (state.detail and state.detail != BOARD_FAULT_DETAIL
+          and not (state.silent and state.detail == _MODULE_SILENT)):
         # Whatever else stopped its lease. It stays until a caller goes on or the board resets.
         faults.append(IoModuleFault(
             address, "failed", "IO module failed",

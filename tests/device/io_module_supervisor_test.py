@@ -22,7 +22,7 @@ from reachaq.device import CanDevice, CanInterface, CanTransportConfiguration, D
 from reachaq.device import io_module_control, io_module_supervisor
 from reachaq.device.device_interface import IoCommandResult, IoModuleState
 from reachaq.device.io_module import IoModuleBank
-from reachaq.device.io_module_control import IoModuleControl
+from reachaq.device.io_module_control import BOARD_FAULT_DETAIL, IoModuleControl
 from reachaq.device.io_module_protocol import NUCLEO_H1_CHANNEL_MAP
 from reachaq.device.io_module_supervisor import (
     IDLE_DISARM_S,
@@ -581,6 +581,25 @@ def test_a_failure_stays_until_a_caller_starts_a_new_lease():
     rig.step()
 
     assert rig.lease.active and rig.state.detail == ""
+
+
+def test_a_board_fault_is_in_the_states_detail_until_the_board_resets():
+    # The recorder reads the detail, and the lease this cost stays stopped: every non-zero is refused from now on.
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=1000))
+    rig.armed()
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    rig.ack(-5)
+
+    rig.step()
+
+    assert rig.state.board_fault and rig.state.detail == BOARD_FAULT_DETAIL
+    assert not rig.lease.active
+
+    rig.read(sampled_gpio_read_frame(0, board_us=1000, boot_id=0xB008))
+    rig.step()
+
+    assert not rig.state.board_fault and rig.state.detail == ""
 
 
 def test_the_board_saying_its_heartbeat_timed_out_is_outputs_may_be_off():

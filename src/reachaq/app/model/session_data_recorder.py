@@ -348,6 +348,10 @@ def _board_envelope(value) -> int:
     return value if value is not None and 0 <= value < 1 << 63 else -1
 
 
+#: What a module's `silent` means, as a fault of the session. It is also the detail silence leaves.
+_IO_MODULE_SILENT = "module silent"
+
+
 def _persistence_reason(source) -> str:
     """Why a source that was not cleanly written leaves the session incomplete.
 
@@ -438,6 +442,8 @@ class SessionDataRecorder:
         self._io_analog_spool: Optional[IoAnalogSpool] = None
         # The session's analog stops, oldest first, as dicts (see _record_io_analog_stop).
         self._io_analog_stops = []
+        # What the IO modules' states have said is wrong since arm, oldest first (see _note_io_module_fault).
+        self._io_module_faults = []
         self._io_analog_divider_ratio = 1.0
         self._io_analog_modes = ()
         self._laser_rows = []
@@ -566,6 +572,7 @@ class SessionDataRecorder:
             self._nidaq_copy_until = None
             self._camera_exposure_seconds = dict(camera_exposure_seconds or {})
             self._io_analog_stops = []
+            self._io_module_faults = []
             self._io_analog_divider_ratio = io_analog_divider_ratio
             self._io_analog_modes = io_analog_modes
             # Only a session with IO modules has the spool, so a pellet-only one starts no thread.
@@ -774,6 +781,7 @@ class SessionDataRecorder:
                 "io_analog_snapshot": io_analog_snapshot,
                 "io_analog_stops": self._io_analog_stops_with_resumption(
                     self._io_analog_stops, io_analog_resumptions),
+                "io_module_faults": tuple(self._io_module_faults),
                 "io_analog_divider_ratio": self._io_analog_divider_ratio,
                 "io_analog_modes": self._io_analog_modes,
                 "event_rows": event_rows,
@@ -1321,6 +1329,7 @@ class SessionDataRecorder:
         self._io_channel_map = None
         self._io_analog_spool = None
         self._io_analog_stops = []
+        self._io_module_faults = []
         self._io_analog_divider_ratio = 1.0
         self._io_analog_modes = ()
         self._laser_rows = []
@@ -1411,6 +1420,9 @@ class SessionDataRecorder:
         if name == "IO_ANALOG_STOPPED":
             # Rare, and kept in the device ring too, with its payload: this is the session's list.
             self._record_io_analog_stop(data, event_perf)
+        elif name == "IO_MODULE_STATE":
+            # Rare too, and it keeps its row below: this is the session's list of what went wrong.
+            self._note_io_module_fault(data, event_perf)
         context = None
         if (
             getattr(kind, "name", None) == "STIMULUS_INPUTS"
@@ -1545,6 +1557,27 @@ class SessionDataRecorder:
             if not self._armed:
                 return
             self._io_analog_stops.append(stop)
+
+    def _note_io_module_fault(self, data, event_perf) -> None:
+        """Add what an IO_MODULE_STATE says is wrong to the session's faults, as (module, what, time).
+
+        A state is posted when it changes, so a fault is here whether or not it then recovers: data was
+        lost meanwhile. Whether its time is in the session is settled at finalization, since the start is
+        committed after the first frames it is timed by (see _io_module_fault_failure). A healthy state
+        takes no lock.
+        """
+        detail = str(getattr(data, "detail", "") or "")
+        silent = bool(getattr(data, "silent", False))
+        if not detail and not silent:
+            return
+        address = int(getattr(data, "board_address", 0) or 0)
+        with self._lock:
+            if not self._armed:
+                return
+            if detail:
+                self._io_module_faults.append((address, detail, event_perf))
+            if silent and detail != _IO_MODULE_SILENT:
+                self._io_module_faults.append((address, _IO_MODULE_SILENT, event_perf))
 
     def _io_analog_monitor_resumptions(self) -> dict:
         """What the IO modules' analog monitors say of their stops: (module, boot, board time of the frame
@@ -2255,6 +2288,7 @@ class SessionDataRecorder:
         io_channel_map=None,
         io_analog_snapshot: Optional[IoAnalogSnapshot] = None,
         io_analog_stops=(),
+        io_module_faults=(),
         io_analog_divider_ratio=1.0,
         io_analog_modes=(),
     ):
@@ -2910,6 +2944,14 @@ class SessionDataRecorder:
             if not existing.get("failure"):
                 existing["failure"] = analog_health["failure"]
             source_results["io_module.analog"] = existing
+        io_module_failure = SessionDataRecorder._io_module_fault_failure(
+            io_module_faults, start_perf=start_perf, end_perf=end_perf,
+        )
+        has_digital_source = any(str(source.get("id", "")) == "io_module.digital" for source in source_manifest)
+        if io_module_failure and has_digital_source:
+            existing = dict(source_results.get("io_module.digital", {}))
+            existing["failure"] = "; ".join(filter(None, (existing.get("failure"), io_module_failure)))
+            source_results["io_module.digital"] = existing
         finalized_sources = SessionDataRecorder._finalize_source_manifest(
             session_dir,
             source_manifest,
@@ -2993,6 +3035,9 @@ class SessionDataRecorder:
                 incomplete_reasons.append(
                     f"{source_id} overran by {source['overrunCount']} sample/event(s)"
                 )
+        if io_module_failure and not has_digital_source:
+            # IO enabled after the manifest was made: no source to carry it, and data was lost all the same.
+            incomplete_reasons.append(io_module_failure)
         if latency_events_failure:
             # The latency record is part of the session: a lost events.h5 makes
             # the session incomplete, however the rest of it was written.
@@ -3353,6 +3398,21 @@ class SessionDataRecorder:
             "warnings": tuple(warnings),
             "diagnostics": diagnostics,
         }
+
+    @staticmethod
+    def _io_module_fault_failure(faults, *, start_perf, end_perf) -> str:
+        """The IO modules' faults as the failure of the io_module.digital source, or empty if none is
+        this session's. Each is named once per board and detail, at the first time it was seen in the
+        recorded window. One from outside the window is not this session's, as a stop is not.
+        """
+        first_seen = {}
+        for address, detail, perf in faults:
+            if start_perf <= perf <= end_perf:
+                first_seen.setdefault((address, detail), perf - start_perf)
+        return "; ".join(
+            f"board {address} failed at {offset:+.3f} s: {detail}"
+            for (address, detail), offset in first_seen.items()
+        )
 
     @staticmethod
     def _finalize_source_manifest(

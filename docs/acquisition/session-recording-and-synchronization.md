@@ -425,6 +425,26 @@ If the ring rolls, the newest reads are kept and the loss is reported under
 `io_module.digital` (kind `io_digital_events`); a session that read nothing is an
 error in `sources.contract`.
 
+A module that fails during the session makes it incomplete. The recorder reads each
+`IO_MODULE_STATE`: one whose `detail` is not empty or whose `silent` is set, with its
+time inside the session, is a fault. Each fault joins the `failure` of
+`io_module.digital`, once per board and detail, at the first time it was seen:
+`board 8 failed at +1.000 s: module silent`. `persistenceStatus` is then `failed`,
+`incompleteReasons` names it, `sources.contract` reports it, and the reads recorded
+stay in the file. With no `io_module.digital` in the manifest (the module was enabled
+after the manifest was made), the text goes in `incompleteReasons` directly. The states
+keep their rows in `device.csv` either way.
+
+- A silence that recovers counts: data was lost while it lasted.
+- A reset with outputs off has no `detail`, and an ESTOP is the operator's: neither
+  counts. A board fault, outputs that may be off, a reset with outputs on and a reset
+  storm all do.
+- A fault whose time is before the start or after the end is not this session's. That
+  includes one that began before the start and has not changed since, since no state
+  is posted inside the session to time it. Record needs the IO module Ready, which a
+  fault standing at that moment blocks. One that begins between that moment and the
+  start shows in the analog stream, as its gap or its stop.
+
 `io_module.streams` warns on a `sampled` read whose `changed` has a digital input's
 bit set (the inputs of `alignment.json` `ioModule.channelMap.di`). The module's
 input differs from the last state recorded for that boot, so the change message

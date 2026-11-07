@@ -32,6 +32,7 @@ from reachaq.device import (  # noqa: E402
     IoModuleUnavailable,
     Target,
 )
+from reachaq.device.io_module_control import BOARD_FAULT_DETAIL  # noqa: E402
 from reachaq.device.io_module_supervisor import IoModuleSupervisor  # noqa: E402
 from reachaq.app.model import hardware_model as hardware_model_module  # noqa: E402
 from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus  # noqa: E402
@@ -55,7 +56,7 @@ FAILURES = {
         "data. It restarts only after the board is reset by hand.",
     ),
     "board fault": (
-        dict(board_fault=True),
+        dict(board_fault=True, detail=BOARD_FAULT_DETAIL),  # the supervisor says it in the detail too: one row
         "IO module board fault",
         "Module 8 refused a power output with -EIO: its watchdog did not start. Outputs stay off "
         "until the board is reset.",
