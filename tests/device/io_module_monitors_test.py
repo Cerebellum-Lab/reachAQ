@@ -1,15 +1,27 @@
-"""The pulse tracker: each TTL pulse followed from its start to its end, by (uuid, gpio_idx).
+"""The monitors: what the host works out about an IO module from its frames, beyond what one frame says.
 
-The board's statuses are matched by what they say and the stamps they carry, never by the order
+The pulse tracker follows each TTL pulse from its start to its end, by (uuid, gpio_idx). The
+board's statuses are matched by what they say and the stamps they carry, never by the order
 they arrive in: for a pulse of a few hundred microseconds ``COMPLETED`` is queued from the
 interrupt before the thread that sends ``ASSERTED`` has run.
+
+The analog stream monitor finds the stream stopped, by the board's flag or by silence. Silence is
+judged in board time, from the trailers, so a host that reads late cannot raise a false alarm.
 """
 
 import logging
+import struct
 
-from reachaq.device.device_interface import IoPulseStatus
-from reachaq.device.io_module_monitors import PulseTracker
+from io_module_fakes import io_frame
+
+from reachaq.core import SystemStatusMessageKind
+from reachaq.device import CanDevice, CanTransportConfiguration, DeviceApi
+from reachaq.device.device_interface import IoAnalogStopped, IoPulseStatus
+from reachaq.device.io_module import IoModuleBank
+from reachaq.device.io_module_monitors import AnalogStop, AnalogStreamMonitor, PulseTracker
 from reachaq.device.io_module_protocol import NUCLEO_H1_CHANNEL_MAP
+from reachaq.device.io_module_supervisor import IoModuleSupervisor
+from reachaq.device.socketcan_jerrycan import JerryCANCmdType, JerryCANTimestampKind
 
 BOARD = 8
 TTL1, TTL2 = 14, 15  # GPIO indexes of the first two TTL outputs
@@ -261,3 +273,316 @@ def test_a_uuid_that_comes_round_again_starts_a_new_pulse():
     assert tracker.width_us(1, TTL1) is None
     tracker.on_status(_status("completed", board_us=60_250))
     assert tracker.width_us(1, TTL1) == 250
+
+
+# --- the analog stream monitor ---------------------------------------------------------------
+
+BOOT, NEXT_BOOT = 0xB007, 0xB008
+T = 1_000_000  # board time of a sample block, in us
+SILENCE_US = 250_000
+
+
+def test_silence_with_other_frames_flowing_raises_once():
+    monitor = AnalogStreamMonitor()
+    assert monitor.state == "waiting"
+    monitor.on_block(BOOT, T)
+    assert monitor.state == "running"
+
+    assert monitor.on_other_frame(BOOT, T + SILENCE_US - 1, host_perf=5.0) is None  # one us short
+    stop = monitor.on_other_frame(BOOT, T + SILENCE_US, host_perf=5.25)
+
+    assert stop == AnalogStop(BOOT, T + SILENCE_US, 0, "unknown", "silence", 5.25)
+    assert (monitor.state, monitor.stop_reason) == ("stopped", "unknown")
+    assert monitor.on_other_frame(BOOT, T + SILENCE_US + 100_000) is None  # said once
+    assert monitor.stops == (stop,)
+
+
+def test_silence_is_measured_from_the_last_block_and_the_limit_can_be_set():
+    monitor = AnalogStreamMonitor(silence_us=10_000)
+    for n in range(5):
+        monitor.on_block(BOOT, T + n * 2_000)
+        assert monitor.on_other_frame(BOOT, T + n * 2_000 + 9_999) is None  # the blocks keep coming
+
+    assert monitor.on_other_frame(BOOT, T + 4 * 2_000 + 10_000).detected_by == "silence"
+
+
+def test_late_batch_after_a_host_stall_is_no_alarm():
+    # Two seconds of frames in board order, as the board sent them: a block every 2 ms, a GPIO_READ every 100 ms.
+    frames = [(T + n * 2_000, "block") for n in range(1_000)]
+    frames += [(T + n * 100_000, "other") for n in range(20)]
+    monitor = AnalogStreamMonitor()
+    stops = []
+
+    for board_us, kind in sorted(frames):  # all delivered at once, 30 s late
+        if kind == "block":
+            monitor.on_block(BOOT, board_us)
+        else:
+            stops.append(monitor.on_other_frame(BOOT, board_us, host_perf=30.0))
+
+    assert stops == [None] * 20
+    assert (monitor.state, monitor.stops) == ("running", ())
+
+
+def test_flag_then_silence_is_one_stop_with_the_reason():
+    monitor = AnalogStreamMonitor()
+    monitor.on_block(BOOT, T)
+
+    flagged = monitor.on_stopped_flag(BOOT, T + 1_200, 1, "adc_overrun", host_perf=7.5)
+
+    assert flagged == AnalogStop(BOOT, T + 1_200, 1, "adc_overrun", "flag", 7.5)
+    assert (monitor.state, monitor.stop_reason) == ("stopped", "adc_overrun")
+    assert monitor.on_other_frame(BOOT, T + 100_000) is None
+    assert monitor.on_other_frame(BOOT, T + 400_000) is None  # the silence that follows is the stop it announced
+    assert monitor.on_stopped_flag(BOOT, T + 500_000, 2, "dma_error") is None
+    assert monitor.stops == (flagged,)
+
+
+def test_flag_before_any_block_is_a_stop():
+    monitor = AnalogStreamMonitor()
+
+    stop = monitor.on_stopped_flag(BOOT, T, 2, "dma_error")
+
+    assert (stop.reason_code, stop.reason, stop.detected_by) == (2, "dma_error", "flag")
+    assert monitor.state == "stopped"
+
+
+def test_lost_flag_is_still_caught():
+    monitor = AnalogStreamMonitor()
+    for n in range(500):
+        monitor.on_block(BOOT, T + n * 2_000)
+    last_block_us = T + 499 * 2_000
+    # The stopped frame was dropped by a full TX queue. The periodic GPIO_READ goes on every 100 ms.
+    reads = [monitor.on_other_frame(BOOT, last_block_us + 40_000 + n * 100_000) for n in range(4)]
+
+    assert reads[:3] == [None, None, None]  # 40, 140 and 240 ms after the last block
+    assert reads[3] == AnalogStop(BOOT, last_block_us + 340_000, 0, "unknown", "silence", None)
+    assert monitor.state == "stopped"
+
+
+def test_analog_never_starting_is_caught():
+    monitor = AnalogStreamMonitor()
+
+    assert monitor.on_other_frame(BOOT, T) is None  # the first frame of this boot
+    assert monitor.state == "waiting"
+    assert monitor.on_other_frame(BOOT, T + SILENCE_US - 1) is None
+    stop = monitor.on_other_frame(BOOT, T + SILENCE_US)
+
+    assert (stop.reason_code, stop.reason, stop.detected_by) == (0, "never_started", "silence")
+    assert (monitor.state, monitor.stop_reason) == ("stopped", "never_started")
+    assert monitor.on_other_frame(BOOT, T + 2 * SILENCE_US) is None
+
+
+def test_analog_stream_that_starts_inside_the_window_is_not_a_stop():
+    monitor = AnalogStreamMonitor()
+    monitor.on_other_frame(BOOT, T)
+
+    monitor.on_block(BOOT, T + 100_000)
+
+    assert monitor.state == "running"
+    assert monitor.on_other_frame(BOOT, T + SILENCE_US) is None  # 150 ms since the block, not 250 since the boot
+    assert monitor.stops == ()
+
+
+def test_a_block_after_a_stop_does_not_start_the_analog_stream_again():
+    monitor = AnalogStreamMonitor()
+    monitor.on_block(BOOT, T)
+    stop = monitor.on_other_frame(BOOT, T + SILENCE_US)
+
+    monitor.on_block(BOOT, T + SILENCE_US + 2_000)  # the board says it stays stopped until it resets
+
+    assert (monitor.state, monitor.stops) == ("stopped", (stop,))
+
+
+def test_new_boot_clears_the_state_and_keeps_the_record():
+    monitor = AnalogStreamMonitor()
+    monitor.on_block(BOOT, T)
+    old = monitor.on_other_frame(BOOT, T + SILENCE_US)
+
+    monitor.on_new_boot(NEXT_BOOT)
+
+    assert (monitor.state, monitor.stop_reason) == ("waiting", None)
+    assert monitor.stops == (old,)
+    monitor.on_block(NEXT_BOOT, 3_000)
+    assert monitor.state == "running"
+    new = monitor.on_stopped_flag(NEXT_BOOT, 9_000, 4, "dma_position_out_of_range")
+    assert monitor.stops == (old, new)
+
+
+def test_a_frame_of_another_boot_is_not_judged_against_the_old_boots_clock():
+    monitor = AnalogStreamMonitor()
+    monitor.on_block(BOOT, T)  # the board has run for 1 s
+
+    # It reset without the monitor being told, and its clock starts again: this frame is 1 s "before" the
+    # last block, which says nothing of the new boot's stream.
+    assert monitor.on_other_frame(NEXT_BOOT, 1_000) is None
+
+    assert monitor.state == "waiting"
+    assert monitor.on_other_frame(NEXT_BOOT, SILENCE_US) is None  # 249 ms into the new boot
+    assert monitor.on_other_frame(NEXT_BOOT, 1_000 + SILENCE_US).reason == "never_started"
+
+
+# --- the monitor in the module, and what it posts ------------------------------------------------
+
+def _analog_block(*, flags=0, scan_count=2):
+    return struct.pack("<BBBBH16H", 0, 8, scan_count, flags, 1000, *([0] * 16))
+
+
+def _block_frame(board_us, **kwargs):
+    return io_frame(
+        JerryCANCmdType.ANALOG_BLOCK, _analog_block(), kind=JerryCANTimestampKind.SAMPLED, board_us=board_us,
+        **kwargs,
+    )
+
+
+def _stopped_frame(board_us, **kwargs):
+    """The board's last block: STREAM_STOPPED with reason 1 (ADC overrun), no scans, stamped TX_QUEUE."""
+    return io_frame(
+        JerryCANCmdType.ANALOG_BLOCK, _analog_block(flags=0x11, scan_count=0),
+        kind=JerryCANTimestampKind.TX_QUEUE, board_us=board_us, **kwargs,
+    )
+
+
+def _gpio_read_frame(board_us, *, timed=True, **kwargs):
+    kind = JerryCANTimestampKind.SAMPLED if timed else None
+    return io_frame(JerryCANCmdType.GPIO_READ, struct.pack("<BI", 0, 0), kind=kind, board_us=board_us, **kwargs)
+
+
+def test_analog_frames_without_a_trailer_do_not_count():
+    bank = IoModuleBank(jc=None)
+    board = bank.board(BOARD)
+
+    # Only the board stamps its frames: one without a trailer says nothing of board time.
+    bank.translate(io_frame(JerryCANCmdType.ANALOG_BLOCK, _analog_block()))
+    bank.translate(_gpio_read_frame(0, timed=False))
+    assert board.analog.state == "waiting"
+
+    # They are not the first frame of the boot either: the window starts with this one.
+    assert bank.translate(_gpio_read_frame(300_000)) is not None
+    assert board.drain_outbox() == []
+    bank.translate(_gpio_read_frame(300_000 + SILENCE_US - 1))
+    assert board.drain_outbox() == []
+    bank.translate(_gpio_read_frame(300_000 + SILENCE_US))
+    (stop,) = board.drain_outbox()
+    assert (stop.reason, stop.detected_by) == ("never_started", "silence")
+
+    # And once the stream runs, a frame without a trailer cannot be what finds it stopped.
+    other = bank.board(9)
+    bank.translate(_block_frame(T, address=9))
+    bank.translate(_gpio_read_frame(T + 10 * SILENCE_US, timed=False, address=9))
+    assert (other.analog.state, other.drain_outbox()) == ("running", [])
+
+
+def test_a_new_boot_of_the_module_starts_its_analog_stream_again():
+    bank = IoModuleBank(jc=None)
+    board = bank.board(BOARD)
+    bank.translate(_block_frame(T))
+    bank.translate(_gpio_read_frame(T + SILENCE_US))
+    assert board.analog.state == "stopped"
+    (old,) = board.drain_outbox()
+
+    board.on_new_boot(NEXT_BOOT)  # what note_frame does when a trailer names another boot
+
+    assert board.analog.state == "waiting"
+    assert [stop.reason for stop in board.analog.stops] == [old.reason]  # the record of the old boot stays
+    bank.translate(_block_frame(2_000, boot_id=NEXT_BOOT))
+    assert (board.analog.state, board.boot_id) == ("running", NEXT_BOOT)
+    assert board.drain_outbox() == []
+
+
+class _AnalogRig:
+    """A module read the way the CAN reader reads it, its supervisor on a fake clock, and what reaches the API."""
+
+    def __init__(self):
+        self.now = 100.0
+        self.received = []
+        self.device = CanDevice(
+            api=DeviceApi(message_callback=lambda kind, message: self.received.append((kind, message))),
+            can_transport=CanTransportConfiguration(kind="socketcan"), io_module_enabled=True,
+        )
+        self.interface = self.device.device_interface
+        self.interface._get_index = lambda item: item.index
+        self.interface._get_timestamp_ns = lambda item: item.timestamp_ns
+        self.board = self.device.io_modules.board(BOARD)
+        self.supervisor = IoModuleSupervisor(
+            self.device.io_modules, reader_stamp=lambda: self.now, writer_stamp=lambda: self.now,
+            post=lambda source: self.device.notify_data([source]),
+            request_capabilities=lambda address: True, request_clock_sync=lambda address: True,
+            now=lambda: self.now,
+        )
+
+    def read(self, frame):
+        frame.index = int(self.now * 1e9)
+        source = self.interface._translate(frame)
+        if source is not None:
+            self.device.notify_data([source])
+        return source
+
+    def tick(self):
+        self.now += 0.25
+        self.supervisor.tick()
+        assert self.board.failure == ""  # a tick that failed says so here
+
+    def of_kind(self, kind):
+        return [message for k, message in self.received if k == kind]
+
+    @property
+    def stopped(self):
+        return self.of_kind(SystemStatusMessageKind.IO_ANALOG_STOPPED)
+
+    @property
+    def last_state(self):
+        return self.of_kind(SystemStatusMessageKind.IO_MODULE_STATE)[-1]
+
+
+def test_stop_posts_analog_stopped_once_for_the_flag():
+    rig = _AnalogRig()
+    rig.read(_block_frame(T))
+    rig.tick()
+    assert (rig.last_state.analog_state, rig.last_state.analog_stop_reason) == ("running", None)
+
+    flagged = rig.read(_stopped_frame(T + 2_000))
+    for n in range(1, 8):  # the module goes on talking for more than the silence limit
+        rig.read(_gpio_read_frame(T + n * 100_000))
+        rig.tick()
+
+    assert isinstance(flagged, IoAnalogStopped)
+    assert rig.stopped == [flagged]
+    assert (flagged.reason_code, flagged.reason, flagged.detected_by) == (1, "adc_overrun", "flag")
+    assert len(rig.board.outbox) == 0  # the flag's stop is not also in the outbox
+    assert (rig.last_state.analog_state, rig.last_state.analog_stop_reason) == ("stopped", "adc_overrun")
+    assert [stop.detected_by for stop in rig.board.analog.stops] == ["flag"]
+
+
+def test_stop_posts_analog_stopped_once_for_silence():
+    rig = _AnalogRig()
+    rig.read(_block_frame(T))
+    finding_frame = None
+    for n in range(1, 8):
+        frame = _gpio_read_frame(T + n * 100_000)
+        # The read that shows the silence is still a read: its stop goes to the outbox, not in its place.
+        assert not isinstance(rig.read(frame), IoAnalogStopped)
+        if finding_frame is None and len(rig.board.outbox):
+            finding_frame = frame
+        rig.tick()
+
+    (stopped,) = rig.stopped
+    assert finding_frame.timing.board_time_us == T + 300_000  # 100 and 200 ms were not enough
+    assert (stopped.board_address, stopped.reason_code, stopped.reason, stopped.detected_by) == (
+        BOARD, 0, "unknown", "silence")
+    assert (stopped.board_boot_id, stopped.board_time_us) == (BOOT, T + 300_000)
+    assert rig.board.analog.stops[0].host_perf == finding_frame.index / 1e9
+    assert (rig.last_state.analog_state, rig.last_state.analog_stop_reason) == ("stopped", "unknown")
+
+
+def test_analog_state_returns_to_waiting_with_the_new_boot_in_the_posted_state():
+    rig = _AnalogRig()
+    rig.read(_block_frame(T))
+    rig.read(_gpio_read_frame(T + SILENCE_US))
+    rig.tick()
+    assert rig.last_state.analog_state == "stopped"
+
+    rig.read(_gpio_read_frame(1_000, boot_id=NEXT_BOOT))
+    rig.tick()
+
+    assert (rig.last_state.analog_state, rig.last_state.analog_stop_reason) == ("waiting", None)
+    assert len(rig.stopped) == 1  # the old boot's stop was posted once and is not posted again

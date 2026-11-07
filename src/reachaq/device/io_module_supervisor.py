@@ -376,6 +376,7 @@ class IoModuleSupervisor:
             wire_schema_version=board.wire_schema_version, commands_allowed=control.commands_allowed,
             heartbeat_active=control.lease.active, duties=control.duties, period_us=control.period_us,
             estop_latched=control.estop_latched, board_fault=control.board_fault,
+            analog_state=board.analog.state, analog_stop_reason=board.analog.stop_reason,
             silent=watch.silent.failed, detail=board.failure,
         )
 

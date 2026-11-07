@@ -21,7 +21,7 @@ from .device_interface import (IoAnalogBlock, IoAnalogStopped, IoCommandResult, 
                                IoPulseStatus, Source)
 from .io_module_control import IoModuleControl
 from .io_module_heartbeat import HeartbeatLease
-from .io_module_monitors import PulseTracker
+from .io_module_monitors import AnalogStop, AnalogStreamMonitor, PulseTracker
 from .io_module_protocol import (IO_MODULE_BOARD_TYPE, NUCLEO_H1_CHANNEL_MAP, IoChannelMap,
                                  decode_analog_flags)
 from .socketcan_jerrycan import JerryCANCmdType, JerryCANMsg, JerryCANTimestampKind
@@ -72,12 +72,16 @@ class IoModule:
         self.failure = ""
         #: Follows each TTL pulse from its start to its end.
         self.pulses = PulseTracker(channel_map, board_address=address)
+        #: Finds the analog stream stopped, by the board's flag or by silence in board time.
+        self.analog = AnalogStreamMonitor()
         #: The commands to this module, and the lease on its heartbeat.
         self.control = IoModuleControl(self, jc, channel_map, lease=HeartbeatLease(jc, address),
                                        max_on_cap_s=max_on_cap_s)
 
     def note_frame(self, message: JerryCANMsg, host_perf: float) -> None:
-        """Record what every frame from this board says of the board, before its type is read."""
+        """Record what every frame from this board says of the board, before its handler reads it.
+        Each is also evidence for the analog stream: a block runs it, and any other frame shows how
+        long it has been silent."""
         if not message.board_timing_valid:
             return
         timing = message.timing
@@ -87,15 +91,51 @@ class IoModule:
         self.last_board_us = int(timing.board_time_us)
         if previous_boot_id is not None and previous_boot_id != self.boot_id:
             self.on_new_boot(self.boot_id)
+        self._note_analog(message, host_perf)
+
+    def _note_analog(self, message: JerryCANMsg, host_perf: float) -> None:
+        """Tell the analog monitor what this frame says of the stream. Called for a frame with a timing trailer.
+
+        A flagged stop is also returned by ``translate``, as its ``IoAnalogStopped``. A stop found by
+        silence is on a frame that translates to something else, so it goes to the outbox.
+        """
+        boot_id, board_us = int(self.boot_id), int(self.last_board_us)
+        if message.type != JerryCANCmdType.ANALOG_BLOCK:
+            stop = self.analog.on_other_frame(boot_id, board_us, host_perf=host_perf)
+            if stop is not None:
+                self._log_analog_stop(stop)
+                source = IoAnalogStopped(
+                    board_address=self.address, reason_code=stop.reason_code, reason=stop.reason,
+                    detected_by=stop.detected_by,
+                )
+                source.board_boot_id = stop.boot_id
+                source.board_time_us = stop.board_us
+                self.outbox.append(source)
+            return
+        flags = decode_analog_flags(message.analog_block.flags)
+        if not flags.stopped:
+            self.analog.on_block(boot_id, board_us)
+            return
+        stop = self.analog.on_stopped_flag(boot_id, board_us, flags.reason_code, flags.reason,
+                                           host_perf=host_perf)
+        if stop is not None:
+            self._log_analog_stop(stop)
+
+    def _log_analog_stop(self, stop: AnalogStop) -> None:
+        logger.error(
+            "IO module %d: its analog stream stopped (%s, found by %s at board time %d us) and stays "
+            "stopped until the board resets", self.address, stop.reason, stop.detected_by, stop.board_us,
+        )
 
     def on_new_boot(self, boot_id: int) -> None:
         """The board has reset and forgotten what it was doing: close its pulses and its commands
-        into the outbox. What it said of itself was said by the last boot, so the supervisor asks it
-        again. No output is turned back on: the caller decides."""
+        into the outbox, and start watching its analog stream again. What it said of itself was said by
+        the last boot, so the supervisor asks it again. No output is turned back on: the caller decides."""
         self.capabilities = None
         self.wire_schema_version = None
         self.outbox.extend(self.pulses.on_reset(boot_id))
         self.control.on_board_reset(boot_id)
+        self.analog.on_new_boot(boot_id)
 
     def note_echo(self, board_us: int) -> None:
         previous = self.last_echo_board_us

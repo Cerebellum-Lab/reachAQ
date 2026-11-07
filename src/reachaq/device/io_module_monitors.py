@@ -1,7 +1,7 @@
 """What the host works out about an IO module from its frames, beyond what one frame says.
 
 ``PulseTracker`` follows each TTL pulse from its start to its end. ``AnalogStreamMonitor``
-holds no behaviour yet.
+finds the analog stream stopped, by the board's flag or by silence in board time.
 """
 
 from __future__ import annotations
@@ -21,9 +21,139 @@ logger = logging.getLogger(__name__)
 #: but can be held behind higher-priority frames, and the edge can be late.
 _INFERENCE_MARGIN_US = 5_000
 
+#: How much board time with no sample block, while other frames come, is taken as the analog
+#: stream having stopped. Blocks come every 2 ms, so this is 125 of them missing.
+_ANALOG_SILENCE_US = 250_000
+#: The reasons of a stop the host found by silence. The board gave none.
+_REASON_SILENT = "unknown"
+_REASON_NEVER_STARTED = "never_started"
+
+
+@dataclasses.dataclass(frozen=True)
+class AnalogStop:
+    """One stop of the analog stream, as the host found it.
+
+    ``detected_by`` is "flag" when the board said so in its last ``ANALOG_BLOCK`` (``reason_code``
+    and ``reason`` are then the board's), or "silence" when the host found the blocks gone. The
+    board gave no reason then: ``reason_code`` is 0 and ``reason`` is "unknown", or "never_started"
+    when no block came at all in the boot. ``board_us`` is the board time of the frame that showed
+    the stop and ``host_perf`` the host time (``perf_counter`` seconds) that frame arrived.
+    """
+
+    boot_id: int
+    board_us: int
+    reason_code: int
+    reason: str
+    detected_by: str
+    host_perf: Optional[float] = None
+
 
 class AnalogStreamMonitor:
-    """Tells a stopped analog stream from a running one: by its flag, or by silence in board time."""
+    """Tells a stopped analog stream from a running one: by its flag, or by silence in board time.
+
+    The board streams ``ANALOG_BLOCK`` from boot, 500 a second, and stops the stream itself on
+    an error, for good until it resets. It then sends one last block with a flag and the reason,
+    but that frame is best-effort and a full TX queue drops it. So the flag is the early notice
+    with the reason, and silence is the rule: a stream is stopped once ``silence_us`` of board
+    time has passed since its last block, on the evidence of any other frame from the board.
+
+    Silence is judged in board time, from the trailers, never in host time. A reader that
+    stalls delivers its frames late but in board order, so the gap it leaves between a block
+    and the frame after it is the board's own. The state is:
+
+    - ``waiting``: no block yet in this boot. The window opens with the first other frame.
+    - ``running``: a block has come, and the last is less than ``silence_us`` behind.
+    - ``stopped``: a stop is held for this boot. It stays until the board resets.
+
+    A stop is held once per boot. A new boot clears the state and keeps ``stops``, one per boot
+    at most. The reader thread feeds it and other threads read, so it is under one lock.
+    """
+
+    def __init__(self, *, silence_us: int = _ANALOG_SILENCE_US):
+        self._silence_us = silence_us
+        self._lock = threading.Lock()
+        self._stops: List[AnalogStop] = []
+        self._boot_id: Optional[int] = None
+        self._state = "waiting"
+        #: Board time of the first frame seen of this boot, and of the last block.
+        self._first_us: Optional[int] = None
+        self._last_block_us: Optional[int] = None
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            return self._state
+
+    @property
+    def stop_reason(self) -> Optional[str]:
+        """Why the stream is stopped, or None while it is not."""
+        with self._lock:
+            return self._stops[-1].reason if self._state == "stopped" else None
+
+    @property
+    def stops(self) -> Tuple[AnalogStop, ...]:
+        """Every stop found, oldest first, across boots."""
+        with self._lock:
+            return tuple(self._stops)
+
+    def on_block(self, boot_id: int, board_us: int) -> None:
+        """A block of samples came, stamped ``board_us`` (the time of its first scan)."""
+        with self._lock:
+            self._enter_boot(boot_id)
+            if self._state != "stopped":  # the board does not restart a stopped stream
+                self._state = "running"
+                self._last_block_us = board_us
+
+    def on_stopped_flag(self, boot_id: int, board_us: int, reason_code: int, reason: str, *,
+                        host_perf: Optional[float] = None) -> Optional[AnalogStop]:
+        """The board's stopped frame came. Returns the stop it makes, or None if one is held already."""
+        with self._lock:
+            self._enter_boot(boot_id)
+            if self._state == "stopped":
+                return None
+            return self._stop(AnalogStop(boot_id, board_us, reason_code, reason, "flag", host_perf))
+
+    def on_other_frame(self, boot_id: int, board_us: int, *,
+                       host_perf: Optional[float] = None) -> Optional[AnalogStop]:
+        """Any other frame from the board, stamped ``board_us``. Returns the stop it shows by silence, if any.
+
+        Before the first block the window runs from the first frame of the boot.
+        """
+        with self._lock:
+            self._enter_boot(boot_id)
+            if self._state == "stopped":
+                return None
+            if self._state == "running":
+                silent_us, reason = board_us - self._last_block_us, _REASON_SILENT
+            elif self._first_us is None:
+                self._first_us = board_us
+                return None
+            else:
+                silent_us, reason = board_us - self._first_us, _REASON_NEVER_STARTED
+            if silent_us < self._silence_us:
+                return None
+            return self._stop(AnalogStop(boot_id, board_us, 0, reason, "silence", host_perf))
+
+    def on_new_boot(self, boot_id: int) -> None:
+        """The board has reset to ``boot_id``: its stream starts again, and the stops it had are kept."""
+        with self._lock:
+            self._begin_boot(boot_id)
+
+    def _enter_boot(self, boot_id: int) -> None:
+        """A frame of another boot ends this one even if nobody said so: board time starts again at 0."""
+        if boot_id != self._boot_id:
+            self._begin_boot(boot_id)
+
+    def _begin_boot(self, boot_id: int) -> None:
+        self._boot_id = boot_id
+        self._state = "waiting"
+        self._first_us = None
+        self._last_block_us = None
+
+    def _stop(self, stop: AnalogStop) -> AnalogStop:
+        self._state = "stopped"
+        self._stops.append(stop)
+        return stop
 
 
 @dataclasses.dataclass
