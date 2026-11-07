@@ -38,6 +38,8 @@ class AnalogStop:
     board gave no reason then: ``reason_code`` is 0 and ``reason`` is "unknown", or "never_started"
     when no block came at all in the boot. ``board_us`` is the board time of the frame that showed
     the stop and ``host_perf`` the host time (``perf_counter`` seconds) that frame arrived.
+    ``resumed_board_us`` is the board time of the block that showed a stop found by silence to have
+    been a gap, and None for one that stands: a recording treats the first as a gap in its data.
     """
 
     boot_id: int
@@ -46,6 +48,7 @@ class AnalogStop:
     reason: str
     detected_by: str
     host_perf: Optional[float] = None
+    resumed_board_us: Optional[int] = None
 
 
 class AnalogStreamMonitor:
@@ -63,14 +66,18 @@ class AnalogStreamMonitor:
 
     - ``waiting``: no block yet in this boot. The window opens with the first other frame.
     - ``running``: a block has come, and the last is less than ``silence_us`` behind.
-    - ``stopped``: a stop is held for this boot. It stays until the board resets.
+    - ``stopped``: a stop is held. A flagged one stays until the board resets. One found by silence
+      stays until then, or until a block of the same boot comes: the board does not restart a
+      stopped stream, so that block shows the silence was a gap, and the state is running again.
 
-    A stop is held once per boot. A new boot clears the state and keeps ``stops``, one per boot
-    at most. The reader thread feeds it and other threads read, so it is under one lock.
+    One stop is held at a time. A new boot clears the state, and ``stops`` keeps them all. The
+    reader thread feeds it and other threads read, so it is under one lock.
     """
 
-    def __init__(self, *, silence_us: int = _ANALOG_SILENCE_US):
+    def __init__(self, *, silence_us: int = _ANALOG_SILENCE_US, board_address: int = 0):
         self._silence_us = silence_us
+        #: The address on what it logs.
+        self._board_address = board_address
         self._lock = threading.Lock()
         self._stops: List[AnalogStop] = []
         self._boot_id: Optional[int] = None
@@ -78,17 +85,23 @@ class AnalogStreamMonitor:
         #: Board time of the first frame seen of this boot, and of the last block.
         self._first_us: Optional[int] = None
         self._last_block_us: Optional[int] = None
+        self._block_after_flag_logged = False
+
+    @property
+    def status(self) -> Tuple[str, Optional[str]]:
+        """The state and why the stream is stopped (None while it is not), at one moment: a stop can
+        clear, so a reader that wants both must not read them apart."""
+        with self._lock:
+            return self._state, self._stops[-1].reason if self._state == "stopped" else None
 
     @property
     def state(self) -> str:
-        with self._lock:
-            return self._state
+        return self.status[0]
 
     @property
     def stop_reason(self) -> Optional[str]:
         """Why the stream is stopped, or None while it is not."""
-        with self._lock:
-            return self._stops[-1].reason if self._state == "stopped" else None
+        return self.status[1]
 
     @property
     def stops(self) -> Tuple[AnalogStop, ...]:
@@ -97,12 +110,36 @@ class AnalogStreamMonitor:
             return tuple(self._stops)
 
     def on_block(self, boot_id: int, board_us: int) -> None:
-        """A block of samples came, stamped ``board_us`` (the time of its first scan)."""
+        """A block of samples came, stamped ``board_us`` (the time of its first scan). After a stop
+        found by silence it shows that was a gap. After a flagged one it is not what the board said
+        would happen, which is logged once a boot, and the stop holds."""
         with self._lock:
             self._enter_boot(boot_id)
-            if self._state != "stopped":  # the board does not restart a stopped stream
+            if self._state != "stopped":
                 self._state = "running"
                 self._last_block_us = board_us
+                return
+            stop = self._stops[-1]
+            if stop.detected_by == "silence":
+                self._stops[-1] = dataclasses.replace(stop, resumed_board_us=board_us)
+                self._state = "running"
+                self._last_block_us = board_us
+            elif self._block_after_flag_logged:
+                return
+            else:
+                self._block_after_flag_logged = True
+        if stop.detected_by == "silence":
+            logger.warning(
+                "IO module %d: analog blocks are coming again at board time %d us, so the stop found by silence "
+                "at %d us was a gap of at least %d us in the stream", self._board_address, board_us, stop.board_us,
+                board_us - stop.board_us,
+            )
+        else:
+            logger.warning(
+                "IO module %d: an analog block came at board time %d us, after the board said at %d us that its "
+                "stream had stopped (%s) until it resets. The stop holds", self._board_address, board_us,
+                stop.board_us, stop.reason,
+            )
 
     def on_stopped_flag(self, boot_id: int, board_us: int, reason_code: int, reason: str, *,
                         host_perf: Optional[float] = None) -> Optional[AnalogStop]:
@@ -149,6 +186,7 @@ class AnalogStreamMonitor:
         self._state = "waiting"
         self._first_us = None
         self._last_block_us = None
+        self._block_after_flag_logged = False
 
     def _stop(self, stop: AnalogStop) -> AnalogStop:
         self._state = "stopped"

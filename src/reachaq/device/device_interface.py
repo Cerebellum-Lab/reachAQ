@@ -364,10 +364,12 @@ class IoAnalogBlock(Source):
 
 @dataclass
 class IoAnalogStopped(Source):
-    """An IO module's analog stream stopped, and does not restart until the board resets.
+    """An IO module's analog stream stopped. The board restarts it only when it resets.
 
     `detected_by` is "flag" when the board said so in its last ANALOG_BLOCK (and gave the
-    reason), or "silence" when the host found the blocks gone.
+    reason), or "silence" when the host found the blocks gone. A stop found by silence can turn out
+    to have been a gap: if a block of the same boot comes after it, the stream never stopped, and
+    the module's `IoModuleState.analog_state` goes back to "running". A flagged stop holds.
     """
     board_address: int = 0
     reason_code: int = 0

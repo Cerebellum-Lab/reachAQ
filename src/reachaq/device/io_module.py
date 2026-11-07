@@ -77,7 +77,7 @@ class IoModule:
         #: Follows each TTL pulse from its start to its end.
         self.pulses = PulseTracker(channel_map, board_address=address)
         #: Finds the analog stream stopped, by the board's flag or by silence in board time.
-        self.analog = AnalogStreamMonitor()
+        self.analog = AnalogStreamMonitor(board_address=address)
         #: The commands to this module, and the lease on its heartbeat.
         self.control = IoModuleControl(self, jc, channel_map, lease=HeartbeatLease(jc, address),
                                        max_on_cap_s=max_on_cap_s)
@@ -127,8 +127,8 @@ class IoModule:
 
     def _log_analog_stop(self, stop: AnalogStop) -> None:
         logger.error(
-            "IO module %d: its analog stream stopped (%s, found by %s at board time %d us) and stays "
-            "stopped until the board resets", self.address, stop.reason, stop.detected_by, stop.board_us,
+            "IO module %d: its analog stream stopped (%s, found by %s at board time %d us). Only a reset "
+            "of the board restarts it", self.address, stop.reason, stop.detected_by, stop.board_us,
         )
 
     def on_new_boot(self, boot_id: int) -> None:

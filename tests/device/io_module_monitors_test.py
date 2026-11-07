@@ -9,8 +9,10 @@ The analog stream monitor finds the stream stopped, by the board's flag or by si
 judged in board time, from the trailers, so a host that reads late cannot raise a false alarm.
 """
 
+import dataclasses
 import logging
 import struct
+from unittest import mock
 
 from io_module_fakes import io_frame
 
@@ -519,14 +521,100 @@ def test_analog_stream_that_starts_inside_the_window_is_not_a_stop():
     assert monitor.stops == ()
 
 
-def test_a_block_after_a_stop_does_not_start_the_analog_stream_again():
-    monitor = AnalogStreamMonitor()
+def _warnings(caplog):
+    return [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+
+
+def test_a_block_after_a_silence_stop_shows_it_was_a_gap(caplog):
+    monitor = AnalogStreamMonitor(board_address=BOARD)
     monitor.on_block(BOOT, T)
     stop = monitor.on_other_frame(BOOT, T + SILENCE_US)
+    assert stop.resumed_board_us is None
 
-    monitor.on_block(BOOT, T + SILENCE_US + 2_000)  # the board says it stays stopped until it resets
+    # The board says a real stop lasts until it resets, so this stream never stopped: 125 blocks were lost.
+    with caplog.at_level(logging.WARNING):
+        monitor.on_block(BOOT, T + SILENCE_US + 2_000)
+        monitor.on_block(BOOT, T + SILENCE_US + 4_000)
 
-    assert (monitor.state, monitor.stops) == ("stopped", (stop,))
+    assert (monitor.state, monitor.stop_reason) == ("running", None)
+    assert monitor.stops == (dataclasses.replace(stop, resumed_board_us=T + SILENCE_US + 2_000),)
+    (warning,) = _warnings(caplog)
+    assert f"IO module {BOARD}" in warning and "gap" in warning
+
+
+def test_silence_after_a_gap_is_watched_from_the_block_that_ended_it():
+    monitor = AnalogStreamMonitor()
+    monitor.on_block(BOOT, T)
+    first = monitor.on_other_frame(BOOT, T + SILENCE_US)
+    resumed_at = T + SILENCE_US + 2_000
+    monitor.on_block(BOOT, resumed_at)
+
+    assert monitor.on_other_frame(BOOT, resumed_at + SILENCE_US - 1) is None
+    second = monitor.on_other_frame(BOOT, resumed_at + SILENCE_US)
+
+    assert second.detected_by == "silence" and second.resumed_board_us is None
+    assert monitor.stops == (dataclasses.replace(first, resumed_board_us=resumed_at), second)
+
+
+def test_a_block_after_never_started_shows_that_was_a_gap_too():
+    monitor = AnalogStreamMonitor()
+    monitor.on_other_frame(BOOT, T)
+    stop = monitor.on_other_frame(BOOT, T + SILENCE_US)
+    assert stop.reason == "never_started"
+
+    monitor.on_block(BOOT, T + SILENCE_US + 2_000)
+
+    assert (monitor.state, monitor.stop_reason) == ("running", None)
+    assert monitor.stops[0].resumed_board_us == T + SILENCE_US + 2_000
+
+
+def test_a_flagged_stop_holds_and_a_block_after_it_warns_once_per_boot(caplog):
+    monitor = AnalogStreamMonitor(board_address=BOARD)
+    monitor.on_block(BOOT, T)
+    flagged = monitor.on_stopped_flag(BOOT, T + 1_000, 1, "adc_overrun")
+
+    with caplog.at_level(logging.WARNING):
+        for n in range(3):
+            monitor.on_block(BOOT, T + 2_000 + n * 2_000)
+
+    assert (monitor.state, monitor.stop_reason) == ("stopped", "adc_overrun")
+    assert monitor.stops == (flagged,)
+    (warning,) = _warnings(caplog)
+    assert f"IO module {BOARD}" in warning and "adc_overrun" in warning
+
+    # The next boot starts again, and it has a warning of its own to give.
+    monitor.on_stopped_flag(NEXT_BOOT, 1_000, 2, "dma_error")
+    monitor.on_block(NEXT_BOOT, 2_000)
+    monitor.on_block(NEXT_BOOT, 4_000)
+    assert len(_warnings(caplog)) == 2
+
+
+def test_frames_stamped_before_the_last_block_ahead_of_a_delayed_block_are_no_alarm():
+    # The frames do not all queue alike, so a block can arrive after a frame stamped later than it.
+    monitor = AnalogStreamMonitor()
+    last_block_us = T + 300_000
+    monitor.on_block(BOOT, last_block_us)
+
+    assert monitor.on_other_frame(BOOT, T) is None  # stamped before that block: silence below zero
+    assert monitor.on_other_frame(BOOT, last_block_us + SILENCE_US - 1) is None
+    monitor.on_block(BOOT, last_block_us + 2_000)  # the block that frame overtook
+    assert monitor.on_other_frame(BOOT, last_block_us + SILENCE_US) is None
+
+    assert (monitor.state, monitor.stops) == ("running", ())
+
+
+def test_status_is_the_state_and_its_reason_at_one_moment():
+    monitor = AnalogStreamMonitor()
+    assert monitor.status == ("waiting", None)
+
+    monitor.on_block(BOOT, T)
+    assert monitor.status == ("running", None)
+
+    monitor.on_other_frame(BOOT, T + SILENCE_US)
+    assert monitor.status == ("stopped", "unknown")
+
+    monitor.on_block(BOOT, T + SILENCE_US + 2_000)
+    assert monitor.status == ("running", None)
 
 
 def test_new_boot_clears_the_state_and_keeps_the_record():
@@ -708,6 +796,33 @@ def test_stop_posts_analog_stopped_once_for_silence():
     assert (stopped.board_boot_id, stopped.board_time_us) == (BOOT, T + 300_000)
     assert rig.board.analog.stops[0].host_perf == finding_frame.index / 1e9
     assert (rig.last_state.analog_state, rig.last_state.analog_stop_reason) == ("stopped", "unknown")
+
+
+def test_a_silence_stop_that_was_a_gap_goes_back_to_running_in_the_posted_state(caplog):
+    rig = _AnalogRig()
+    rig.read(_block_frame(T))
+    rig.read(_gpio_read_frame(T + SILENCE_US))
+    rig.tick()
+    assert (rig.last_state.analog_state, rig.last_state.analog_stop_reason) == ("stopped", "unknown")
+
+    with caplog.at_level(logging.WARNING):
+        rig.read(_block_frame(T + SILENCE_US + 2_000))
+        rig.tick()
+
+    assert (rig.last_state.analog_state, rig.last_state.analog_stop_reason) == ("running", None)
+    assert len(rig.stopped) == 1  # what was posted stands, and the state says what became of it
+    assert rig.board.analog.stops[0].resumed_board_us == T + SILENCE_US + 2_000
+    assert f"IO module {BOARD}" in caplog.text
+
+
+def test_the_posted_state_reads_the_analog_stream_in_one_step():
+    # Read apart, a stop that clears in between would post "stopped" with no reason.
+    rig = _AnalogRig()
+    rig.board.analog = mock.Mock(status=("stopped", "adc_overrun"))
+
+    rig.tick()
+
+    assert (rig.last_state.analog_state, rig.last_state.analog_stop_reason) == ("stopped", "adc_overrun")
 
 
 def test_analog_state_returns_to_waiting_with_the_new_boot_in_the_posted_state():

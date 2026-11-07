@@ -398,12 +398,13 @@ class IoModuleSupervisor:
     @staticmethod
     def _state_of(board: IoModule, watch: _Watch) -> IoModuleState:
         control = board.control
+        analog_state, analog_stop_reason = board.analog.status
         return IoModuleState(
             board_address=board.address, boot_id=board.boot_id, capabilities=board.capabilities,
             wire_schema_version=board.wire_schema_version, commands_allowed=control.commands_allowed,
             heartbeat_active=control.lease.active, duties=control.duties, period_us=control.period_us,
             estop_latched=control.estop_latched, board_fault=control.board_fault,
-            analog_state=board.analog.state, analog_stop_reason=board.analog.stop_reason,
+            analog_state=analog_state, analog_stop_reason=analog_stop_reason,
             silent=watch.silent.failed, detail=board.failure,
         )
 
