@@ -1996,6 +1996,27 @@ def test_a_lease_start_racing_all_power_off_does_not_leave_the_lease_running():
     assert futures[0].result(timeout=0).outcome == "superseded"
 
 
+def test_a_request_cannot_send_behind_the_stop_of_all_power_off():
+    module = _power_module()
+    futures = []
+    callers = []
+    stop = module.lease.stop
+
+    def stop_with_a_caller_arriving():
+        callers.append(_in_thread(lambda: futures.append(module.control.set_power("PWR1", 2500, max_on_s=5.0))))
+        callers[0].join(0.05)
+        stop()
+
+    module.lease.stop = stop_with_a_caller_arriving
+
+    module.control.all_power_off("session ended")
+    _join(*callers)
+
+    assert [frame[2] for frame in module.jc.pwm] == [0, 0, 0, 0]  # it found the lease stopped, so it waits for an echo
+    assert module.lease.calls == ["stop", "start"] and module.lease.active
+    assert not futures[0].done()
+
+
 def test_a_request_after_all_power_off_starts_a_lease_of_its_own():
     module = _power_module(armed=False)
     module.control.all_power_off("session ended")

@@ -181,6 +181,17 @@ def test_a_read_high_between_two_low_reads_starts_the_count_again():
     assert len(tracker.on_sampled_state(0, 50_000)) == 1
 
 
+def test_a_new_start_on_the_key_ends_what_a_low_read_armed():
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", duration_us=100, board_us=10_000))
+    assert tracker.on_sampled_state(0, 20_000) == []
+
+    tracker.on_status(_status("asserted", duration_us=100, board_us=60_000))  # the uuid has come round again
+
+    assert tracker.on_sampled_state(0, 70_000) == []  # the first low read of this pulse
+    assert len(tracker.on_sampled_state(0, 80_000)) == 1
+
+
 def test_a_read_stamped_no_later_than_the_low_one_does_not_confirm_it():
     # Reads are sampled on two contexts, so they can arrive out of order. Only time passing confirms anything.
     tracker = _tracker()
