@@ -2806,10 +2806,9 @@ def test_a_nonzero_open_at_the_end_keeps_its_deadline():
     module.control.end_pending()
 
     assert module.control.pending_deadlines == {0: 110.0}
-    assert module.control.duties == (2500, 0, 0, 0)
 
 
-def test_an_off_open_at_the_end_leaves_the_output_counted_on():
+def test_an_off_open_at_the_end_leaves_its_deadline():
     module = _power_module()
     _turned_on(module, "PWR1", 2500, max_on_s=5.0)
     module.control.set_power("PWR1", 0)
@@ -2817,6 +2816,105 @@ def test_an_off_open_at_the_end_leaves_the_output_counted_on():
     module.control.end_pending()
 
     assert set(module.control.pending_deadlines) == {0}
+
+
+def test_the_end_of_a_connection_reads_every_duty_off():
+    # The lease is stopped with it, so they are off within 2 s. A session's last state row must not say otherwise.
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500, max_on_s=5.0)
+    _turned_on(module, "PWR3", 4000, max_on_s=5.0)
+    assert module.control.duties == (2500, 0, 4000, 0)
+
+    module.control.end_pending()
+
+    assert module.control.duties == ALL_OFF
+    assert not module.lease.active
+
+
+_COMMANDS_AFTER_THE_END = {
+    "set_ttl": lambda control: control.set_ttl("TTL1", True),
+    "pulse_ttl": lambda control: control.pulse_ttl("TTL1", 1000),
+    "set_power": lambda control: control.set_power("PWR1", 2500, max_on_s=5.0),
+    "pulse_power": lambda control: control.pulse_power("PWR1", 2500, 1.0),
+    "set_power_period": lambda control: control.set_power_period(2000),
+}
+
+
+@pytest.mark.parametrize("command", _COMMANDS_AFTER_THE_END)
+def test_a_command_behind_the_end_of_a_connection_ends_at_once_as_disconnected(command):
+    # A caller past the gate on the supervisor: no tick will come to end what it registers.
+    module = _power_module(armed=False)
+    module.control.end_pending()
+    module.lease.calls.clear()
+
+    future = _COMMANDS_AFTER_THE_END[command](module.control)
+
+    result = future.result(timeout=0)
+    assert (result.outcome, result.uuid, result.refusal) == ("disconnected", 0, None)
+    assert result in module.board.outbox
+    assert module.jc.pwm == [] and module.jc.writes == [] and module.jc.pulses == []
+    assert module.lease.calls == []  # a stopped lease stays stopped
+    assert module.control.requests.take_all() == []
+
+
+def test_disconnected_comes_before_any_other_refusal():
+    module = _power_module(qualified=False)
+    module.control.end_pending()
+
+    assert module.control.set_ttl("TTL1", True).result(timeout=0).outcome == "disconnected"
+    assert module.control.set_power("PWR1", 2500, max_on_s=5.0).result(timeout=0).outcome == "disconnected"
+    assert module.control.set_power_period(2000).result(timeout=0).outcome == "disconnected"
+
+
+def test_an_off_behind_the_end_of_a_connection_still_goes():
+    # Duty 0 is never held back. It takes no uuid, since nothing is left to end a request.
+    module = _power_module()
+    _turned_on(module, "PWR2", 2500, max_on_s=5.0)
+    module.control.end_pending()
+    module.jc.pwm.clear()
+
+    result = module.control.set_power("PWR2", 0).result(timeout=0)
+
+    assert module.jc.pwm == [(BOARD, 1, 0, 0, 0)]
+    assert (result.outcome, result.uuid, result.error) == ("disconnected", 0, 0)
+    assert result in module.board.outbox
+    assert module.control.requests.take_all() == []
+    assert set(module.control.pending_deadlines) == {1}  # it is not known to have landed
+
+
+def test_an_off_behind_the_end_of_a_connection_that_cannot_go_says_why_and_does_not_raise():
+    module = _power_module()
+    module.control.end_pending()
+    module.jc.PwmSet = mock.Mock(side_effect=OSError(107, "gone"))
+
+    result = module.control.set_power("PWR1", 0).result(timeout=0)
+
+    assert (result.outcome, result.error) == ("disconnected", -107)
+
+
+def test_all_power_off_behind_the_end_of_a_connection_sends_every_off():
+    module = _power_module()
+    module.control.end_pending()
+
+    module.control.all_power_off("test")
+
+    assert sorted(frame[1] for frame in module.jc.pwm) == [0, 1, 2, 3]
+    assert all(frame[2] == 0 and frame[4] == 0 for frame in module.jc.pwm)
+
+
+def test_a_new_connection_lets_commands_go_again():
+    module = _power_module()
+    module.control.end_pending()
+    assert module.control.closed
+
+    module.control.reopen()
+
+    assert not module.control.closed
+    module.control.set_ttl("TTL1", True)
+    assert len(module.jc.writes) == 1
+    module.lease.active = True
+    module.board.echo_seen.set()
+    _turned_on(module, "PWR1", 2500, max_on_s=5.0)
     assert module.control.duties == (2500, 0, 0, 0)
 
 

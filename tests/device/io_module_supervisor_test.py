@@ -653,31 +653,121 @@ def test_any_try_being_acked_ends_the_tries():
     assert rig.lease.active and rig.board.failure == ""
 
 
-def test_no_lease_runs_while_an_off_stands_unanswered():
-    # That output may still be on: a lease started for another one would keep it on past its bound.
-    rig = Rig()
-    rig.turn_on(max_on_s=5.0)
+def _gave_up_on(rig, *channels):
+    """Outputs the board has accepted and has then answered none of its offs for."""
+    for channel in channels:
+        rig.turn_on(channel, max_on_s=5.0)
     rig.run(6.0)
     assert not rig.lease.active
+    assert len(rig.offs) == 3 * len(channels)
 
-    future = rig.control.set_power("PWR2", 2500, max_on_s=5.0)
-    assert rig.lease.active
 
-    rig.step()
+def test_no_lease_starts_while_an_off_stands_unanswered():
+    # That output may still be on: its first HEARTBEAT would restart the board's 2 s timer, and keep it on
+    # past its bound.
+    rig = Rig()
+    _gave_up_on(rig, "PWR1")
 
-    assert not rig.lease.active
-    assert future.result(timeout=0).refusal == "no_echo"
-    assert "PWR1" in rig.state.detail
+    result = rig.control.set_power("PWR2", 2500, max_on_s=5.0).result(timeout=0)
+
+    assert (result.outcome, result.refusal, result.uuid) == ("refused", "no_echo", 0)
+    assert rig.lease.starts == 0 and not rig.lease.active
     assert len(rig.ons) == 1
+    rig.step()
+    assert result in rig.posted
+    assert "PWR1" in rig.state.detail
 
-    # An off the board answers lifts it.
+
+def test_an_off_the_board_answers_lifts_the_refusal():
+    rig = Rig()
+    _gave_up_on(rig, "PWR1")
+
     rig.control.set_power("PWR1", 0)
     rig.ack()
-    rig.step()
-    rig.control.set_power("PWR2", 2500, max_on_s=5.0)
-    rig.step()
+    future = rig.control.set_power("PWR2", 2500, max_on_s=5.0)  # with no tick since
 
+    assert not future.done()
+    assert rig.lease.starts == 1
+    rig.step()
     assert rig.lease.active and rig.state.detail == ""
+
+
+def test_a_new_boot_lifts_the_refusal():
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=1000))  # the boot a later new boot differs from
+    _gave_up_on(rig, "PWR1")
+
+    rig.read(sampled_gpio_read_frame(0, board_us=1000, boot_id=0xB008))
+    future = rig.control.set_power("PWR2", 2500, max_on_s=5.0)
+
+    assert not future.done()
+    assert rig.lease.starts == 1
+
+
+def test_the_refusal_stands_until_every_output_given_up_on_is_answered():
+    rig = Rig()
+    _gave_up_on(rig, "PWR1", "PWR2")
+
+    rig.control.set_power("PWR1", 0)
+    rig.ack()
+
+    assert rig.control.set_power("PWR3", 2500, max_on_s=5.0).result(timeout=0).refusal == "no_echo"
+    rig.control.set_power("PWR2", 0)
+    rig.ack()
+    assert not rig.control.set_power("PWR3", 2500, max_on_s=5.0).done()
+
+
+def test_an_off_lost_without_its_ack_does_not_lift_the_refusal():
+    rig = Rig()
+    _gave_up_on(rig, "PWR1")
+
+    rig.control.set_power("PWR1", 0)  # no answer
+    rig.run(1.0)
+
+    assert rig.control.set_power("PWR2", 2500, max_on_s=5.0).result(timeout=0).refusal == "no_echo"
+    assert rig.lease.starts == 0
+
+
+def test_a_request_waiting_for_the_echo_when_the_tries_end_is_refused_and_sends_nothing():
+    rig = Rig()
+    rig.turn_on("PWR1", max_on_s=0.5)
+    rig.run(0.75)
+    assert len(rig.offs) == 2
+    rig.board.forget_echo()
+    waiting = rig.control.set_power("PWR2", 2500, max_on_s=5.0)
+    assert not waiting.done()
+
+    rig.run(0.5)
+
+    assert len(rig.offs) == 3 and "PWR1" in rig.board.failure
+    assert waiting.result(timeout=0).refusal == "no_echo"
+    assert len(rig.ons) == 1 and not rig.lease.active
+
+
+def test_an_off_answered_just_before_it_was_given_up_on_leaves_nothing_standing():
+    # The supervisor read the deadline, then the reader's ACK took it away.
+    rig = Rig()
+    rig.turn_on("PWR1", max_on_s=5.0)
+    due_at = rig.control.pending_deadlines[0]
+    rig.control.set_power("PWR1", 0)
+    rig.ack()
+    assert rig.control.pending_deadlines == {}
+
+    rig.control.give_up_off(0, due_at)
+
+    assert not rig.control.set_power("PWR2", 2500, max_on_s=5.0).done()
+
+
+def test_giving_up_on_a_deadline_since_replaced_says_nothing_of_the_new_one():
+    rig = Rig()
+    rig.turn_on("PWR1", max_on_s=5.0)
+    due_at = rig.control.pending_deadlines[0]
+    rig.step()
+    rig.turn_on("PWR1", max_on_s=5.0)
+
+    rig.control.give_up_off(0, due_at)
+
+    assert not rig.control.set_power("PWR2", 2500, max_on_s=5.0).done()
 
 
 def test_deadline_off_acked_keeps_lease_for_idle():
@@ -1409,6 +1499,32 @@ def test_stop_ends_a_request_that_came_in_behind_its_offs():
     assert rig.ons == []
 
 
+def test_the_last_state_of_a_connection_reads_every_duty_off():
+    # The offs of the stop end as ``disconnected``, so nothing else would say so, and a session's last row would
+    # read the output on. The lease has stopped: it is off within 2 s.
+    rig = Rig()
+    rig.turn_on("PWR1", max_on_s=5.0)
+    rig.step()
+    assert rig.state.duties == (2500, 0, 0, 0)
+
+    rig.supervisor.stop("disconnect")
+
+    assert rig.state.duties == (0, 0, 0, 0)
+    assert not rig.state.heartbeat_active
+    assert set(rig.control.pending_deadlines) == {0}
+    assert [result.command for result in rig.results("disconnected")].count("pwm") == 4
+
+
+def test_a_request_behind_the_end_of_a_connection_is_not_left_open():
+    rig = Rig()
+    rig.supervisor.stop("disconnect")
+
+    result = rig.control.set_power("PWR1", 2500, max_on_s=5.0).result(timeout=0)
+
+    assert (result.outcome, result.uuid) == ("disconnected", 0)
+    assert rig.lease.starts == 0 and rig.ons == []
+
+
 def test_stop_goes_on_past_a_module_it_cannot_close(caplog):
     rig = Rig()
     other = rig.bank.board(9)
@@ -1670,6 +1786,21 @@ def test_connect_forgets_when_the_modules_were_last_heard_before_its_supervisor_
     device.disconnect()
 
     assert heard_at_start == [None]
+
+
+def test_connect_opens_what_the_last_connection_closed_before_its_supervisor_starts(recording, monkeypatch):
+    # An off past its deadline is the new supervisor's first act, and it must be able to follow it.
+    device = _device()
+    recording.device = device
+    board = device.io_modules.board(BOARD)
+    board.control.end_pending()
+    closed_at_start = []
+    monkeypatch.setattr(recording, "start", lambda self: closed_at_start.append(board.control.closed))
+
+    device.connect()
+    device.disconnect()
+
+    assert closed_at_start == [False]
 
 
 def test_disconnect_twice_stops_it_once(recording):

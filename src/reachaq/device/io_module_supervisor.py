@@ -284,7 +284,8 @@ class IoModuleSupervisor:
     def _enforce_deadlines(self, board: IoModule, watch: _Watch, now: float) -> None:
         """An output past its deadline is sent duty 0 until the board answers, up to ``_OFF_TRIES``
         times. This goes on with the lease stopped and the stored duty 0: the board may not have
-        had the off that says so. Then the lease stops, which the board will notice by itself.
+        had the off that says so. Then the lease stops, which the board will notice by itself, and the
+        control refuses every non-zero until an off is answered or the board resets.
         """
         control = board.control
         pending = control.pending_deadlines
@@ -306,6 +307,7 @@ class IoModuleSupervisor:
                 control.set_power(name, 0)
             else:
                 off.gave_up = True
+                control.give_up_off(pwm_channel, due_at)
                 self._fail(board, f"{name} is past its deadline and {_OFF_TRIES} offs were not acknowledged")
         # That output may still be on. A lease started for another would keep it on past its bound.
         if control.lease.active and any(off.gave_up for off in watch.offs.values()):

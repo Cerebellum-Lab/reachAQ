@@ -204,6 +204,9 @@ _GPIO_INSTANCE = 0
 class _Deadline:
     """When a power output must be off by. Each send has its own, told apart by identity."""
     at: float
+    #: The supervisor's offs for it all went unanswered, so the output may still be on. It goes with the
+    #: deadline: an accepted off clears that, and a new boot replaces it.
+    off_given_up: bool = False
 
 
 @dataclasses.dataclass(eq=False)
@@ -233,7 +236,7 @@ class IoModuleControl:
     result, which is also posted through the module's outbox. So does a command that ends here
     for any other reason: ``send_failed`` when its frame could not go out, ``superseded`` when a
     later off replaced it before it went, ``board_reset`` when the board reset before it was
-    answered, ``disconnected`` when the supervisor stopped first. Every other result comes with the
+    answered, ``disconnected`` when the supervisor has stopped. Every other result comes with the
     board's ACK, so a Future resolves when the ACK is read, or as ``ack_lost`` when
     ``expire_requests`` finds it overdue. No command is sent twice by this class: duty 0 may be, and
     the supervisor does that.
@@ -247,7 +250,9 @@ class IoModuleControl:
     and be refused. Each one that goes out sets its output's deadline, which the supervisor
     enforces with an off. The rule that keeps a valve from staying open is that an output that
     may be on has a deadline: only an accepted off clears one, and then only if nothing newer is
-    in flight on that output, and a command that took no effect gives back what it replaced.
+    in flight on that output, and a command that took no effect gives back what it replaced. While
+    the supervisor has given up on the off of one, every non-zero is refused and no lease starts: its
+    first HEARTBEAT would restart the board's 2 s timer, and keep that output on past its bound.
 
     The stored duties say what the board has confirmed, not what was asked for, so they change
     only on an ACK of 0, a refusal that says every output went off, a new boot, a gap in its
@@ -288,6 +293,8 @@ class IoModuleControl:
         self._period_us: Optional[int] = None
         self._board_fault = False
         self._estop_latched = False
+        # No supervisor is left to end a command: see end_pending.
+        self._closed = False
         #: When each of the last new boots was seen, as far back as ``RESET_WINDOW_S``.
         self._recent_boots: Deque[float] = collections.deque()
         #: The failure a reset storm has set, and what to leave behind when the storm is over: that
@@ -335,6 +342,11 @@ class IoModuleControl:
     def reset_storm(self) -> bool:
         """The module has been resetting over and over, and ``RESET_WINDOW_S`` has not yet passed since."""
         return bool(self._storm_failure)
+
+    @property
+    def closed(self) -> bool:
+        """The supervisor has stopped, so every command ends at once as ``disconnected`` until ``reopen``."""
+        return self._closed
 
     def estop(self, reason: str) -> None:
         """Stop the power outputs, and refuse every non-zero duty until ``release_estop``.
@@ -530,21 +542,24 @@ class IoModuleControl:
         request = {"pwm_channel": 0, "duty_permyriad": 0, "period_us": period_us}
         with self._send_lock:
             with self._lock:
+                closed = self._closed
                 refusal = None
                 if not self.commands_allowed:
                     refusal = IoRefusal.NOT_QUALIFIED
                 elif (any(self._duties) or any(self._nonzero_in_flight) or self._awaiting_echo
                       or self._deadlines):
                     refusal = IoRefusal.OUTPUTS_ON
-                else:
+                elif not closed:
                     uuid, future = self.requests.register(
                         "pwm_period", None, request, pwm_refusal,
                         on_end=functools.partial(self._power_off_ended, 0, period_us),
                     )
-            if refusal is None:
+            if not closed and refusal is None:
                 self._send(uuid, "pwm_period", None,
                            lambda uuid: self._jc.PwmSet(self.board.address, 0, 0, period_us, uuid))
                 return future
+        if closed:
+            return self._end_unsent("pwm_period", None, request, "disconnected")
         return self._refuse("pwm_period", None, request, refusal)
 
     def all_power_off(self, reason: str) -> None:
@@ -574,14 +589,27 @@ class IoModuleControl:
             self.lease.stop()
             return True
 
+    def give_up_off(self, pwm_channel: int, due_at: float) -> None:
+        """The supervisor's offs for the deadline ``due_at`` all went unanswered, so that output may still
+        be on: every non-zero is refused while the deadline stands. Under the lock an ACK clears a deadline
+        under, so an off answered just now, or a deadline since replaced, leaves nothing standing."""
+        with self._lock:
+            deadline = self._deadlines.get(pwm_channel)
+            if deadline is not None and deadline.at == due_at:
+                deadline.off_given_up = True
+
     def end_pending(self) -> None:
         """No tick will come for this module again, so nothing else would end what is still open, and a
-        caller may be waiting on its Future. All of it ends as ``disconnected``, into the outbox. What
-        has gone out may have taken effect, so its deadline stands. A request that came in behind the
-        last off may have started a lease, and with no supervisor left that stops too.
+        caller may be waiting on its Future. All of it ends as ``disconnected``, into the outbox, and so
+        does every command from here until ``reopen``. What has gone out may have taken effect, so its
+        deadline stands. A request that came in behind the last off may have started a lease, and with no
+        supervisor left that stops too. With the lease stopped every output is off within 2 s, so the
+        stored duties read 0, whatever became of the offs now closed.
         """
         with self._send_lock:
             with self._lock:
+                self._closed = True
+                self._duties = [0] * len(self._duties)
                 waiting = list(self._awaiting_echo)
                 self._awaiting_echo.clear()
                 in_flight = self.requests.take_all()
@@ -589,6 +617,11 @@ class IoModuleControl:
         self.board.outbox.extend(self.requests.close(in_flight, "disconnected"))
         for order in waiting:
             self._end_unsent(order.command, order.channel, order.request, "disconnected", future=order.future)
+
+    def reopen(self) -> None:
+        """A new connection, with a supervisor of its own to end what is asked for: commands go again."""
+        with self._lock:
+            self._closed = False
 
     def service(self) -> None:
         """What no frame and no caller sets off: lost ACKs, and the requests waiting for the echo.
@@ -680,10 +713,16 @@ class IoModuleControl:
         self._resets_not_logged = 0
 
     def _submit(self, command: str, channel: str, request: dict, send: Callable[[int], int]) -> Future:
-        """Register a command with the table, then send it: an ACK that comes back at once finds its entry."""
-        if not self.commands_allowed:
+        """Register a command with the table, then send it: an ACK that comes back at once finds its entry.
+        Under the lock ``end_pending`` empties the table under, so that nothing is registered behind it."""
+        with self._lock:
+            closed, allowed = self._closed, self.commands_allowed
+            if allowed and not closed:
+                uuid, future = self.requests.register(command, channel, request, gpio_refusal)
+        if closed:
+            return self._end_unsent(command, channel, request, "disconnected")
+        if not allowed:
             return self._refuse(command, channel, request, IoRefusal.NOT_QUALIFIED)
-        uuid, future = self.requests.register(command, channel, request, gpio_refusal)
         self._send(uuid, command, channel, send)
         return future
 
@@ -739,14 +778,16 @@ class IoModuleControl:
         return float(seconds)
 
     def _power_on_refusal(self) -> Optional[IoRefusal]:
-        """What stops a non-zero duty, in the firmware's order. The range has been checked by now.
-        Called with ``self._lock`` held, so that the answer still stands when the send is decided."""
+        """What stops a non-zero duty, in the firmware's order, then the host's own. The range has been checked
+        by now. Called with ``self._lock`` held, so that the answer still stands when the send is decided."""
         if self._board_fault:
             return IoRefusal.BOARD_FAULT
         if self._estop_latched:
             return IoRefusal.ESTOP_LATCHED
         if not self.commands_allowed:
             return IoRefusal.NOT_QUALIFIED
+        if any(deadline.off_given_up for deadline in self._deadlines.values()):
+            return IoRefusal.NO_ECHO
         return None
 
     def _power_on(self, command: str, channel: str, pwm_channel: int, duty: int, on_s: float,
@@ -756,8 +797,9 @@ class IoModuleControl:
         send_now = start_lease = False
         with self._send_lock:
             with self._lock:
-                refusal = self._power_on_refusal()
-                if refusal is None:
+                closed = self._closed
+                refusal = None if closed else self._power_on_refusal()
+                if refusal is None and not closed:
                     send_now = self.lease.active and self.board.echo_seen.is_set() and not self._awaiting_echo
                     if send_now:
                         uuid = self._prepare_send(order)
@@ -775,6 +817,8 @@ class IoModuleControl:
                 self._send_power_on(uuid, order)
             elif start_lease:
                 self._start_lease_for(order)
+        if closed:
+            return self._end_unsent(command, channel, request, "disconnected")
         if refusal is not None:
             return self._refuse(command, channel, request, refusal)
         self.wake_supervisor()
@@ -848,15 +892,20 @@ class IoModuleControl:
     def _power_off(self, channel: str, pwm_channel: int) -> Future:
         """Duty 0, which goes out whatever else is wrong. A request for this output still waiting for
         the echo was asked for before this, so it ends first: it must not turn the output on after the
-        off, even if this one finds no uuid."""
+        off, even if this one finds no uuid. Behind ``end_pending`` it goes too, with no uuid, since no
+        tick would end its request, and it ends here as ``disconnected``."""
         request = {"pwm_channel": pwm_channel, "duty_permyriad": 0, "period_us": 0}
         with self._send_lock:
             with self._lock:
+                closed = self._closed
                 superseded = [order for order in self._awaiting_echo if order.pwm_channel == pwm_channel]
                 for order in superseded:
                     self._awaiting_echo.remove(order)
             for order in superseded:
                 self._end_unsent(order.command, order.channel, order.request, "superseded", future=order.future)
+            if closed:
+                return self._end_unsent("pwm", channel, request, "disconnected",
+                                        error=self._send_off_with_no_uuid(pwm_channel))
             self.expire_requests()  # a lapsed command must not be what costs this off its uuid
             try:
                 uuid, future = self.requests.register(
@@ -875,11 +924,15 @@ class IoModuleControl:
         this is all the host learns: ``ack_lost``, with the deadline left for the supervisor's next try."""
         logger.error("IO module %d: all its uuids are in flight, so the off to %s goes with none",
                      self.board.address, channel)
-        try:
-            rc = self._jc.PwmSet(self.board.address, pwm_channel, 0, 0, 0)
-        except Exception as exc:  # the transport returns -errno, but python-can raises its own
-            rc = _send_error(exc)
+        rc = self._send_off_with_no_uuid(pwm_channel)
         return self._end_unsent("pwm", channel, request, "ack_lost" if rc == 0 else "send_failed", error=rc)
+
+    def _send_off_with_no_uuid(self, pwm_channel: int) -> int:
+        """One duty 0 with uuid 0. 0, or the negative errno of why it did not go."""
+        try:
+            return self._jc.PwmSet(self.board.address, pwm_channel, 0, 0, 0)
+        except Exception as exc:  # the transport returns -errno, but python-can raises its own
+            return _send_error(exc)
 
     def _power_on_ended(self, order: _PowerOn, result: IoCommandResult) -> None:
         """A non-zero duty's result. With no answer the board has most likely acted, so its

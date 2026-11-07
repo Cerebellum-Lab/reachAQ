@@ -1331,6 +1331,7 @@ class CanDevice(Device):
             return
         for board in bank.boards():
             board.last_frame_host_perf = None  # a frame of the last connection says nothing of this one
+            board.control.reopen()  # the last supervisor's stop closed it
         interface = self._interface
         self._io_supervisor = IoModuleSupervisor(
             bank,
