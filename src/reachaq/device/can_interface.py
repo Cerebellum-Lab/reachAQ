@@ -16,6 +16,7 @@ a list of data sets that are then propagated to the rest of the application.
 import logging
 import inspect
 import math
+import threading
 import time
 import warnings
 import dataclasses
@@ -462,6 +463,8 @@ class CanInterface(DeviceInterface):
         self._board_sequences: Dict[int, BoardSequenceTracker] = {}
         self._time_sync_requests = {}
         self._next_time_sync_request_id = 1
+        # The pellet's check thread, the IO supervisor and the reader all use the two above.
+        self._time_sync_lock = threading.Lock()
 
         self._servo_configs = {}
         self.load_config = ServoConfig()
@@ -1800,15 +1803,18 @@ class CanInterface(DeviceInterface):
             address = self.pellet_address
         if request is None or address is None:
             return False
-        request_id = self._next_time_sync_request_id
-        self._next_time_sync_request_id = (request_id + 1) & 0xFFFFFFFF
-        host_send_ns = time.perf_counter_ns()
-        self._time_sync_requests[request_id] = host_send_ns
-        if request(address, request_id, host_send_ns) != 0:
-            self._time_sync_requests.pop(request_id, None)
-            return False
-        while len(self._time_sync_requests) > 128:
-            self._time_sync_requests.pop(next(iter(self._time_sync_requests)))
+        with self._time_sync_lock:
+            request_id = self._next_time_sync_request_id
+            self._next_time_sync_request_id = (request_id + 1) & 0xFFFFFFFF
+            host_send_ns = time.perf_counter_ns()
+            self._time_sync_requests[request_id] = host_send_ns
+        sent = request(address, request_id, host_send_ns) == 0
+        with self._time_sync_lock:
+            if not sent:
+                self._time_sync_requests.pop(request_id, None)
+                return False
+            while len(self._time_sync_requests) > 128:
+                self._time_sync_requests.pop(next(iter(self._time_sync_requests)))
         return True
 
     @staticmethod
@@ -1984,7 +1990,8 @@ class CanInterface(DeviceInterface):
     def _translate_time_sync(self, message) -> BoardTimeSync:
         response = message.time_sync_response
         request_id = int(response.request_id)
-        host_send_ns = self._time_sync_requests.pop(request_id, None)
+        with self._time_sync_lock:
+            host_send_ns = self._time_sync_requests.pop(request_id, None)
         model = {}
         timing = getattr(message, "timing", None)
         if (

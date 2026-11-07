@@ -13,6 +13,7 @@ silence) goes to the board's ``outbox``, and the supervisor posts it.
 from __future__ import annotations
 
 import collections
+import logging
 import threading
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
@@ -24,6 +25,8 @@ from .io_module_monitors import PulseTracker
 from .io_module_protocol import (IO_MODULE_BOARD_TYPE, NUCLEO_H1_CHANNEL_MAP, IoChannelMap,
                                  decode_analog_flags)
 from .socketcan_jerrycan import JerryCANCmdType, JerryCANMsg, JerryCANTimestampKind
+
+logger = logging.getLogger(__name__)
 
 #: Bit 0 of the timing trailer's flags: the board merged several changes into this message.
 _TIMING_FLAG_COALESCED = 0x01
@@ -64,6 +67,9 @@ class IoModule:
         self.last_echo_board_us: Optional[int] = None
         #: Sources a frame could not return, for the supervisor to post.
         self.outbox: Deque[Source] = collections.deque()
+        #: What went wrong that cost this module its heartbeat, for ``IoModuleState.detail``. Empty
+        #: if nothing has. It stays until a caller starts a new lease.
+        self.failure = ""
         #: Follows each TTL pulse from its start to its end.
         self.pulses = PulseTracker(channel_map, board_address=address)
         #: The commands to this module, and the lease on its heartbeat.
@@ -83,7 +89,10 @@ class IoModule:
             self.on_new_boot(self.boot_id)
 
     def on_new_boot(self, boot_id: int) -> None:
-        """The board has reset and forgotten what it was doing: close its pulses into the outbox."""
+        """The board has reset and forgotten what it was doing: close its pulses into the outbox.
+        What it said of itself was said by the last boot, so the supervisor asks it again."""
+        self.capabilities = None
+        self.wire_schema_version = None
         self.outbox.extend(self.pulses.on_reset(boot_id))
 
     def note_echo(self, board_us: int) -> None:
@@ -135,6 +144,14 @@ class IoModuleBank:
         """The modules seen or asked for so far, by address."""
         with self._boards_lock:
             return tuple(self._boards[address] for address in sorted(self._boards))
+
+    def stop_all(self, reason: str) -> None:
+        """Every output of every module off and every lease stopped. It does not wait for the ACKs."""
+        for board in self.boards():
+            try:
+                board.control.all_power_off(reason)
+            except Exception:  # the other modules must not depend on this one
+                logger.exception("IO module %d: could not turn its outputs off (%s)", board.address, reason)
 
     def translate(self, message: JerryCANMsg) -> Optional[Source]:
         """Read one frame from an IO module. Returns its Source, or None when it is consumed or ignored."""

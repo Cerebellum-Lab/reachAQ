@@ -65,6 +65,7 @@ from .device_interface import (
     IoModuleState,
 )
 from .io_module import IoModuleBank
+from .io_module_supervisor import IoModuleSupervisor
 
 
 logger = get_verbose_logger(__name__)
@@ -487,6 +488,8 @@ class CanDevice(Device):
         self._commands_handler_thread: Optional[threading.Thread] = None
         self._commands_handler_watchdog_perf_c = math.nan
         self._pellet_status_check_thread: Optional[threading.Thread] = None
+        self._io_supervisor: Optional[IoModuleSupervisor] = None
+        self._reader_watchdog: Optional[Callable[[], float]] = None
         self._next_clock_sync_perf = time.perf_counter() + 30.0
         # Optional latency-record hook, called as (stage, fields) from the
         # thread that reaches each stage: the caller (enqueue), the command
@@ -1307,6 +1310,29 @@ class CanDevice(Device):
         board.kind = kind
         board.ctx = ctx
         self._end_stopped_commands(self._stop_reason, cur_commands)
+
+    def set_reader_watchdog(self, stamp: Callable[[], float]) -> None:
+        """How to read the CAN reader thread's stamp. That thread is ``DeviceConnection``'s, not
+        this class's, and the IO supervisor counts a reader it cannot read as stale."""
+        self._reader_watchdog = stamp
+        supervisor = self._io_supervisor
+        if supervisor is not None:
+            supervisor.reader_stamp = stamp
+
+    def _start_io_supervisor(self) -> None:
+        bank = self.io_modules
+        if bank is None:
+            return
+        interface = self._interface
+        self._io_supervisor = IoModuleSupervisor(
+            bank,
+            reader_stamp=self._reader_watchdog,
+            writer_stamp=lambda: self._commands_handler_watchdog_perf_c,
+            post=lambda source: self.notify_data([source]),
+            request_capabilities=interface.request_capabilities,
+            request_clock_sync=interface.request_clock_sync,
+        )
+        self._io_supervisor.start()
 
     def _put_to_cmd_queue(self, obj):
         if self._want_exit.is_set():
@@ -2133,6 +2159,7 @@ class CanDevice(Device):
             target=self._command_handler, name="CanCommandHandler", daemon=True)
         thread.start()
         self._commands_handler_thread = thread  # only assign after start
+        self._start_io_supervisor()
         thread = self._pellet_status_check_thread
         if thread is not None and thread.is_alive():
             logger.debug("PelletStatus check thread already alive")
@@ -2195,6 +2222,10 @@ class CanDevice(Device):
                     self._write_stepper_stop("teardown: the CAN device is disconnecting", quiet=True)
         except Exception:
             logger.exception("Pellet stop before the device disconnect failed")
+        # Next, with the bus and both CAN threads still up: every IO output off, every lease stopped.
+        supervisor, self._io_supervisor = self._io_supervisor, None
+        if supervisor is not None:
+            supervisor.stop("disconnect")
         with self._disconnect_lock:
             self._want_exit.set()
             with self._command_execution_lock:

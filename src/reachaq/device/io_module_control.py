@@ -274,6 +274,12 @@ class IoModuleControl:
             return self._period_us
 
     @property
+    def outputs_quiet(self) -> bool:
+        """No output is on, may be on, or is about to be: an output that may be on has a deadline."""
+        with self._lock:
+            return not (self._deadlines or self._awaiting_echo)
+
+    @property
     def board_fault(self) -> bool:
         """The board has said its watchdog did not start, so it will refuse every non-zero duty."""
         return self._board_fault
@@ -644,3 +650,5 @@ class IoModuleControl:
                      result.channel or "every output", result.refusal, meaning)
         if stop_lease:
             self.lease.stop()
+        if result.refusal == IoRefusal.NO_HEARTBEAT:  # after the stop: a running lease clears a failure
+            self.board.failure = "outputs may be off: the board said its heartbeat had timed out"

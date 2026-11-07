@@ -20,11 +20,8 @@ import pytest
 from io_module_fakes import ack_frame, io_frame, pulse_status_frame, sampled_gpio_read_frame
 
 from reachaq.device import (
-    CanDevice,
     CanInterface,
-    DeviceApi,
     IoCommandResult,
-    Target,
 )
 from reachaq.device.device_interface import IoDigitalState, IoPulseStatus
 from reachaq.device.io_module import IoModule, IoModuleBank
@@ -205,26 +202,8 @@ def test_a_cancelled_future_does_not_stop_the_result_being_reported():
     assert [r.outcome for r in table.expire()] == ["ack_lost"]
 
 
-def test_io_ack_timeout_raises_no_can_failure():
-    reported = []
-    device = CanDevice(
-        api=DeviceApi(message_callback=lambda kind, response: None),
-        force_emulation=True,
-        required_targets=(Target.PELLET_DEVICE,),
-        failure_callback=reported.append,
-    )
-    clock = FakeClock()
-    table = IoRequestTable(BOARD, now=clock)
-    uuid, future = _pwm(table, duty_permyriad=2500)
-
-    clock.now += 1.0
-    results = table.expire()
-
-    assert [r.uuid for r in results] == [uuid]
-    assert future.result(timeout=0).outcome == "ack_lost"
-    assert reported == []
-    for board in device._boards_pending_ctx.values():
-        assert board.uuid is None and not board.uuid_ack_timeout_engaged
+# That a lost ACK reaches no CAN failure takes the supervisor, which carries it out of this table:
+# io_module_supervisor_test.py, test_io_ack_timeout_raises_no_can_failure.
 
 
 # --- TTL write and pulse ------------------------------------------------------------------
