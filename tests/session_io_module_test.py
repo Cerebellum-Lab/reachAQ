@@ -7,6 +7,7 @@ stay in device.csv. These tests pin where each message goes and what io_digital.
 """
 
 import csv
+import hashlib
 import json
 import threading
 import time
@@ -32,6 +33,7 @@ from reachaq.device.device_interface import (
 )
 from reachaq.device.io_module_protocol import NUCLEO_H1_CHANNEL_MAP
 from reachaq.device.socketcan_jerrycan import JerryCANTimestampKind
+from reachaq.app.model import session_data_recorder as recorder_module
 from reachaq.app.model.io_analog_spool import IoAnalogSnapshot, IoAnalogSpool
 from reachaq.app.model.session_boundary import SessionBoundary
 from reachaq.app.model.session_data_recorder import (
@@ -174,7 +176,7 @@ def _forbidden(cls, value):
 
 
 def _record(tmp_path, session, post, *, before_start=None, recorder_kwargs=None, boundary=False,
-            frames=None):
+            frames=None, source_manifest=(), end_perf=11.0):
     """Arm, start, post, stop with the real writer. Returns (stop's result, the session directory)."""
     project = _project(tmp_path, session)
     session_dir = Path(project.get_session_path().location)
@@ -183,7 +185,7 @@ def _record(tmp_path, session, post, *, before_start=None, recorder_kwargs=None,
         Path(project.get_frame_timing_path()).write_text(frames, encoding="utf-8")
     recorder = _recorder(**(recorder_kwargs or {}))
     try:
-        recorder.arm(project)
+        recorder.arm(project, source_manifest=source_manifest)
         if before_start is not None:
             before_start(recorder)
         recorder.commit_start(START_PERF, START_WALL, boundary=(
@@ -192,7 +194,7 @@ def _record(tmp_path, session, post, *, before_start=None, recorder_kwargs=None,
             if boundary else None
         ))
         post(recorder)
-        result = recorder.stop(11.0)
+        result = recorder.stop(end_perf)
     finally:
         recorder.close()
     return result, session_dir
@@ -1077,3 +1079,292 @@ def test_a_session_that_knows_its_channel_map_but_has_no_spool_still_has_an_empt
 
     with _analog_h5(Path(project.get_session_path().location)) as published:
         assert list(published) == []
+
+
+# --- The streams in the manifest, and what makes a session incomplete --------------------------
+
+#: The sources the app builds for a session with IO modules (_build_session_source_manifest).
+IO_SOURCES = (
+    {"id": "io_module.digital", "kind": "io_digital_events", "path": "streams/io_digital.csv"},
+    {"id": "io_module.analog", "kind": "io_analog", "path": "streams/io_analog.h5"},
+)
+
+
+def _sources(result):
+    return {source["id"]: source for source in result["enabledSources"]}
+
+
+def _stopped_at(perf, **kwargs):
+    """A stop whose event time is `perf`, so the test says what offset the session sees."""
+    source = _stopped(**kwargs)
+    source.event_perf_time = perf
+    return source
+
+
+def _stream(recorder, sequences, *, address=8, boot=7):
+    for sequence in sequences:
+        perf = 10.5 + sequence * 0.002
+        _post_analog(recorder, _io_block(perf, address=address, boot=boot, sequence=sequence), perf)
+
+
+def test_a_stopped_stream_makes_the_session_incomplete(tmp_path):
+    def post(recorder):
+        _stream(recorder, range(1, 4))
+        _post_stopped(recorder, _stopped_at(130.0, board_us=120_000_000, reason="adc_overrun"), 130.0)
+
+    result, session_dir = _record(
+        tmp_path, 50, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES, end_perf=140.0)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["persistenceStatus"] == "failed"
+    assert analog["failure"] == "board 8 analog stream stopped at +120.000 s: adc_overrun (found by flag)"
+    assert analog["diagnostics"]["stops"] == [{
+        "boardAddress": 8, "bootId": 7, "boardTimeUs": 120_000_000, "reason": "adc_overrun",
+        "detectedBy": "flag", "offsetSeconds": pytest.approx(120.0),
+    }]
+    assert analog["sampleCount"] == 3    # the data that was recorded stays, and is called incomplete
+    assert result["sessionComplete"] is False
+    assert result["incompleteReasons"] == (f"io_module.analog incomplete: {analog['failure']}",)
+    # The other IO source, and the files, are not touched by it.
+    assert _sources(result)["io_module.digital"]["persistenceStatus"] == "written"
+    assert (session_dir / "streams" / "io_analog.h5").is_file()
+    stream_manifest = json.loads((session_dir / "streams" / "stream_manifest.json").read_text())
+    assert stream_manifest["sessionComplete"] is False
+    assert _alignment(session_dir)["incompleteReasons"] == list(result["incompleteReasons"])
+
+
+def test_each_stop_of_a_session_is_named(tmp_path):
+    def post(recorder):
+        _stream(recorder, range(1, 3))
+        _post_stopped(recorder, _stopped_at(11.0, address=8, board_us=500_000, reason="dma_error",
+                                            reason_code=2), 11.0)
+        _post_stopped(recorder, _stopped_at(12.0, address=9, boot=3, board_us=250_000, reason="unknown",
+                                            reason_code=0, detected_by="silence"), 12.0)
+
+    result, _ = _record(
+        tmp_path, 51, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES, end_perf=20.0)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["failure"] == (
+        "board 8 analog stream stopped at +1.000 s: dma_error (found by flag); "
+        "board 9 analog stream stopped at +2.000 s: unknown (found by silence)")
+    assert [stop["boardAddress"] for stop in analog["diagnostics"]["stops"]] == [8, 9]
+
+
+@pytest.mark.parametrize("perf", (9.0, 12.0), ids=("before_the_start", "after_the_end"))
+def test_a_stop_outside_the_recorded_window_is_not_this_sessions(tmp_path, perf):
+    def post(recorder):
+        _stream(recorder, range(1, 4))
+        _post_stopped(recorder, _stopped_at(perf), perf)
+
+    result, _ = _record(
+        tmp_path, 52, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["failure"] is None
+    assert analog["diagnostics"]["stops"] == []
+    assert result["sessionComplete"] is True
+
+
+def test_a_stop_found_by_silence_that_resumed_is_a_gap_and_does_not_fail_the_source(tmp_path):
+    def post(recorder):
+        _stream(recorder, (1, 2))
+        # 250 ms of nothing, then the same boot's blocks come again: the stream never stopped.
+        _post_stopped(recorder, _stopped_at(10.8, board_us=254_000, reason="unknown", reason_code=0,
+                                            detected_by="silence"), 10.8)
+        _stream(recorder, (150, 151))
+
+    result, _ = _record(
+        tmp_path, 53, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["failure"] is None
+    assert analog["persistenceStatus"] == "written"
+    assert analog["diagnostics"]["stops"] == []
+    # The blocks that did not come are in the file as a step of 296 ms: 147 blocks missing.
+    assert analog["diagnostics"]["gapBlocks"] == 147
+    assert analog["gapCount"] == 147
+    assert any("came back at board time 300000 us" in warning and "+0.800 s" in warning
+               for warning in analog["warnings"]), analog["warnings"]
+    assert result["sessionComplete"] is True
+    assert result["incompleteReasons"] == ()
+
+
+def test_small_gaps_warn_but_do_not_make_it_incomplete(tmp_path):
+    def post(recorder):
+        _stream(recorder, (1, 2, 4, 5, 8))    # one pair skipped, then two
+
+    result, _ = _record(
+        tmp_path, 54, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["diagnostics"]["blocks"] == 5
+    assert analog["diagnostics"]["gapBlocks"] == 3
+    assert analog["gapCount"] == 3
+    assert analog["warnings"] == ["3 analog block(s) missing in board time: gaps in the stream"]
+    assert analog["failure"] is None
+    assert result["sessionComplete"] is True
+    assert result["incompleteReasons"] == ()
+
+
+def test_gaps_and_extent_are_found_across_the_slabs_the_file_is_read_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(recorder_module, "_IO_ANALOG_COPY_ROWS", 4)
+
+    def post(recorder):
+        # Slabs of 4: the first gap is on the edge between two, the others inside one.
+        _stream(recorder, (1, 2, 3, 4, 6, 7, 9, 10, 11, 13, 14, 15))
+
+    result, _ = _record(
+        tmp_path, 63, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["diagnostics"]["blocks"] == 12
+    assert analog["diagnostics"]["gapBlocks"] == 3
+    assert analog["firstOffsetSeconds"] == pytest.approx(0.502)
+    assert analog["lastOffsetSeconds"] == pytest.approx(0.530)
+
+
+def test_a_gap_is_counted_within_one_boot_only(tmp_path):
+    def post(recorder):
+        _post_analog(recorder, _io_block(10.5, boot=7, sequence=900), 10.5)
+        _post_analog(recorder, _io_block(10.6, boot=7, sequence=901), 10.6)
+        _post_analog(recorder, _io_block(10.7, boot=8, sequence=2), 10.7)    # the board reset: time starts again
+        _post_analog(recorder, _io_block(10.8, boot=8, sequence=3), 10.8)
+
+    result, _ = _record(
+        tmp_path, 55, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["diagnostics"]["blocks"] == 4
+    assert analog["diagnostics"]["gapBlocks"] == 0
+    assert analog["warnings"] == []
+
+
+def test_the_analog_source_counts_the_blocks_of_the_window_and_gives_their_extent(tmp_path):
+    def post(recorder):
+        _post_analog(recorder, _io_block(9.0, sequence=1), 9.0)      # before the start
+        _stream(recorder, (1, 2, 3))                               # 10.502, 10.504, 10.506
+        _post_analog(recorder, _io_block(10.9, address=9, boot=3, sequence=7), 10.9)
+        _post_analog(recorder, _io_block(11.5, sequence=9), 11.5)    # after the end
+
+    result, _ = _record(
+        tmp_path, 56, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["sampleCount"] == analog["diagnostics"]["blocks"] == 4
+    assert analog["firstOffsetSeconds"] == pytest.approx(0.502)
+    assert analog["lastOffsetSeconds"] == pytest.approx(0.9)
+    assert analog["path"] == "streams/io_analog.h5"
+    assert analog["diagnostics"]["rejectedBlocks"] == 0 and analog["diagnostics"]["overrunBlocks"] == 0
+    assert analog["failure"] is None
+
+
+def test_the_digital_source_counts_its_reads(tmp_path):
+    def post(recorder):
+        _post_digital(recorder, _digital(1, 10.2, sequence=1), 10.2)
+        _post_digital(recorder, _digital(3, 10.4, kind="observed", sequence=2), 10.4)
+
+    result, session_dir = _record(
+        tmp_path, 57, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    digital = _sources(result)["io_module.digital"]
+    assert digital["persistenceStatus"] == "written"
+    assert digital["path"] == "streams/io_digital.csv"
+    assert digital["sampleCount"] == 2
+    assert digital["firstOffsetSeconds"] == pytest.approx(0.2)
+    assert digital["lastOffsetSeconds"] == pytest.approx(0.4)
+    assert digital["failure"] is None
+    assert (session_dir / "streams" / "io_digital.csv").is_file()
+    assert result["sessionComplete"] is True
+
+
+def test_a_rolled_digital_ring_is_retention_and_does_not_make_the_session_incomplete(tmp_path):
+    def post(recorder):
+        for n in range(15):
+            _post_digital(recorder, _digital(n, 10.1 + n * 0.01, sequence=n + 1), 10.1 + n * 0.01)
+
+    result, _ = _record(
+        tmp_path, 58, post, recorder_kwargs={**_io_hardware(), "io_digital_capacity": 10},
+        source_manifest=IO_SOURCES)
+
+    digital = _sources(result)["io_module.digital"]
+    assert digital["overrunCount"] == 5
+    assert digital["sampleCount"] == 10
+    assert result["retentionLimited"][0]["dropped"] == 5
+    assert result["sessionComplete"] is True
+    assert result["incompleteReasons"] == ()
+
+
+def test_io_files_are_listed_and_hashed(tmp_path):
+    def post(recorder):
+        _post_digital(recorder, _digital(1, 10.2, sequence=1), 10.2)
+        _stream(recorder, (1, 2, 3))
+
+    _, session_dir = _record(
+        tmp_path, 59, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    stream_manifest = json.loads((session_dir / "streams" / "stream_manifest.json").read_text())
+    listed = {item["path"]: item for item in stream_manifest["files"]}
+    for relative in ("streams/io_digital.csv", "streams/io_analog.h5"):
+        data = (session_dir / relative).read_bytes()
+        assert listed[relative]["sizeBytes"] == len(data), relative
+        assert listed[relative]["sha256"] == hashlib.sha256(data).hexdigest(), relative
+    assert [source["id"] for source in stream_manifest["enabledSources"]] == [
+        "io_module.digital", "io_module.analog"]
+
+
+def test_a_pellet_only_session_lists_no_io_files(tmp_path):
+    def post(recorder):
+        recorder._on_device_message(
+            SystemStatusMessageKind.TONE_STATUS, SimpleNamespace(event_perf_time=10.1), 10.1, 100.1)
+
+    _, session_dir = _record(tmp_path, 60, post)
+
+    stream_manifest = json.loads((session_dir / "streams" / "stream_manifest.json").read_text())
+    assert not any("io_" in item["path"] for item in stream_manifest["files"])
+
+
+def test_a_failed_spool_fails_the_analog_source_and_names_why(tmp_path, monkeypatch):
+    def failing_write(self, batch):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(IoAnalogSpool, "_write_batch", failing_write)
+
+    def post(recorder):
+        for sequence in range(20):
+            _post_analog(recorder, _io_block(10.5 + sequence * 0.002, sequence=sequence), 10.5)
+
+    result, session_dir = _record(
+        tmp_path, 61, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["persistenceStatus"] == "failed"
+    assert analog["failure"].startswith("the analog spool failed: OSError: disk full")
+    assert analog["sampleCount"] == 0
+    assert result["sessionComplete"] is False
+    assert result["incompleteReasons"] == (f"io_module.analog persistence failed: {analog['failure']}",)
+    assert not (session_dir / "streams" / "io_analog.h5").exists()
+    # The digital stream, which has nothing to do with it, is whole.
+    assert _sources(result)["io_module.digital"]["persistenceStatus"] == "written"
+
+
+def test_blocks_the_spool_gave_up_or_refused_warn_and_do_not_fail_the_source(tmp_path):
+    project = _project(tmp_path, 62)
+    snapshot = IoAnalogSnapshot(
+        path=tmp_path / "never_written.h5", block_count=0, rejected_blocks=3, overrun_blocks=2,
+        first_perf_time=None, last_perf_time=None, error="")
+
+    result = SessionDataRecorder._write_session(
+        project, START_PERF, START_WALL, 11.0, (), (), (), (),
+        source_manifest=IO_SOURCES, io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record(),
+        io_analog_snapshot=snapshot)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["diagnostics"]["rejectedBlocks"] == 3
+    assert analog["diagnostics"]["overrunBlocks"] == 2
+    assert analog["overrunCount"] == 2
+    assert analog["failure"] is None
+    assert len(analog["warnings"]) == 2
+    assert any("3 analog block(s)" in warning and "shape" in warning for warning in analog["warnings"])
+    assert any("2 analog block(s)" in warning and "disk" in warning for warning in analog["warnings"])
+    assert result["sessionComplete"] is True

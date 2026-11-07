@@ -786,7 +786,7 @@ def test_session_manifest_includes_enabled_streams_independent_of_plot_selection
         ),
     )
     app_model._inference = SimpleNamespace(is_enabled=True)
-    app_model._hardware = SimpleNamespace(requires_connection=True)
+    app_model._hardware = SimpleNamespace(requires_connection=True, io_module_enabled=False)
     app_model._laser = SimpleNamespace(
         configuration=SimpleNamespace(backend="nidaq"),
     )
@@ -816,6 +816,27 @@ def test_session_manifest_includes_enabled_streams_independent_of_plot_selection
     assert manifest["nidaq.barcode"]["binding"] == "InputCard/port0/line1"
     assert manifest["nidaq.tone1"]["path"] == "streams/nidaq.h5"
     assert manifest["nidaq.laser_feedback"]["kind"] == "nidaq_analog"
+
+
+def test_session_manifest_lists_the_io_module_streams_only_when_the_module_is_enabled(app_model):
+    app_model._nidaq_signal_monitor = SimpleNamespace(hardware_enabled=False)
+    app_model._inference = SimpleNamespace(is_enabled=False)
+    app_model._laser = SimpleNamespace(configuration=SimpleNamespace(backend="disabled"))
+    app_model._get_recording_cams = lambda: ()
+
+    app_model._hardware = SimpleNamespace(requires_connection=True, io_module_enabled=True)
+    enabled = app_model._build_session_source_manifest()
+    app_model._hardware = SimpleNamespace(requires_connection=True, io_module_enabled=False)
+    disabled = app_model._build_session_source_manifest()
+
+    assert [source["id"] for source in enabled] == [
+        "device", "io_module.digital", "io_module.analog", "session_logs", "trials"]
+    assert [(source["id"], source["kind"], source["path"]) for source in enabled[1:3]] == [
+        ("io_module.digital", "io_digital_events", "streams/io_digital.csv"),
+        ("io_module.analog", "io_analog", "streams/io_analog.h5"),
+    ]
+    assert all(isinstance(source["runtimeState"], str) for source in enabled[1:3])
+    assert [source["id"] for source in disabled] == ["device", "session_logs", "trials"]
 
 
 def test_pellet_send_and_ack_create_session_trial_attempt(app_model):

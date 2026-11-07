@@ -120,6 +120,9 @@ _IO_ANALOG_COPY_ROWS = 65536
 _IO_ANALOG_CHUNK_ROWS = 1024
 # The ADC's counts to volts at the connector, as the firmware README gives it.
 _IO_ANALOG_VOLTS_FORMULA = "count / 4095 * 3.3 / divider_ratio"
+# Board time between two blocks that came one after the other: two scans 1000 us
+# apart (README, Analog inputs). src/reachaq/session_validation/engine.py states it again.
+_IO_ANALOG_BLOCK_US = 2000
 
 _IO_DIGITAL_CSV_HEADER = (
     "perf_time",
@@ -2657,9 +2660,10 @@ class SessionDataRecorder:
             )
         # As for io_digital.csv, an IO session has the file even with no block in
         # it. A spool that failed has none: it cannot be trusted, and the session
-        # is finalized without it. io_analog_stops is the session's list of stops,
-        # for the analog source's report.
+        # is finalized without it. The analog source's report is made from the
+        # published file, the spool's counts and the session's stops, below.
         io_analog_error = "" if io_analog_snapshot is None else io_analog_snapshot.error
+        io_analog_blocks, io_analog_gap_blocks = _NidaqPerfSummary(0, None, None), 0
         if io_analog_error:
             logging.getLogger(__name__).error(
                 "The IO module analog spool failed (%s); streams/io_analog.h5 is not written",
@@ -2683,6 +2687,9 @@ class SessionDataRecorder:
                 session_dir=session_dir,
                 generation_id=metadata_generation_id,
                 validate=SessionDataRecorder._validate_io_analog_h5,
+            )
+            io_analog_blocks, io_analog_gap_blocks = SessionDataRecorder._io_analog_file_stats(
+                streams_dir / "io_analog.h5",
             )
         SessionDataRecorder._annotate_tracking_event_files(
             streams_dir / "tracking",
@@ -2791,6 +2798,26 @@ class SessionDataRecorder:
             if not existing.get("failure"):
                 existing["failure"] = nidaq_health["failure"]
             source_results[source_id] = existing
+        if any(str(source.get("id", "")) == "io_module.analog" for source in source_manifest):
+            analog_health = SessionDataRecorder._io_analog_health(
+                io_analog_snapshot,
+                io_analog_stops,
+                start_perf=start_perf,
+                end_perf=end_perf,
+                blocks=len(io_analog_blocks),
+                gap_blocks=io_analog_gap_blocks,
+            )
+            existing = dict(source_results.get("io_module.analog", {}))
+            existing["warnings"] = tuple(dict.fromkeys(
+                (*tuple(existing.get("warnings", ())), *analog_health["warnings"])
+            ))
+            existing["diagnostics"] = {
+                **analog_health["diagnostics"],
+                **dict(existing.get("diagnostics", {})),
+            }
+            if not existing.get("failure"):
+                existing["failure"] = analog_health["failure"]
+            source_results["io_module.analog"] = existing
         finalized_sources = SessionDataRecorder._finalize_source_manifest(
             session_dir,
             source_manifest,
@@ -2804,6 +2831,11 @@ class SessionDataRecorder:
             nidaq_perf=nidaq_perf,
             nidaq_chunks=nidaq_chunks,
             device_event_overruns=device_event_overruns,
+            io_digital_perf=io_digital["perf_time"],
+            io_digital_overruns=io_digital_overruns,
+            io_analog_perf=io_analog_blocks,
+            io_analog_overruns=0 if io_analog_snapshot is None else io_analog_snapshot.overrun_blocks,
+            io_analog_gaps=io_analog_gap_blocks,
         )
         incomplete_reasons = []
         # The decoded device ring is a retention window, not an acquisition
@@ -2853,15 +2885,19 @@ class SessionDataRecorder:
             source_id = source.get("id", "unknown")
             if source["persistenceStatus"] != "written":
                 incomplete_reasons.append(_persistence_reason(source))
-            if source["gapCount"] and not str(source_id).startswith("nidaq."):
+            # NI-DAQ and the IO module's streams carry their gaps as warnings. For
+            # the IO module a stop is the failure, and it is the source's own.
+            if source["gapCount"] and not str(source_id).startswith(("nidaq.", "io_module.")):
                 incomplete_reasons.append(
                     f"{source_id} reported {source['gapCount']} acquisition gap(s)"
                 )
             if (source["overrunCount"]
-                    and not str(source_id).startswith("nidaq.")
+                    and not str(source_id).startswith(("nidaq.", "io_module."))
                     and source_id != "device"):
                 # Same reasoning as the ring above: the device source's
-                # overrun is that ring rolling, counted a second time.
+                # overrun is that ring rolling, counted a second time, and the
+                # IO module digital ring's is retention too. Analog blocks the
+                # spool gave up are gaps in the file, and warn.
                 incomplete_reasons.append(
                     f"{source_id} overran by {source['overrunCount']} sample/event(s)"
                 )
@@ -3000,6 +3036,8 @@ class SessionDataRecorder:
             streams_dir / "camera_alignment.json",
             Path(project.get_frame_timing_path()),
             streams_dir / "nidaq.h5",
+            streams_dir / "io_digital.csv",
+            streams_dir / "io_analog.h5",
             *sorted((streams_dir / "tracking").glob("*.json")),
             streams_dir / "latency.h5",
             *(path for path in sorted(latency_dir.glob("*.h5"))
@@ -3107,6 +3145,105 @@ class SessionDataRecorder:
         }
 
     @staticmethod
+    def _io_analog_file_stats(path):
+        """(the event times of a published io_analog.h5's blocks, the blocks missing from it).
+
+        The times are a _NidaqPerfSummary, so a long session's are not held. Blocks
+        are missing where two blocks that came one after the other in a boot are
+        more than one block period apart in board time by a whole number of periods.
+        Blocks with no board time or boot are not compared. A step that is not a
+        whole number of periods is not counted: io_module.streams fails the file for it.
+        The file is read in slabs, each starting one row early so that the step on
+        the edge between two is looked at.
+        """
+        count, first, last, missing = 0, None, None, 0
+        with h5py.File(path, "r") as stream:
+            for board in stream.values():
+                for group in board.values():
+                    rows = int(group["event_perf_time"].shape[0])
+                    count += rows
+                    for start in range(0, rows, _IO_ANALOG_COPY_ROWS):
+                        end = min(rows, start + _IO_ANALOG_COPY_ROWS)
+                        event = group["event_perf_time"][start:end]
+                        low, high = float(event.min()), float(event.max())
+                        first = low if first is None else min(first, low)
+                        last = high if last is None else max(last, high)
+                        begin = max(0, start - 1)
+                        board_us = group["board_time_us"][begin:end]
+                        boot = group["board_boot_id"][begin:end]
+                        known = (board_us >= 0) & (boot >= 0)
+                        step = np.diff(board_us)
+                        step = step[known[1:] & known[:-1] & (boot[1:] == boot[:-1])]
+                        skipped = step[(step > _IO_ANALOG_BLOCK_US) & (step % _IO_ANALOG_BLOCK_US == 0)]
+                        missing += int((skipped // _IO_ANALOG_BLOCK_US - 1).sum())
+        return _NidaqPerfSummary(count=count, first=first, last=last), missing
+
+    @staticmethod
+    def _io_analog_health(snapshot, stops, *, start_perf, end_perf, blocks, gap_blocks):
+        """The failure, warnings and diagnostics of the io_module.analog source.
+
+        A stop the stream never came back from is the source's failure, named by board,
+        time, reason and who found it. A stop found by silence that blocks of the same
+        boot then followed (`resumed_board_us`) was a gap, and only warns, as a gap in
+        board time does. Stops outside the recorded window are not this session's.
+        A spool that failed fails the source with its error; one that did not has an
+        empty error, which says nothing.
+        """
+        diagnostics = {
+            "blocks": int(blocks),
+            "gapBlocks": int(gap_blocks),
+            "rejectedBlocks": 0,
+            "overrunBlocks": 0,
+            "stops": [],
+        }
+        failures, warnings = [], []
+        if snapshot is not None:
+            diagnostics["rejectedBlocks"] = int(snapshot.rejected_blocks)
+            diagnostics["overrunBlocks"] = int(snapshot.overrun_blocks)
+            if snapshot.error:
+                failures.append(f"the analog spool failed: {snapshot.error}")
+            if snapshot.rejected_blocks:
+                warnings.append(
+                    f"{snapshot.rejected_blocks} analog block(s) did not fit the shape of their "
+                    "stream and were not recorded")
+            if snapshot.overrun_blocks:
+                warnings.append(
+                    f"{snapshot.overrun_blocks} analog block(s) were dropped because the disk "
+                    "writer fell behind")
+        if gap_blocks:
+            warnings.append(f"{gap_blocks} analog block(s) missing in board time: gaps in the stream")
+        for stop in stops:
+            perf = _finite_or(stop.get("perf_time"), None)
+            if perf is None or not start_perf <= perf <= end_perf:
+                continue
+            offset = perf - start_perf
+            address = int(stop.get("board_address") or 0)
+            resumed = stop.get("resumed_board_us")
+            if resumed is not None:
+                warnings.append(
+                    f"board {address} analog blocks stopped at {offset:+.3f} s and came back at "
+                    f"board time {resumed} us: a gap in the stream, not a stop")
+                continue
+            reason = stop.get("reason") or "unknown"
+            detected_by = stop.get("detected_by") or "unknown"
+            diagnostics["stops"].append({
+                "boardAddress": address,
+                "bootId": stop.get("board_boot_id"),
+                "boardTimeUs": stop.get("board_time_us"),
+                "reason": reason,
+                "detectedBy": detected_by,
+                "offsetSeconds": offset,
+            })
+            failures.append(
+                f"board {address} analog stream stopped at {offset:+.3f} s: {reason} "
+                f"(found by {detected_by})")
+        return {
+            "failure": "; ".join(failures),
+            "warnings": tuple(warnings),
+            "diagnostics": diagnostics,
+        }
+
+    @staticmethod
     def _finalize_source_manifest(
         session_dir,
         source_manifest,
@@ -3121,6 +3258,11 @@ class SessionDataRecorder:
         nidaq_perf,
         nidaq_chunks,
         device_event_overruns,
+        io_digital_perf=(),
+        io_digital_overruns=0,
+        io_analog_perf=(),
+        io_analog_overruns=0,
+        io_analog_gaps=0,
     ):
         gap_count = max(
             SessionDataRecorder._nidaq_diagnostics(nidaq_chunks)[0],
@@ -3136,6 +3278,9 @@ class SessionDataRecorder:
             "laser_outputs": (laser_perf, 0, 0),
             "session_logs": (log_perf, 0, 0),
             "trials": (trial_perf, 0, 0),
+            "io_module.digital": (io_digital_perf, int(io_digital_overruns), 0),
+            # The blocks are a _NidaqPerfSummary, so the times are not held.
+            "io_module.analog": (io_analog_perf, int(io_analog_overruns), int(io_analog_gaps)),
         }
         finalized = []
         for raw_source in source_manifest:

@@ -39,6 +39,7 @@ Current stable rule IDs:
 | Sources/media | `sources.contract`, `camera.frames`, `camera.ledger` |
 | NI | `nidaq.continuity`, `nidaq.timing_graph`, `alignment.frames` |
 | Events | `events.alignment`, `events.frames`, `events.tones`, `events.laser`, `events.board_time`, `stim.evidence` |
+| IO module | `io_module.streams` |
 | Trials | `trials.lifecycle`, `trials.protocol` |
 
 `session.provenance` warns "simulated session: no hardware was recorded" when the
@@ -67,6 +68,13 @@ Sessions recorded before 2026-09-24 can also fail `events.alignment` and
 `events.frames` with `nonmonotonic performance timestamp`, because their
 `device.csv` rows were not written in time order. That is a fault in the
 recording, not in the validator.
+
+`io_module.streams` reads `io_digital.csv` and `io_analog.h5` and is not applicable
+to a session that has neither. It fails an analog file whose board time does not
+advance in whole 2000 us blocks within a boot, and a stream that ended more than
+a second before the session with no stop recorded; it warns on a recorded stop, a
+gap of whole blocks and a restated digital edge. See the IO module sections of
+[session-recording-and-synchronization.md](session-recording-and-synchronization.md).
 
 `alignment.frames` warns on every session that saved NI samples before the
 drift-corrected frame alignment (`alignment.json` schemaVersion below 3, written

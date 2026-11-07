@@ -1431,3 +1431,299 @@ def test_no_or_unreadable_session_gap_total_adds_no_warning(tmp_path, gaps):
         tmp_path, rows, columns=_STATUS_COLUMNS, alignment={"boardSequenceGaps": gaps},
     )
     assert result.status.value == "pass", result.message
+
+
+# ------------------------------------------------ the IO module's streams (io_module.streams)
+
+_IO_START = 10.0
+#: 100 blocks 2 ms apart, 10.000 to 10.198 s, and the session ends at 10.2 s.
+_IO_CLEAN_BLOCKS = tuple((1_000 + 2_000 * n, 7, _IO_START + 0.002 * n) for n in range(100))
+#: (board_timestamp_kind, changed): a sampled read that agrees with the last state, an edge, and so on.
+_IO_CLEAN_READS = (("sampled", ""), ("observed", "2"), ("sampled", "0"), ("sampled", "0"))
+
+
+def _io_session(tmp_path, *, blocks=_IO_CLEAN_BLOCKS, reads=_IO_CLEAN_READS, end=10.2,
+                stops=(), device_stops=(), digital=True, analog=True, sample_counts=None,
+                boundary=True):
+    """A session with IO files as the recorder writes them.
+
+    `stops` are in the analog source's diagnostics; `device_stops` are (offset, board address) rows of
+    device.csv. `sample_counts` overrides what the manifest says each source holds.
+    """
+    import csv
+    import h5py
+    import numpy as np
+
+    root = _session(tmp_path)
+    sources = []
+    if digital:
+        with (root / "streams/io_digital.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("perf_time", "board_address", "state", "changed", "board_timestamp_kind"))
+            for n, (kind, changed) in enumerate(reads):
+                writer.writerow((_IO_START + 0.01 * n, 8, n, changed, kind))
+        sources.append({
+            "id": "io_module.digital", "kind": "io_digital_events", "path": "streams/io_digital.csv",
+            "sampleCount": len(reads), "persistenceStatus": "written",
+        })
+    if analog:
+        with h5py.File(root / "streams/io_analog.h5", "w") as store:
+            group = store.require_group("board_8/instance_0")
+            columns = {
+                "board_time_us": np.array([b[0] for b in blocks], dtype=np.int64),
+                "board_boot_id": np.array([b[1] for b in blocks], dtype=np.int64),
+                "board_sequence": np.arange(len(blocks), dtype=np.int64),
+                "host_perf_time": np.array([b[2] for b in blocks], dtype=np.float64),
+                "event_perf_time": np.array([b[2] for b in blocks], dtype=np.float64),
+                "board_ni_seconds": np.full(len(blocks), np.nan),
+            }
+            group.create_dataset("samples", data=np.zeros((len(blocks), 16), dtype=np.uint16))
+            for name, values in columns.items():
+                group.create_dataset(name, data=values)
+        sources.append({
+            "id": "io_module.analog", "kind": "io_analog", "path": "streams/io_analog.h5",
+            "sampleCount": len(blocks), "persistenceStatus": "written",
+            "diagnostics": {"blocks": len(blocks), "stops": list(stops)},
+        })
+    for source in sources:
+        if sample_counts and source["id"] in sample_counts:
+            source["sampleCount"] = sample_counts[source["id"]]
+    if device_stops:
+        with (root / "streams/device.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("perf_time", "offset_seconds", "kind", "payload_json"))
+            for offset, address in device_stops:
+                writer.writerow((
+                    _IO_START + offset, offset, "IO_ANALOG_STOPPED",
+                    json.dumps({"board_address": address, "reason": "adc_overrun", "detected_by": "flag"}),
+                ))
+    _write(root / "streams/alignment.json", json.dumps({
+        "schemaVersion": 3,
+        **({"canonicalBoundary": {"startPerfTime": _IO_START, "endPerfTime": end}} if boundary else {}),
+    }))
+    _publish_stream_manifest(
+        root, enabledSources=sources, files=[_manifest_entry(root, "streams/alignment.json")])
+    return root
+
+
+def _io_stop(offset, *, address=8):
+    return {"boardAddress": address, "bootId": 7, "boardTimeUs": 1_000, "reason": "adc_overrun",
+            "detectedBy": "flag", "offsetSeconds": offset}
+
+
+def test_validator_passes_a_clean_session(tmp_path):
+    result = _rule(_io_session(tmp_path), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+    assert result.observed["analog_blocks"] == 100
+    assert result.observed["digital_reads"] == 4
+    assert result.observed["gap_blocks"] == 0
+
+
+def test_validator_not_applicable_without_io_files(tmp_path):
+    result = _rule(_session(tmp_path), "io_module.streams")
+
+    assert result.status.value == "not_applicable"
+
+
+def test_validator_looks_at_whichever_io_file_there_is(tmp_path):
+    only_digital = _rule(_io_session(tmp_path / "digital", analog=False), "io_module.streams")
+    only_analog = _rule(_io_session(tmp_path / "analog", digital=False), "io_module.streams")
+
+    assert only_digital.status.value == "pass", only_digital.message
+    assert only_analog.status.value == "pass", only_analog.message
+
+
+def test_validator_fails_analog_that_ends_early_with_no_stop_recorded(tmp_path):
+    # The last block is 10 s before the end of the session and nothing says why.
+    result = _rule(_io_session(tmp_path, end=20.2), "io_module.streams")
+
+    assert result.status.value == "fail"
+    assert "board_8/instance_0" in result.message
+    assert "ended 10.0" in result.message and "no stop" in result.message
+
+
+def test_validator_does_not_call_a_stream_that_ends_within_a_second_early(tmp_path):
+    result = _rule(_io_session(tmp_path, end=11.0), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_without_a_recorded_boundary_an_early_end_cannot_be_judged(tmp_path):
+    result = _rule(_io_session(tmp_path, end=20.2, boundary=False), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+@pytest.mark.parametrize("where", ("manifest", "device_csv"))
+def test_validator_warns_on_a_recorded_stop(tmp_path, where):
+    # The stream ended early, but the stop that ended it is recorded: a warning, since the
+    # source's own failure is what fails the session.
+    root = _io_session(
+        tmp_path, end=20.2,
+        stops=[_io_stop(0.2)] if where == "manifest" else (),
+        device_stops=[(0.2, 8)] if where == "device_csv" else ())
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "stop" in result.message
+    assert result.observed["stops"] == 1
+
+
+def test_a_stop_recorded_in_both_places_is_one_stop(tmp_path):
+    root = _io_session(tmp_path, end=20.2, stops=[_io_stop(0.2)], device_stops=[(0.2, 8)])
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert result.observed["stops"] == 1
+
+
+def test_validator_warns_on_a_stop_even_when_the_stream_reached_the_end(tmp_path):
+    result = _rule(_io_session(tmp_path, stops=[_io_stop(0.2)]), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+
+
+def test_a_stop_of_another_board_or_before_the_last_block_does_not_explain_an_early_end(tmp_path):
+    other_board = _rule(_io_session(tmp_path / "a", end=20.2, stops=[_io_stop(0.2, address=9)]),
+                        "io_module.streams")
+    long_before = _rule(_io_session(tmp_path / "b", end=20.2, device_stops=[(0.05, 8)]),
+                        "io_module.streams")
+
+    assert other_board.status.value == "fail", other_board.message
+    # A stop at +0.05 s is a stop of the first moments, and the blocks went on for 0.15 s after it.
+    assert long_before.status.value == "fail", long_before.message
+
+
+def test_validator_warns_on_a_restated_edge(tmp_path):
+    # A sampled read that differs from the last state of its boot: the message that said so was lost.
+    reads = (("sampled", ""), ("observed", "2"), ("sampled", "4"), ("sampled", "0"))
+
+    result = _rule(_io_session(tmp_path, reads=reads), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "1 sampled read(s)" in result.message and "row 4" in result.message
+    assert result.observed["restated_edges"] == 1
+
+
+def test_an_observed_edge_is_not_a_restated_one(tmp_path):
+    reads = (("sampled", ""), ("observed", "2"), ("observed", "1"))
+
+    result = _rule(_io_session(tmp_path, reads=reads), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+@pytest.mark.parametrize("step", (1_000, 3_000, 2_500), ids=("half", "one_and_a_half", "two_and_a_half"))
+def test_validator_rejects_board_time_not_on_the_2000_us_grid(tmp_path, step):
+    blocks = _IO_CLEAN_BLOCKS[:50] + tuple(
+        (time + step - 2_000, boot, perf) for time, boot, perf in _IO_CLEAN_BLOCKS[50:])
+
+    result = _rule(_io_session(tmp_path, blocks=blocks), "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "2000 us grid" in result.message and "board_8/instance_0" in result.message
+
+
+@pytest.mark.parametrize("step", (0, -2_000), ids=("repeated", "backward"))
+def test_validator_rejects_board_time_that_does_not_advance(tmp_path, step):
+    blocks = _IO_CLEAN_BLOCKS[:50] + tuple(
+        (time + step - 2_000, boot, perf) for time, boot, perf in _IO_CLEAN_BLOCKS[50:])
+
+    result = _rule(_io_session(tmp_path, blocks=blocks), "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "advance" in result.message
+
+
+def test_validator_warns_on_a_gap_that_is_a_whole_number_of_blocks(tmp_path):
+    blocks = _IO_CLEAN_BLOCKS[:50] + tuple(
+        (time + 4_000, boot, perf + 0.004) for time, boot, perf in _IO_CLEAN_BLOCKS[50:])
+
+    result = _rule(_io_session(tmp_path, blocks=blocks, end=10.204), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "2 missing block(s)" in result.message
+    assert result.observed["gap_blocks"] == 2
+
+
+def test_board_time_may_start_again_in_a_new_boot(tmp_path):
+    blocks = _IO_CLEAN_BLOCKS[:50] + tuple(
+        (time - 99_000, 8, perf) for time, _, perf in _IO_CLEAN_BLOCKS[50:])
+
+    result = _rule(_io_session(tmp_path, blocks=blocks), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_blocks_without_a_board_time_are_not_compared(tmp_path):
+    blocks = _IO_CLEAN_BLOCKS[:50] + ((-1, -1, 10.1),) + _IO_CLEAN_BLOCKS[50:]
+
+    result = _rule(_io_session(tmp_path, blocks=blocks), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_a_long_stream_is_checked_across_its_slabs(tmp_path):
+    # 200,000 blocks are read 65,536 at a time; a step on a slab edge is still found.
+    edge = 65_536
+    blocks = tuple((1_000 + 2_000 * n + (6_000 if n >= edge else 0), 7, _IO_START + 0.002 * n)
+                   for n in range(200_000))
+
+    result = _rule(_io_session(tmp_path, blocks=blocks, end=410.0), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert result.observed["gap_blocks"] == 3
+    assert result.observed["analog_blocks"] == 200_000
+
+
+def test_validator_fails_an_analog_file_whose_datasets_disagree(tmp_path):
+    import h5py
+    root = _io_session(tmp_path)
+    with h5py.File(root / "streams/io_analog.h5", "a") as store:
+        group = store["board_8/instance_0"]
+        del group["board_boot_id"]
+        group.create_dataset("board_boot_id", data=[7] * 99)
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "board_boot_id" in result.message
+
+
+def test_validator_fails_a_digital_file_without_the_columns_it_reads(tmp_path):
+    root = _io_session(tmp_path)
+    _write(root / "streams/io_digital.csv", "perf_time,state\n10.0,1\n")
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "board_timestamp_kind" in result.message and "changed" in result.message
+
+
+def test_source_contract_treats_empty_io_sources_as_errors(tmp_path):
+    root = _io_session(tmp_path, sample_counts={"io_module.digital": 0, "io_module.analog": 0})
+
+    result = _rule(root, "sources.contract")
+
+    assert result.status.value == "fail"
+    assert "io_module.analog: empty" in result.message
+    assert "io_module.digital: empty" in result.message
+
+
+def test_source_contract_passes_io_sources_that_have_samples(tmp_path):
+    result = _rule(_io_session(tmp_path), "sources.contract")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_session_manifest_fails_an_io_file_that_is_not_listed(tmp_path):
+    root = _io_session(tmp_path)
+
+    result = _manifest_result(root)
+
+    assert result.status.value == "fail"
+    assert "unlisted streams/io_analog.h5 (io_analog source io_module.analog)" in result.message
+    assert "unlisted streams/io_digital.csv (io_digital_events source io_module.digital)" in result.message

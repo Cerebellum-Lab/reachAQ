@@ -2236,6 +2236,21 @@ class AppModel(ObservableObject):
                 "path": "streams/device.csv",
                 "runtimeState": runtime_state(SubsystemId.CAN_PELLET),
             })
+        if self._hardware.io_module_enabled:
+            sources.extend((
+                {
+                    "id": "io_module.digital",
+                    "kind": "io_digital_events",
+                    "path": "streams/io_digital.csv",
+                    "runtimeState": runtime_state(SubsystemId.CAN_IO_MODULE),
+                },
+                {
+                    "id": "io_module.analog",
+                    "kind": "io_analog",
+                    "path": "streams/io_analog.h5",
+                    "runtimeState": runtime_state(SubsystemId.CAN_IO_MODULE),
+                },
+            ))
         if (
             self._stim_camera is not None
             and self._stim_camera._stim_detection_configuration is not None

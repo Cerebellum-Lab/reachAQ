@@ -78,6 +78,7 @@ def validate_session(
         _laser_confirmation_rule,
         _stim_evidence_rule,
         _board_time_rule,
+        _io_streams_rule,
         _trial_rule,
         _protocol_action_rule,
     )
@@ -388,7 +389,10 @@ def _source_contract_rule(context):
         if source.get("failure"):
             errors.append(f"{source_id}: {source['failure']}")
         requires_continuous_coverage = (
-            source_kind in {"camera", "pose", "logs", "stim_camera_detection_evidence"}
+            source_kind in {
+                "camera", "pose", "logs", "stim_camera_detection_evidence",
+                "io_digital_events", "io_analog",
+            }
             or source_kind.startswith("nidaq")
         )
         if requires_continuous_coverage and source.get("sampleCount", 0) <= 0:
@@ -1335,6 +1339,225 @@ def _board_time_rule(context):
     )
 _board_time_rule.RULE_ID = "events.board_time"
 _board_time_rule.MINIMUM = ValidationProfile.FAST
+
+
+# Board time between two analog blocks that came one after the other: two scans 1000 us
+# apart. The recorder states it again (session_data_recorder._IO_ANALOG_BLOCK_US).
+_IO_ANALOG_BLOCK_US = 2000
+# io_analog.h5 is read this many blocks at a time.
+_IO_ANALOG_SLAB_ROWS = 65536
+# How much earlier than the session a stream's last block may be before the stream is
+# called ended. At 500 blocks a second a block is 2 ms; the rest is the reader's lag.
+_IO_ANALOG_END_SLACK_SECONDS = 1.0
+# A stop explains a stream's end if it was recorded at the last block or after it, to
+# within the board clock's alignment error. One before that is a gap the stream came back from.
+_IO_STOP_ALIGNMENT_SECONDS = 0.1
+_IO_ANALOG_DATASETS = (
+    "samples", "board_time_us", "board_boot_id", "board_sequence",
+    "host_perf_time", "event_perf_time", "board_ni_seconds",
+)
+
+
+def _io_streams_rule(context):
+    digital_path = context.path("streams/io_digital.csv")
+    analog_path = context.path("streams/io_analog.h5")
+    if not digital_path.is_file() and not analog_path.is_file():
+        return _result("io_module.streams", "not_applicable", "The session has no IO module streams")
+    errors, warnings, observed = [], [], {}
+    if digital_path.is_file():
+        _io_digital_checks(digital_path, errors, warnings, observed)
+    if analog_path.is_file():
+        _io_analog_checks(context, analog_path, errors, warnings, observed)
+    status = "fail" if errors else ("warning" if warnings else "pass")
+    details = errors or warnings
+    return _result(
+        "io_module.streams", status,
+        "; ".join(details[:20]) if details else "IO module streams are consistent",
+        observed=observed,
+        paths=tuple(path.as_posix() for path in (digital_path, analog_path) if path.is_file()),
+    )
+_io_streams_rule.RULE_ID = "io_module.streams"
+_io_streams_rule.MINIMUM = ValidationProfile.FAST
+
+
+def _io_digital_checks(path, errors, warnings, observed):
+    """A sampled read that differs from the last state of its boot is a change message lost.
+
+    `changed` is the read's state xor the last one of that module in that boot, written
+    by the recorder over every read it kept. An observed read is the change itself.
+    """
+    reads = restated = 0
+    first_restated = None
+    with path.open("r", encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        missing = {"board_timestamp_kind", "changed"} - set(reader.fieldnames or ())
+        if missing:
+            errors.append("io_digital.csv lacks column(s): " + ", ".join(sorted(missing)))
+            return
+        for line_number, row in enumerate(reader, 2):
+            reads += 1
+            if row["board_timestamp_kind"] != "sampled":
+                continue
+            try:
+                changed = _optional_int(row, "changed")
+            except ValueError:
+                errors.append(f"io_digital.csv row {line_number}: changed is not a number")
+                continue
+            if changed:
+                restated += 1
+                first_restated = first_restated or line_number
+    observed["digital_reads"] = reads
+    observed["restated_edges"] = restated
+    if restated:
+        warnings.append(
+            f"io_digital.csv: {restated} sampled read(s) differ from the last known state of "
+            f"their boot (first at row {first_restated}): a change message was lost"
+        )
+
+
+def _io_session_window(context):
+    """(start, end) of the recorded session on the perf clock, or None when alignment.json has none."""
+    try:
+        boundary = context.json("streams/alignment.json")["canonicalBoundary"]
+        start, end = float(boundary["startPerfTime"]), float(boundary["endPerfTime"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return (start, end) if math.isfinite(start) and math.isfinite(end) else None
+
+
+def _io_recorded_stops(context):
+    """[(board address, offset seconds, reason)] of the analog stops the session recorded, once each.
+
+    From the analog source's `diagnostics.stops` in the stream manifest, which holds the stops
+    the stream never came back from, and from the device ledger's IO_ANALOG_STOPPED rows, which
+    hold those and the gaps found by silence. A stop in both is one.
+    """
+    found = {}
+    for source in context.json("streams/stream_manifest.json").get("enabledSources", ()):
+        if source.get("kind") != "io_analog":
+            continue
+        for stop in (source.get("diagnostics") or {}).get("stops") or ():
+            try:
+                address, offset = int(stop["boardAddress"]), float(stop["offsetSeconds"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            found[(address, round(offset, 6))] = str(stop.get("reason") or "unknown")
+    device = context.path("streams/device.csv")
+    if device.is_file():
+        with device.open("r", encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if {"kind", "offset_seconds", "payload_json"} <= set(reader.fieldnames or ()):
+                for row in reader:
+                    if row["kind"] != "IO_ANALOG_STOPPED":
+                        continue
+                    try:
+                        payload = json.loads(row["payload_json"])
+                        address, offset = int(payload["board_address"]), float(row["offset_seconds"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    found.setdefault((address, round(offset, 6)), str(payload.get("reason") or "unknown"))
+    return [(address, offset, reason) for (address, offset), reason in sorted(found.items())]
+
+
+def _io_analog_checks(context, path, errors, warnings, observed):
+    """io_analog.h5: its datasets agree, board time steps in whole blocks, and it ran to the end.
+
+    Within a boot, consecutive blocks are 2000 us of board time apart. A step that is a
+    larger whole number of blocks is blocks missing, a warning. One that is not a whole
+    number, or does not advance, is a clock or a decode that cannot be trusted, a failure.
+    A stream whose last block is more than a second before the session ended, with no
+    stop recorded for its board at or after that block, ended without anyone knowing.
+    """
+    import h5py
+    import numpy
+
+    window = _io_session_window(context)
+    stops = _io_recorded_stops(context)
+    total_blocks = total_missing = 0
+    with h5py.File(path, "r") as store:
+        for board_name in sorted(store):
+            board = store[board_name]
+            if not isinstance(board, h5py.Group):
+                continue
+            address = int(board_name[6:]) if board_name[6:].isdigit() else None
+            for instance_name in sorted(board):
+                group = board[instance_name]
+                name = f"{board_name}/{instance_name}"
+                absent = [item for item in _IO_ANALOG_DATASETS if item not in group]
+                if absent:
+                    errors.append(f"{name}: lacks " + ", ".join(absent))
+                    continue
+                rows = int(group["samples"].shape[0])
+                unequal = [item for item in _IO_ANALOG_DATASETS if group[item].shape[0] != rows]
+                if unequal:
+                    errors.append(f"{name}: " + ", ".join(unequal) + f" do not have the {rows} row(s) of samples")
+                    continue
+                total_blocks += rows
+                missing = off_grid = stalled = 0
+                first_off_grid = first_stalled = None
+                last_event = None
+                for start in range(0, rows, _IO_ANALOG_SLAB_ROWS):
+                    end = min(rows, start + _IO_ANALOG_SLAB_ROWS)
+                    event = group["event_perf_time"][start:end]
+                    last_event = float(event.max()) if last_event is None else max(last_event, float(event.max()))
+                    # One row early, so that the step on the edge between two slabs is looked at.
+                    begin = max(0, start - 1)
+                    board_us = group["board_time_us"][begin:end]
+                    boot = group["board_boot_id"][begin:end]
+                    known = (board_us >= 0) & (boot >= 0)
+                    step = numpy.diff(board_us)
+                    comparable = known[1:] & known[:-1] & (boot[1:] == boot[:-1])
+                    on_grid = step % _IO_ANALOG_BLOCK_US == 0
+                    for found, kind in (
+                        (numpy.flatnonzero(comparable & (step <= 0)), "stalled"),
+                        (numpy.flatnonzero(comparable & (step > 0) & ~on_grid), "off_grid"),
+                    ):
+                        if not found.size:
+                            continue
+                        first = (begin + int(found[0]) + 1, int(step[found[0]]))
+                        if kind == "stalled":
+                            stalled += int(found.size)
+                            first_stalled = first_stalled or first
+                        else:
+                            off_grid += int(found.size)
+                            first_off_grid = first_off_grid or first
+                    skipped = step[comparable & (step > _IO_ANALOG_BLOCK_US) & on_grid]
+                    missing += int((skipped // _IO_ANALOG_BLOCK_US - 1).sum())
+                total_missing += missing
+                if stalled:
+                    errors.append(
+                        f"{name}: board time does not advance at {stalled} block(s) "
+                        f"(first: a step of {first_stalled[1]} us before block {first_stalled[0]})"
+                    )
+                if off_grid:
+                    errors.append(
+                        f"{name}: {off_grid} step(s) of board time are off the {_IO_ANALOG_BLOCK_US} us grid "
+                        f"(first: {first_off_grid[1]} us before block {first_off_grid[0]})"
+                    )
+                if missing:
+                    warnings.append(f"{name}: {missing} missing block(s) in board time")
+                if window is not None and rows:
+                    start_perf, end_perf = window
+                    early = end_perf - last_event
+                    last_offset = last_event - start_perf
+                    explained = any(
+                        stop_address == address and offset + _IO_STOP_ALIGNMENT_SECONDS >= last_offset
+                        for stop_address, offset, _ in stops
+                    )
+                    if early > _IO_ANALOG_END_SLACK_SECONDS and not explained:
+                        errors.append(
+                            f"{name}: the stream ended {early:.3f} s before the session did, "
+                            "with no stop recorded"
+                        )
+    observed["analog_blocks"] = total_blocks
+    observed["gap_blocks"] = total_missing
+    observed["stops"] = len(stops)
+    if stops:
+        warnings.append(
+            f"{len(stops)} analog stop(s) recorded: " + ", ".join(
+                f"board {address} at {offset:+.3f} s ({reason})" for address, offset, reason in stops
+            )
+        )
 
 
 def _trial_rule(context):

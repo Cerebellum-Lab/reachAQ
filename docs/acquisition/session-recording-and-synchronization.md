@@ -105,6 +105,7 @@ cleanup, and retry path. A failure does not stop unrelated healthy hardware.
 | Reach synchronization | A record-enabled reach camera exists, or multiple reach cameras are enabled | All enabled reach cameras must form one valid primary-to-secondary topology |
 | Live inference and pose | Live inference is configured | Requires ready synchronized reach cameras |
 | CAN/pellet device | The configured hardware requires the connection | Independent of cameras and NI-DAQ |
+| CAN IO module | An IO module is enabled in the hardware configuration | SocketCAN only; enabled on another transport it is Failed with that reason |
 | NI-DAQ stream | NI-DAQ hardware and the input stream are enabled | Its timing plan must be valid for aligned recording |
 | Laser | The laser backend is enabled | Feedback inputs may share the NI-DAQ acquisition task |
 | Session logs | Always | The session output location must be writable |
@@ -279,6 +280,8 @@ sessionNNN/
 ├── streams/
 │   ├── nidaq.h5
 │   ├── device.csv
+│   ├── io_digital.csv
+│   ├── io_analog.h5
 │   ├── events.csv
 │   ├── laser.csv
 │   ├── tracking/
@@ -371,6 +374,109 @@ outbound `PLAY_TONE` row with the parent operation context. The pellet board's
 immediate `TONE_STATUS` report is retained separately from the older, periodic
 `STIMULUS_INPUTS` GPIO report. Their raw receipt times are preserved; post-hoc
 alignment never overwrites transport timing.
+
+### `io_digital.csv`
+
+Written by a session with IO modules only: one whose hardware model has an IO
+channel map, which needs a SocketCAN connection with the IO module enabled. A
+pellet-only session has no such file. It holds the modules' `GPIO_READ`
+messages: the periodic read every 100 ms and one read for each digital input
+change, up to the board's cap of 2,000 a second. At that cap they would fill the
+200,000-row device ring in under two minutes, so they have a numeric ring of
+their own, 3,000,000 rows, and are not rows of `device.csv`. Commands, results, pulse status and
+`IO_ANALOG_STOPPED` stay in `device.csv`. An IO session always has the file; with
+nothing read it is the header alone, so an empty stream is told from a missing
+one. Rows are in `perf_time` order and are cut to the canonical boundary.
+
+`state` is the module's pins as a bitmask: bit n is GPIO index n.
+`board_timestamp_kind` is `observed` for the read an input change caused and
+`sampled` for the periodic one; `coalesced` is 1 where the board merged several
+changes into that read under its rate cap. `changed` is the read's `state` xor
+the previous read of the same module in the same boot, worked out over every
+read the recorder kept before the boundary cut, so the first read inside the
+session is compared with the last one before it. It is blank for the first read
+of a boot, or a read with no boot id. `board_boot_id`, `board_sequence` and
+`board_time_us` are the board's envelope; `board_aligned_perf_time` is the
+board's time on the host clock when the board's clock timed the read, and
+`event_perf_time` with `event_timestamp_method` (`board_clock_affine`, else
+`host_receive_perf_time`) says which time `perf_time` is. `board_ni_seconds` is
+blank: it is reserved for the clock chain's NI time of the read. The frame
+columns are those of `device.csv`, and are filled for `observed` reads only,
+since a periodic read restates a level and is not an event.
+
+If the ring rolls, the newest reads are kept and the loss is reported under
+`retentionLimited` (`io_digital`), not as an incomplete session. The source is
+`io_module.digital` (kind `io_digital_events`); a session that read nothing is an
+error in `sources.contract`.
+
+`io_module.streams` warns on a `sampled` read whose `changed` is not 0. The
+module's input differs from the last state recorded for that boot, so the change
+message that said so was lost: an edge restated by the periodic read.
+
+### `io_analog.h5`
+
+Written by a session with IO modules only, as `io_digital.csv` is. Each module
+scans its eight analog inputs 1000 times a second from boot and sends two scans
+in each `ANALOG_BLOCK`, 500 blocks a second, 1000 us apart within a block. The
+file holds the blocks as the board sent them, in arrival order: nothing is
+padded or interpolated, and a pair of scans the board skipped is a missing row
+and a 4,000 us step in `board_time_us`, not a repeated value.
+
+There is one group per board and instance, `board_{address}/instance_{instance}`.
+Its datasets, one row per block, are:
+
+- `samples`, blocks by scans times channels, `uint16`: the raw 12-bit counts,
+  scan-major (scan 0 of channels 0 to n-1, then scan 1);
+- `board_time_us`, the board time of the block's first scan;
+- `board_boot_id` and `board_sequence`, the board's envelope. All three board
+  values are -1 where the board gave none;
+- `host_perf_time`, when the host received the block, and `event_perf_time`, the
+  board-aligned time of its first scan when the board's clock timed it, else the
+  receive time;
+- `board_ni_seconds`: NaN. It is reserved for the clock chain's NI time of each
+  block and is not filled in yet.
+
+The group's attributes are `channel_count`, `scan_count`, `scan_period_us`,
+`channel_names` (by position, from `alignment.json` `ioModule`), `divider_ratio`,
+`modes` and `volts_formula = "count / 4095 * 3.3 / divider_ratio"`. The ratio and
+the modes (`volts` or `fsr`, per input) come from the hardware configuration; the
+NUCLEO board has no divider, so its ratio is 1. A block is kept when its
+`event_perf_time` is inside the canonical boundary, both ends included.
+
+The CAN decode thread only queues each block. A writer thread of its own writes
+the queue to a capture file under the session's `.staging` directory every half
+second, never under the recorder's lock; at Stop the capture is cut to the
+boundary, published as `io_analog.h5` and deleted. If the disk stalls, up to
+30,000 blocks (60 s) wait in memory. Beyond that the oldest are dropped and
+counted as `overrunBlocks`.
+
+The source is `io_module.analog` (kind `io_analog`); `sampleCount` is the blocks
+in the file, and `diagnostics` holds `blocks`, `gapBlocks`, `rejectedBlocks`,
+`overrunBlocks` and `stops` (`boardAddress`, `bootId`, `boardTimeUs`, `reason`,
+`detectedBy`, `offsetSeconds`). What each does to the session:
+
+- A **stop** the stream did not come back from fails the source, naming the
+  board, the time, the reason and whether the board's flag or the host's silence
+  found it. `persistenceStatus` is `failed`, the session is incomplete, and the
+  blocks recorded stay in the file. The board restarts a stopped stream only
+  when it resets.
+- A stop found by silence that blocks of the same boot then followed was a gap,
+  not a stop. It is a warning, and it keeps its `IO_ANALOG_STOPPED` row in
+  `device.csv`.
+- A **gap**, a step in `board_time_us` of a whole number of blocks over one, is a
+  warning, counted in `gapBlocks` and the source's `gapCount`. It never makes the
+  session incomplete, as a recovered NI-DAQ gap does not. Dropped blocks and
+  blocks that did not fit their group's shape (`rejectedBlocks`) warn too.
+- A spool that fails (a disk error) leaves no `io_analog.h5`. The source fails
+  with the error, and the rest of the session is finalized.
+
+`io_module.streams` reads the file: its datasets must agree in length; board time
+must advance in steps of 2000 us within a boot (a step that is not a multiple of
+2000 us, or does not advance, fails); a gap or a recorded stop warns; and a stream
+whose last block is more than a second before the session ended, with no stop
+recorded for its board at or after that block, fails. A stop is recorded when
+`diagnostics.stops` or `device.csv` holds it. Both files are listed in
+`stream_manifest.json` with their sizes and hashes.
 
 ### `events.csv`
 
@@ -508,6 +614,12 @@ CAN warnings and errors remain in both logs.
 - `boardClockChain`: pellet board time linked to NI-DAQ time through the IO
   module's clap and barcode, or why that is unavailable (see Board clock chain,
   below);
+- `ioModule`, for a session with IO modules only: `channelMap`, the names the
+  hardware configuration gave the modules' channels (`name`, and under `di`,
+  `ttl`, `power` and `analog` each channel name with its GPIO index, PWM channel
+  or sample position). The
+  `streams.io_digital` entry gives `io_digital.csv`'s extent; the extent of
+  `io_analog.h5` is in its source under `enabledSources`;
 - `enabledSources`, including source role/binding, runtime state, actual paths,
   sample/frame count, first/last offsets, gap and overrun counts, failure, and
   `persistenceStatus`;
@@ -1354,6 +1466,51 @@ Event saturation retains exact-once session/trial lifecycle events in a bounded
 publisher outbox. If shutdown times out inside a plugin, the existing manager remains
 the singleton until its worker actually exits; reachAQ never creates a second manager
 that could reorder delivery against the live worker.
+
+### IO module outputs: what stops the heartbeat
+
+An IO module's firmware switches every power output off 2 s after the last
+`HEARTBEAT` it saw. reachAQ never sends those from a Python thread: the
+transport holds a lease on a SocketCAN BCM task, and the kernel sends one
+`HEARTBEAT` every 0.5 s (`HEARTBEAT_PERIOD_S`) for 3.0 s (`HEARTBEAT_LEASE_S`)
+after each renewal. The supervisor thread renews the lease every 1.0 s
+(`HEARTBEAT_RENEW_S`), and only while the module and both CAN threads are alive,
+so anything that stops it stops the frames, and the board then turns the outputs
+off by itself.
+
+"Off within" counts from the event and excludes the firmware's up-to-6.5 ms wait for TIM1's next update. Any row can take up to 1.09 s longer if the board itself hangs at that moment (README, Fault safety).
+
+| Event | Noticed by | Host action | Off within |
+|---|---|---|---|
+| Per-call deadline passes (protocol hung, UI wedged) | Supervisor | Send duty 0, up to 3 tries at 0.25 s; if none is acked, stop the lease and go FAILED | At the ack; else 0.75 s of tries, then the lease stops, then 2 s: 2.75 s |
+| Caller turns everything to 0 | Ack | Stop the lease after 30 s idle | At the ack |
+| `estop()` from any thread | Caller | Latch, stop the lease, send `ESTOP(1)` 3 times, refuse arming until `release_estop()` | About 30 ms if a frame lands; else 2 s |
+| CAN failure, safety shutdown | `HardwareModel._on_can_failure` | `all_power_off`, stop the lease | 2 s |
+| `disconnect()` or `close()` | `CanDevice` | `all_power_off`, stop the lease, then close | 2 s |
+| Reader or command thread stale 2 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED | About 4.2 s |
+| No frame from the module for 1 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED "module silent" | Board state unknown; 2 s after its last heartbeat |
+| Board says `-ETIMEDOUT`, or heartbeat echoes more than 1.9 s apart in board time | Reader | Mark every duty 0, stop the lease, FAILED "outputs may be off". Never re-assert | Already off |
+| New `boot_id` | Reader | Mark every duty 0, stop the lease, report. Never re-assert | Off at boot |
+| `-EIO` | Result | Latch `board_fault`, stop the lease, refuse non-zero until the boot changes | Already refused |
+| Python stuck (GIL, deadlock), supervisor stuck | Kernel | Renewals stop, count runs out | 3 s + 2 s = 5 s |
+| Process death | Kernel | Socket closes, cyclic op removed | 2 s |
+| Bus off | Firmware | Frames cannot arrive | 2 s |
+
+A UI stall or a slow recorder appears nowhere above: neither is in the control path. A whole-process Python stall under about 5 s changes nothing on the board. A longer one switches the outputs off, and when Python resumes, the echo gap reports it.
+
+Three details behind the table:
+
+- The lease's last frame goes out 2.5 s after the last renewal, so the board
+  reaches its 2 s timeout 4.5 s after it. The 5 s for a whole-process stall
+  (3 s of lease and 2 s of timeout) has a margin of 0.5 s.
+- `renew` restarts the task with `CyclicSendTask.start()`. `modify_data` does not
+  extend the count in python-can 4.6.1, so a lease renewed that way would still
+  run out.
+- The rows "Reader or command thread stale 2 s" and "No frame from the module for
+  1 s" are decided on two supervisor ticks in a row, each no more than 0.5 s after
+  the one before (`ON_TIME_TICK_S`). If the supervisor's ticks stay more than 0.5 s
+  apart, the thread gates do not decide, and the bound falls back to the per-call
+  deadlines of the first row.
 
 ## Operator verification
 
