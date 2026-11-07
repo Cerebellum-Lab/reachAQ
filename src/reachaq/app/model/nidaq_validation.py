@@ -27,6 +27,9 @@ import dataclasses
 from typing import Iterable, Optional, Sequence, Tuple
 
 from reachaq.core.configuration.laser_configuration import pxi_trig_line
+from reachaq.core.configuration.nidaq_stream_configuration import PXI_6221_MAX_AI_RATE_HZ
+from reachaq.app.model.board_clock_chain import MIN_BARCODE_RATE_HZ
+from reachaq.app.model.nidaq_discovery import device_name_from_channel
 from reachaq.app.model.nidaq_monitor_survey import clocks_digital_input
 from reachaq.app.model.nidaq_routing import (
     capability_between,
@@ -491,6 +494,44 @@ def validate_nidaq_configuration(
         devices, laser,
         clock_source or getattr(timing_plan, "sample_clock_source", None)))
     return tuple(issues)
+
+
+def validate_usv_configuration(stream) -> Tuple[str, ...]:
+    """What stops a stream's USV recording from running beside it, one message each; empty when nothing does.
+
+    A PXI-6221 has one analog input at 250 kS/s in all, and a USV recording
+    takes the whole of it. So no analog channel of the stream may be on the
+    USV channel's device, which on christielab10 means the laser diode and
+    command copies cannot be recorded while USV is. The stream's digital
+    lines stay on the card, clocked from its counter ctr0 at the stream's own
+    rate; that rate must still be enough to read the barcode.
+
+    Nothing calls this at runtime yet: the capture that needs it (Task 18) is
+    not written, and wiring it in is that task's step.
+    """
+    usv = getattr(stream, "usv", None)
+    if usv is None:
+        return ()
+    errors = []
+    device = device_name_from_channel(usv.physical_channel)
+    for channel in stream.analog_channels:
+        if device is not None and device_name_from_channel(channel.physical_channel) == device:
+            errors.append(
+                f"USV recording on {usv.physical_channel} takes all of {device}'s analog input, so the stream "
+                f"cannot also sample {channel.name} ({channel.physical_channel}): remove it from the stream "
+                f"or move it to another analog input device"
+            )
+    if usv.sample_rate_hz > PXI_6221_MAX_AI_RATE_HZ:
+        errors.append(
+            f"USV sample rate {usv.sample_rate_hz:.12g} Hz is above the {PXI_6221_MAX_AI_RATE_HZ:.12g} Hz "
+            f"one analog input of a PXI-6221 can take ({usv.physical_channel})"
+        )
+    if stream.sample_rate_hz < MIN_BARCODE_RATE_HZ:
+        errors.append(
+            f"the stream samples at {stream.sample_rate_hz:.12g} Hz, below the {MIN_BARCODE_RATE_HZ:.12g} Hz "
+            f"(MIN_BARCODE_RATE_HZ) a barcode needs, and with USV recording its digital lines are all that carry it"
+        )
+    return tuple(errors)
 
 
 def refused_plan_clock_source(plan, timing) -> Optional[str]:

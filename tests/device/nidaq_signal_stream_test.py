@@ -289,6 +289,45 @@ def test_digital_device_uses_hardware_counter_sample_clock(monkeypatch):
         controller.close()
 
 
+def test_digital_stays_on_ctr0_at_10_khz_with_the_ai_task_gone(monkeypatch):
+    """What a USV recording leaves of the stream: the lines alone, on the device's counter.
+
+    The 6221 gives the whole of its analog input to USV, so the stream has no
+    analog channel on Dev1 and no ai/SampleClock to follow. Its lines must
+    then be clocked from ctr0 at the stream's own 10 kHz, which is what keeps
+    the barcode decodable.
+    """
+    fake_nidaqmx = _FakeNidaqmx()
+    monkeypatch.setattr(nidaq_signal_stream, "_load_nidaqmx", lambda: fake_nidaqmx)
+    configuration = NidaqSignalStreamConfiguration(
+        channels=(
+            NidaqSignalChannelConfiguration(name="barcode", physical_channel="Dev1/port0/line3", kind="digital"),
+            NidaqSignalChannelConfiguration(name="cam_frames", physical_channel="Dev1/port0/line2", kind="digital"),
+            NidaqSignalChannelConfiguration(name="tone1", physical_channel="Dev1/port0/line0", kind="digital"),
+            NidaqSignalChannelConfiguration(name="tone2", physical_channel="Dev1/port0/line1", kind="digital"),
+        ),
+        is_enabled=True,
+        sample_rate_hz=10_000.0,
+        read_chunk_size=3,
+    )
+
+    controller = NidaqSignalStreamController(configuration)
+    try:
+        controller.start()
+
+        assert [task.name for task in fake_nidaqmx.tasks] == [
+            "reachaq_signal_stream_Dev1_di",
+            "reachaq_signal_stream_Dev1_clock",
+        ]
+        digital_task, clock_task = fake_nidaqmx.tasks
+        assert digital_task.timing_configuration["source"] == "/Dev1/Ctr0InternalOutput"
+        assert digital_task.timing_configuration["rate"] == 10_000.0
+        assert clock_task.counter_configuration == ("Dev1/ctr0", 10_000.0)
+        assert clock_task.started
+    finally:
+        controller.close()
+
+
 def test_multi_device_tasks_arm_slave_before_master(monkeypatch):
     fake_nidaqmx = _FakeNidaqmx()
     monkeypatch.setattr(nidaq_signal_stream, "_load_nidaqmx", lambda: fake_nidaqmx)

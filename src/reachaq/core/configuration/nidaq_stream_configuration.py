@@ -39,6 +39,35 @@ class NidaqSignalChannelConfiguration:
             object.__setattr__(self, "unit", "logic" if self.kind == "digital" else "V")
 
 
+#: What one analog input of a PXI-6221 can sample in all, however many channels share it.
+PXI_6221_MAX_AI_RATE_HZ = 250_000.0
+
+
+@dataclasses.dataclass(frozen=True)
+class NidaqUsvConfiguration:
+    """The analog channel an ultrasonic vocalisation (USV) recording samples, at its own rate.
+
+    A PXI-6221 has one analog-to-digital converter, so this channel takes the
+    whole of its 250 kS/s: no other analog channel on the same device can be
+    sampled beside it, and ``validate_usv_configuration`` refuses a stream that
+    names one. ``minimum`` and ``maximum`` are the input range in volts.
+    """
+
+    physical_channel: str
+    sample_rate_hz: float = PXI_6221_MAX_AI_RATE_HZ
+    minimum: float = -5.0
+    maximum: float = 5.0
+
+    def __post_init__(self):
+        if not self.physical_channel:
+            raise ValueError("NI-DAQ USV physical_channel must be provided")
+        # Written so that NaN, which compares False with everything, fails them.
+        if not self.sample_rate_hz > 0:
+            raise ValueError(f"NI-DAQ USV sample_rate_hz must be positive, not {self.sample_rate_hz}")
+        if not self.maximum > self.minimum:
+            raise ValueError("NI-DAQ USV maximum must be greater than minimum")
+
+
 @dataclasses.dataclass(frozen=True)
 class NidaqDeliveryCalibration:
     """Where a correct camera-latch pairing's residual sits on this rig, measured by loopback.
@@ -125,6 +154,9 @@ class NidaqSignalStreamConfiguration:
     #: This rig's NI delivery calibration, or None. Without one the camera-latch
     #: pairing is refused, so no session is rated hardware_edge by camera clock.
     delivery_calibration: Optional[NidaqDeliveryCalibration] = None
+    #: A USV recording on one analog channel, apart from the channels above.
+    #: None, the default, records none.
+    usv: Optional[NidaqUsvConfiguration] = None
 
     def __post_init__(self):
         channels = tuple(self.channels)
@@ -184,10 +216,20 @@ class NidaqSignalStreamConfiguration:
         return tuple(channel for channel in self.channels if channel.kind == "digital")
 
 
+# Written only when a USV channel is set. An older build of this version raises TypeError on keys it
+# does not know, so a rig that does not record USV is not left with a file that build refuses.
+nidaq_stream_configuration_representer = make_camelize_representer(
+    "!NidaqSignalStreamConfiguration",
+    omit_when_default=("usv",),
+)
+
 for _tag, _cls in (
     ("NidaqSignalChannelConfiguration", NidaqSignalChannelConfiguration),
     ("NidaqDeliveryCalibration", NidaqDeliveryCalibration),
+    ("NidaqUsvConfiguration", NidaqUsvConfiguration),
     ("NidaqSignalStreamConfiguration", NidaqSignalStreamConfiguration),
 ):
     SystemConfigurationDumper.add_representer(_cls, make_camelize_representer(f"!{_tag}"))
     SystemConfigurationLoader.add_constructor(f"!{_tag}", make_decamelize_constructor(_cls))
+# In place of the stream's above: the same, but without a `usv` key until there is one.
+SystemConfigurationDumper.add_representer(NidaqSignalStreamConfiguration, nidaq_stream_configuration_representer)

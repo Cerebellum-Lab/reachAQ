@@ -19,7 +19,8 @@ from .hardware_configuration import HardwareConfiguration, hardware_configuratio
 from .inference_configuration import InferenceConfiguration
 from .laser_configuration import LaserChannelConfiguration, LaserSystemConfiguration
 from .nidaq_port_configuration import NidaqPortConfiguration
-from .nidaq_stream_configuration import NidaqSignalChannelConfiguration, NidaqSignalStreamConfiguration
+from .nidaq_stream_configuration import NidaqSignalChannelConfiguration, NidaqSignalStreamConfiguration, \
+    nidaq_stream_configuration_representer
 from .persistence_configuration import PersistenceConfiguration
 
 logger = get_verbose_logger(__name__)
@@ -160,6 +161,8 @@ for tag, cls in _tag_2_cls.items():
 
 # In place of the one above: the same, but the IO module's keys only when they are not the default.
 SystemConfigurationDumper.add_representer(HardwareConfiguration, hardware_configuration_representer)
+# And the stream's, which leaves out `usv` until a USV channel is set.
+SystemConfigurationDumper.add_representer(NidaqSignalStreamConfiguration, nidaq_stream_configuration_representer)
 
 
 def _hardware_representer(dumper: yaml.SafeDumper, hardware: HardwareConfiguration):

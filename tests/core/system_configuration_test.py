@@ -18,6 +18,7 @@ from reachaq.core.configuration import (
     GenericSafeLoader,
     NidaqDeliveryCalibration,
     NidaqSignalStreamConfiguration,
+    NidaqUsvConfiguration,
     SystemConfigurationDumper,
     SystemConfigurationLoader,
 )
@@ -396,8 +397,76 @@ def test_a_setting_put_back_to_its_default_is_not_written():
 
 def test_the_other_sections_still_write_every_field():
     configuration = SystemConfiguration()
+    # The stream's USV channel is written only when there is one, as the IO module's keys are.
+    omitted = {"nidaqStream": {"usv"}}
 
     for section in ("inference", "laser", "nidaqPorts", "nidaqStream", "persistence", "watchdog"):
         attribute = humps.decamelize(section)
         fields = dataclasses.fields(getattr(configuration, attribute))
-        assert _written(configuration, section) == {humps.camelize(field.name) for field in fields}, section
+        written = {humps.camelize(field.name) for field in fields} - omitted.get(section, set())
+        assert _written(configuration, section) == written, section
+
+
+def test_a_stream_without_usv_loads_as_none_and_dumps_without_the_key():
+    # An older build of version 58 does not take keys it does not know: its NidaqSignalStreamConfiguration
+    # raises TypeError on `usv`.
+    old = f"""
+!SystemConfiguration
+version: {SystemConfiguration.version}
+nidaqStream: !NidaqSignalStreamConfiguration
+  isEnabled: false
+  sampleRateHz: 10000.0
+"""
+    configuration = SystemConfiguration.load_yaml(io.StringIO(old))
+
+    text = configuration.dump_yaml()
+
+    assert configuration.nidaq_stream.usv is None
+    assert "usv" not in text.lower()
+    assert "usv" not in _written(configuration, "nidaqStream")
+    assert SystemConfiguration.load_yaml(io.StringIO(text)).nidaq_stream == configuration.nidaq_stream
+
+
+def test_a_usv_channel_round_trips_in_system_yaml():
+    usv = NidaqUsvConfiguration("PXI1Slot5/ai0", sample_rate_hz=200_000.0, minimum=-2.0, maximum=2.0)
+    configuration = SystemConfiguration(nidaq_stream=NidaqSignalStreamConfiguration(usv=usv))
+
+    text = configuration.dump_yaml()
+    loaded = SystemConfiguration.load_yaml(io.StringIO(text)).nidaq_stream
+
+    assert "usv: !NidaqUsvConfiguration" in text
+    assert "physicalChannel: PXI1Slot5/ai0" in text
+    assert "usv" in _written(configuration, "nidaqStream")
+    assert loaded.usv == usv
+    assert loaded == configuration.nidaq_stream
+
+
+def test_a_usv_channel_needs_only_its_channel():
+    text = f"""
+!SystemConfiguration
+version: {SystemConfiguration.version}
+nidaqStream: !NidaqSignalStreamConfiguration
+  usv: !NidaqUsvConfiguration
+    physicalChannel: PXI1Slot5/ai0
+"""
+    usv = SystemConfiguration.load_yaml(io.StringIO(text)).nidaq_stream.usv
+
+    assert (usv.physical_channel, usv.sample_rate_hz, usv.minimum, usv.maximum) == (
+        "PXI1Slot5/ai0", 250_000.0, -5.0, 5.0)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    (
+        ({"physical_channel": ""}, "physical_channel"),
+        ({"sample_rate_hz": 0}, "sample_rate_hz"),
+        ({"sample_rate_hz": -250_000.0}, "sample_rate_hz"),
+        ({"sample_rate_hz": float("nan")}, "sample_rate_hz"),
+        ({"minimum": 5.0, "maximum": -5.0}, "maximum"),
+        ({"minimum": 1.0, "maximum": 1.0}, "maximum"),
+        ({"maximum": float("nan")}, "maximum"),
+    ),
+)
+def test_a_usv_channel_refuses_what_cannot_work(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        NidaqUsvConfiguration(**{"physical_channel": "PXI1Slot5/ai0", **kwargs})
