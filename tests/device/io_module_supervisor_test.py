@@ -19,7 +19,7 @@ from io_module_fakes import ack_frame, io_frame, sampled_gpio_read_frame
 
 from reachaq.core.message import SystemStatusMessageKind
 from reachaq.device import CanDevice, CanInterface, CanTransportConfiguration, DeviceApi, Target, can_device
-from reachaq.device import io_module_supervisor
+from reachaq.device import io_module_control, io_module_supervisor
 from reachaq.device.device_interface import IoCommandResult, IoModuleState
 from reachaq.device.io_module import IoModuleBank
 from reachaq.device.io_module_control import IoModuleControl
@@ -1239,6 +1239,59 @@ def test_a_stuck_thread_does_not_hold_up_the_offs(caplog):
     finally:
         release.set()
         thread.join(timeout=5)
+
+
+def test_a_stuck_thread_leaves_the_disconnect_its_budget(caplog):
+    # ``DeviceConnection.join`` gives the whole disconnect 3 s, and the transport close raises past it.
+    supervisor, _bank, _board, _jc, _ticks, _posted = _threaded_rig()
+    in_tick, release = threading.Event(), threading.Event()
+
+    def stuck_tick():
+        in_tick.set()
+        release.wait(timeout=10)
+
+    supervisor.tick = stuck_tick
+    supervisor.start()
+    assert in_tick.wait(timeout=5)
+    thread = supervisor._thread
+
+    try:
+        started = time.perf_counter()
+        with caplog.at_level(logging.WARNING):
+            supervisor.stop("test")
+        assert time.perf_counter() - started < 2.0
+        assert "still alive" in caplog.text
+    finally:
+        release.set()
+        thread.join(timeout=5)
+
+
+def test_the_answer_a_request_waits_for_sends_it_at_once():
+    # With ticks a minute apart, only a wake from the answer can bring the frame.
+    supervisor, _bank, board, jc, ticks, _posted = _threaded_rig()
+    on_sent = threading.Event()
+    send = jc.PwmSet
+
+    def pwm_set(dst_id, channel, duty_permyriad, period_us, uuid):
+        if duty_permyriad:
+            on_sent.set()
+        return send(dst_id, channel, duty_permyriad, period_us, uuid)
+
+    jc.PwmSet = pwm_set
+    with mock.patch.object(io_module_supervisor, "TICK_S", 60.0), mock.patch.object(
+            io_module_control, "ECHO_WAIT_S", 60.0):
+        supervisor.start()
+        try:
+            assert ticks.acquire(timeout=5)  # the first comes unasked
+            board.control.set_power("PWR1", 2500, max_on_s=5.0)
+            assert ticks.acquire(timeout=5)  # the one its wake brings, which finds no answer yet
+            assert not on_sent.is_set()
+
+            board.note_echo(1000)
+
+            assert on_sent.wait(timeout=5)
+        finally:
+            supervisor.stop("test")
 
 
 def test_wake_brings_a_tick_at_once():

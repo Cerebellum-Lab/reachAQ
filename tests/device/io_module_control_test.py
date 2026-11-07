@@ -2846,6 +2846,40 @@ def test_end_pending_waits_for_a_send_in_progress():
 
 # --- The echo gap -------------------------------------------------------------------------------
 
+def test_the_boards_answer_wakes_the_supervisor():
+    # A request waiting for it goes on the tick this brings, not the next timed one.
+    module = _power_module(armed=False)
+    woken = []
+    module.control.wake_supervisor = lambda: woken.append(module.board.echo_seen.is_set())
+
+    module.bank.translate(_echo())
+
+    assert woken == [True]
+
+
+def test_our_own_heartbeat_looped_back_does_not_wake_the_supervisor():
+    module = _power_module(armed=False)
+    woken = []
+    module.control.wake_supervisor = lambda: woken.append(True)
+
+    module.bank.translate(io_frame(JerryCANCmdType.HEARTBEAT, b"\xff"))
+
+    assert woken == []
+
+
+def test_a_wake_comes_after_the_gap_is_judged():
+    # The tick it brings must find the lease that gap stopped already stopped.
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    module.bank.translate(_echo(board_us=10_000_000))
+    leases = []
+    module.control.wake_supervisor = lambda: leases.append(module.lease.active)
+
+    module.bank.translate(_echo(board_us=13_000_000))
+
+    assert leases == [False]
+
+
 @pytest.mark.parametrize("gap_us,fails", [(1_800_000, False), (1_900_000, False), (1_900_001, True)])
 def test_echo_gap_over_1900_ms_reports_outputs_may_be_off(gap_us, fails):
     module = _power_module()

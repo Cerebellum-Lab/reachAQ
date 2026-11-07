@@ -49,7 +49,8 @@ _OFF_TRIES = 3
 _OFF_RETRY_S = 0.25
 #: The floor under the thread's wait, so that no mistake about what is due can make it spin.
 _MIN_WAIT_S = 0.001
-_THREAD_JOIN_S = 3.0
+#: Well inside the 3 s ``DeviceConnection.join`` gives the whole of a disconnect, which raises past that.
+_THREAD_JOIN_S = 1.0
 
 #: The most often it is logged that a consumer could not take what was posted, in seconds.
 _DROPPED_POST_LOG_S = 10.0

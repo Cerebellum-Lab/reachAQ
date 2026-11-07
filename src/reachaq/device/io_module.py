@@ -147,6 +147,9 @@ class IoModule:
         self.echo_seen.set()
         if previous is not None:
             self.control.judge_echo_gap(board_us - previous)
+        # A request waiting for this answer goes on the tick this brings, not on the next timed one. Last,
+        # so that the tick finds the lease as the gap left it.
+        self.control.wake_supervisor()
 
     def forget_echo(self) -> None:
         """An answer says nothing of a lease or a boot that came after it, and neither does the gap
