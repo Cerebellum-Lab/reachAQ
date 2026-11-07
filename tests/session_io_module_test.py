@@ -2231,6 +2231,26 @@ def test_the_chain_does_not_write_to_the_columns_it_is_given():
     assert captured["event_perf_time"].tolist() == [1.0] and "board_ni_seconds" not in captured
 
 
+def test_recorded_chain_reads_pass_the_validators_chain_checks(tmp_path):
+    # The recorder and the validator must agree on what a chain read of io_digital.csv is.
+    rows, channels, _ = synthetic_rig(tone_pellet_times=(15.25,))
+    io_perf = 1000.0 + io_to_ni(IO_SECOND) + 0.003
+    digital = _PressureRing(4, fields=_IO_DIGITAL_FIELDS)
+    digital.append((io_perf, io_perf + 1000.0, 8, 1, _BOARD_TIMESTAMP_KINDS.index("observed"), 0, io_perf, io_perf,
+                    IO_BOOT, 1, int(IO_SECOND * 1e6)))
+
+    _, session_dir = _chain_session(
+        tmp_path, 86, rows, channels, io_digital_columns=digital.snapshot(),
+        io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record())
+
+    _, digital_rows = _csv_rows(session_dir / "streams" / "io_digital.csv")
+    assert digital_rows[0]["event_timestamp_method"] == "board_clock_chain"
+    report = validate_session(session_dir, profile=ValidationProfile.FAST, selected_rules=("io_module.streams",))
+    rule = next(item for item in report.results if item.rule_id == "io_module.streams")
+    assert rule.status.value == "pass", rule.message
+    assert rule.observed["digital_chain_rows"] == 1
+
+
 def test_a_recorded_chain_session_passes_the_board_time_rule(tmp_path):
     # The recorder and the validator must agree on what a chain row is.
     rows, channels, _ = synthetic_rig(tone_pellet_times=(15.25,))

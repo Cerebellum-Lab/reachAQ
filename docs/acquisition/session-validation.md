@@ -72,8 +72,10 @@ recording, not in the validator.
 `io_module.streams` reads `io_digital.csv` and `io_analog.h5` and is not applicable
 to a session that has neither. It fails an analog file whose board time does not
 advance in whole 2000 us blocks within a boot, and a stream that ended more than
-a second before the session with no stop recorded; it warns on a recorded stop, a
-gap of whole blocks and a restated digital edge. See the IO module sections of
+a second before the session with no stop recorded, and a read of `io_digital.csv`
+on the clock chain whose NI seconds are not finite or whose event time is not
+`niToHost` of them; it warns on a recorded stop, a gap of whole blocks and a
+restated digital input edge (a TTL output changing is not one). See the IO module sections of
 [session-recording-and-synchronization.md](session-recording-and-synchronization.md).
 
 `alignment.frames` warns on every session that saved NI samples before the

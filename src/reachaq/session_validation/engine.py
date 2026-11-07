@@ -1228,25 +1228,43 @@ _CHAIN_EVENT_METHOD = "board_clock_chain"
 _CHAIN_EVENT_CONFIDENCE = "nidaq_chain"
 # How far a chain row's event time may be from niToHost(board_ni_seconds).
 _CHAIN_EVENT_TOLERANCE_SECONDS = 1e-6
+# How far after the host received its frame a chain row's event time may be. An event is not
+# after its own report, whatever the chain says, but the NI-to-host fit reads up to a few tenths
+# of a millisecond late and a board has a link error of its own (the tone target is 100 us).
+# A wrong tick or boot is a second out, so this is far from judging a good link.
+_CHAIN_EVENT_AFTER_RECEIVE_SECONDS = 1e-3
 
 
-def _chain_row_checks(context, chain_rows, errors):
-    """A chain row needs finite NI seconds, and its event time is them through the recorded niToHost.
+def _chain_row_checks(context, chain_rows, errors, *, label=""):
+    """A chain row needs finite NI seconds, its event time is them through the recorded niToHost,
+    and it is not after the host received the frame that reported it.
 
-    chain_rows holds (line number, board_ni_seconds, event_perf_time, confidence). The
-    fit is read from alignment.json as every other reader of it does, and only when a
+    chain_rows holds (line number, board_ni_seconds, event_perf_time, confidence,
+    host_receive_perf_time). A confidence or a receive time of None is one the file does not
+    have, and is not checked. `label` names the file in a message when it is not device.csv.
+    The fit is read from alignment.json as every other reader of it does, and only when a
     row needs it, so a session with no chain row never imports it.
     """
     usable = []
-    for line_number, ni_seconds, event_perf, confidence in chain_rows:
-        if confidence != _CHAIN_EVENT_CONFIDENCE:
-            errors.append(f"row {line_number}: chain event has incorrect confidence")
+    for line_number, ni_seconds, event_perf, confidence, host_receive in chain_rows:
+        if confidence is not None and confidence != _CHAIN_EVENT_CONFIDENCE:
+            errors.append(f"{label}row {line_number}: chain event has incorrect confidence")
         if ni_seconds is None:
-            errors.append(f"row {line_number}: chain event lacks board_ni_seconds")
+            errors.append(f"{label}row {line_number}: chain event lacks board_ni_seconds")
         elif event_perf is None:
-            errors.append(f"row {line_number}: chain event lacks event_perf_time")
+            errors.append(f"{label}row {line_number}: chain event lacks event_perf_time")
         else:
             usable.append((line_number, ni_seconds, event_perf))
+        # The affine tier fails a transport delay below its uncertainty bound, and this is the same
+        # statement for the chain, which needs no TIME_SYNC model and no tone to be made.
+        if (
+            event_perf is not None and host_receive is not None
+            and event_perf > host_receive + _CHAIN_EVENT_AFTER_RECEIVE_SECONDS
+        ):
+            errors.append(
+                f"{label}row {line_number}: chain event time is {(event_perf - host_receive) * 1e3:.3f} ms "
+                "after the host received the frame"
+            )
     if not usable:
         return
     import numpy
@@ -1260,7 +1278,7 @@ def _chain_row_checks(context, chain_rows, errors):
         ni_to_host = None
     if ni_to_host is None:
         errors.append(
-            f"{len(usable)} chain event row(s), and alignment.json has no usable "
+            f"{len(usable)} {label}chain event row(s), and alignment.json has no usable "
             "cameraNidaqAlignment.niToHost to check them against"
         )
         return
@@ -1268,7 +1286,8 @@ def _chain_row_checks(context, chain_rows, errors):
     off = numpy.asarray(event_perf) - ni_to_host.map(numpy.asarray(ni_seconds))
     for position in numpy.flatnonzero(numpy.abs(off) > _CHAIN_EVENT_TOLERANCE_SECONDS).tolist():
         errors.append(
-            f"row {lines[position]}: chain event time is {off[position] * 1e6:.1f} us from niToHost(board_ni_seconds)"
+            f"{label}row {lines[position]}: chain event time is {off[position] * 1e6:.1f} us "
+            "from niToHost(board_ni_seconds)"
         )
 
 
@@ -1307,6 +1326,7 @@ def _board_time_rule(context):
                     chain_rows.append((
                         line_number, _optional_float(row, "board_ni_seconds"),
                         _optional_float(row, "event_perf_time"), row.get("event_timing_confidence"),
+                        _optional_float(row, "host_receive_perf_time"),
                     ))
                 boot = _optional_int(row, "board_boot_id")
                 sequence = _optional_int(row, "board_sequence")
@@ -1429,7 +1449,7 @@ def _io_streams_rule(context):
         return _result("io_module.streams", "not_applicable", "The session has no IO module streams")
     errors, warnings, observed = [], [], {}
     if digital_path.is_file():
-        _io_digital_checks(digital_path, errors, warnings, observed)
+        _io_digital_checks(context, digital_path, errors, warnings, observed, _io_input_mask(context))
     if analog_path.is_file():
         _io_analog_checks(context, analog_path, errors, warnings, observed)
     status = "fail" if errors else ("warning" if warnings else "pass")
@@ -1444,14 +1464,46 @@ _io_streams_rule.RULE_ID = "io_module.streams"
 _io_streams_rule.MINIMUM = ValidationProfile.FAST
 
 
-def _io_digital_checks(path, errors, warnings, observed):
-    """A sampled read that differs from the last state of its boot is a change message lost.
+def _io_input_mask(context):
+    """The bits of a GPIO_READ state that are digital inputs, from alignment.json's channel map, or None.
+
+    `ioModule.channelMap.di` names each input and its GPIO index, the bit of the state. None when
+    the file has no such map, or one that does not say.
+    """
+    try:
+        indexes = context.json("streams/alignment.json")["ioModule"]["channelMap"]["di"].values()
+        mask = 0
+        for index in indexes:
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < 64:
+                return None
+            mask |= 1 << index
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return mask or None
+
+
+def _io_digital_checks(context, path, errors, warnings, observed, input_mask):
+    """A sampled read whose inputs differ from the last state of its boot is a change message lost.
 
     `changed` is the read's state xor the last one of that module in that boot, written
     by the recorder over every read it kept. An observed read is the change itself.
+
+    Only the input bits are judged, `input_mask` being the bits of the channel map's inputs.
+    A host TTL pulse is followed by two SAMPLED reads, after the output is asserted and after
+    it returns low, whose state carries the output's new level, and a GPIO_WRITE is restated by
+    the next periodic read: those are not lost edges. With no map there is no telling an input's
+    bit from an output's, and the check is skipped. Past the firmware's 2000 a second cap on
+    change messages a periodic read, which the cap does not apply to, can show a change whose
+    COALESCED read has not been sent yet, and is then read as a lost one.
+
+    A read the clock chain moved (`event_timestamp_method`) is checked as device.csv's are: its
+    NI seconds are finite and its event time is them through niToHost. The file has no time at
+    which the host received the frame, nor a confidence of the event's own, so those two checks
+    are not made.
     """
     reads = restated = 0
     first_restated = None
+    chain_rows = []
     with path.open("r", encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
         missing = {"board_timestamp_kind", "changed"} - set(reader.fieldnames or ())
@@ -1460,6 +1512,14 @@ def _io_digital_checks(path, errors, warnings, observed):
             return
         for line_number, row in enumerate(reader, 2):
             reads += 1
+            if row.get("event_timestamp_method") == _CHAIN_EVENT_METHOD:
+                try:
+                    chain_rows.append((
+                        line_number, _optional_float(row, "board_ni_seconds"),
+                        _optional_float(row, "event_perf_time"), None, None,
+                    ))
+                except ValueError as error:
+                    errors.append(f"io_digital.csv row {line_number}: {error}")
             if row["board_timestamp_kind"] != "sampled":
                 continue
             try:
@@ -1467,10 +1527,16 @@ def _io_digital_checks(path, errors, warnings, observed):
             except ValueError:
                 errors.append(f"io_digital.csv row {line_number}: changed is not a number")
                 continue
-            if changed:
+            if changed and input_mask is not None and changed & input_mask:
                 restated += 1
                 first_restated = first_restated or line_number
     observed["digital_reads"] = reads
+    if chain_rows:
+        observed["digital_chain_rows"] = len(chain_rows)
+        _chain_row_checks(context, chain_rows, errors, label="io_digital.csv ")
+    if input_mask is None:
+        observed["restated_edge_check"] = "skipped: alignment.json has no IO module channel map of digital inputs"
+        return
     observed["restated_edges"] = restated
     if restated:
         warnings.append(
@@ -1489,16 +1555,24 @@ def _io_session_window(context):
     return (start, end) if math.isfinite(start) and math.isfinite(end) else None
 
 
-def _io_recorded_stops(context):
+def _io_recorded_stops(context, warnings):
     """[(board address, offset seconds, reason)] of the analog stops the session recorded, once each.
 
     From the analog source's `diagnostics.stops` in the stream manifest, which holds the stops
     the stream never came back from, and from the device ledger's IO_ANALOG_STOPPED rows, which
-    hold those and the gaps found by silence. A stop in both is one.
+    hold those and the gaps found by silence. A stop in both is one. A manifest that cannot be
+    read costs the rule the first, which it says in `warnings`, and not its result.
     """
     found = {}
-    for source in context.json("streams/stream_manifest.json").get("enabledSources", ()):
-        if source.get("kind") != "io_analog":
+    try:
+        sources = context.json("streams/stream_manifest.json").get("enabledSources", ())
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        warnings.append(
+            f"streams/stream_manifest.json could not be read ({type(error).__name__}), so the analog "
+            "stops it holds are not known")
+        sources = ()
+    for source in sources:
+        if not isinstance(source, dict) or source.get("kind") != "io_analog":
             continue
         for stop in (source.get("diagnostics") or {}).get("stops") or ():
             try:
@@ -1536,7 +1610,7 @@ def _io_analog_checks(context, path, errors, warnings, observed):
     import numpy
 
     window = _io_session_window(context)
-    stops = _io_recorded_stops(context)
+    stops = _io_recorded_stops(context, warnings)
     total_blocks = total_missing = 0
     with h5py.File(path, "r") as store:
         for board_name in sorted(store):

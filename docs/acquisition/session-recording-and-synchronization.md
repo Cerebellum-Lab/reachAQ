@@ -425,9 +425,17 @@ If the ring rolls, the newest reads are kept and the loss is reported under
 `io_module.digital` (kind `io_digital_events`); a session that read nothing is an
 error in `sources.contract`.
 
-`io_module.streams` warns on a `sampled` read whose `changed` is not 0. The
-module's input differs from the last state recorded for that boot, so the change
-message that said so was lost: an edge restated by the periodic read.
+`io_module.streams` warns on a `sampled` read whose `changed` has a digital input's
+bit set (the inputs of `alignment.json` `ioModule.channelMap.di`). The module's
+input differs from the last state recorded for that boot, so the change message
+that said so was lost: an edge restated by the periodic read. The bits of the TTL
+outputs do not count: a host TTL pulse is followed by two `sampled` reads, after
+the output is asserted and after it returns low, and a `GPIO_WRITE` is restated by
+the next periodic read, so the state of each carries the output's new level. With
+no channel map the check is skipped, and says so in `observed`. Past the
+firmware's 2000 a second cap on change messages, a periodic read (to which the
+cap does not apply) can show a change whose `coalesced` read has not been sent
+yet; the check reads that as a lost edge too.
 
 ### `io_analog.h5`
 
@@ -1393,7 +1401,14 @@ validation needs an IO module on the bus.
 `events.board_time` fails a row on the chain's tier unless `board_ni_seconds` is
 finite, its confidence is `nidaq_chain`, it has a board time, and `event_perf_time`
 is within 1 us of `cameraNidaqAlignment.niToHost(board_ni_seconds)`. The rule fails
-those rows if `alignment.json` has no usable `niToHost`.
+those rows if `alignment.json` has no usable `niToHost`. It also fails a chain row
+whose `event_perf_time` is more than 1 ms after its `host_receive_perf_time`: a
+frame is not received before the event it reports, as the affine tier's transport
+delay check says of that tier, and this needs no tone to be present. The 1 ms is the
+NI-to-host fit's lateness and a board's link error; a wrong tick or boot is a second
+out. `io_module.streams` makes the first two of these checks (finite NI seconds, and
+the `niToHost` agreement) on the chain rows of `io_digital.csv`, which has no receive
+time or confidence column of its own.
 
 `events.board_time` judges each board boot's rows in that boot's sequence order,
 not in `device.csv` order. Rows are in `perf_time` order, where an aligned
