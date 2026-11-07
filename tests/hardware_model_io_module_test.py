@@ -808,11 +808,26 @@ def test_safety_shutdown_that_cannot_turn_outputs_off_still_shuts_down(hardware)
     hardware._reset_socketcan.assert_called_once()
 
 
+def _capture_ends(rig, reason=RecordingEndingReason.MANUAL_STOP):
+    """What the behavior algorithm does when a session really ends: it tells the application's handlers,
+    through ``session_capture_ending``, and the application turns the outputs off from there."""
+    rig.app._behavior.algorithm.session_capture_ending(reason)
+
+
+def _ends_the_session(rig, then=None):
+    """``end_capture_session`` as the algorithm runs it when the session ends: the event, then ``then``
+    (a return, or a raise), and True unless ``then`` says otherwise."""
+    def end(*, reason):
+        _capture_ends(rig, reason)
+        return then() if then else True
+    return mock.Mock(side_effect=end)
+
+
 def _stop_recording(rig, monkeypatch, end_capture_session=None):
     """A Stop, as far as the outputs are concerned: what comes after them is not this test's.
-    ``end_capture_session`` is the behavior algorithm's answer to being told to end the session: True,
-    as when it does, unless the test gives its own."""
-    end_capture_session = end_capture_session or mock.Mock(return_value=True)
+    ``end_capture_session`` is the behavior algorithm's answer to being told to end the session: it ends
+    it, as when it does, unless the test gives its own."""
+    end_capture_session = end_capture_session or _ends_the_session(rig)
     monkeypatch.setattr(rig.app._behavior.algorithm, "end_capture_session", end_capture_session)
     rig.app._set_session_recording_status(SessionRecordingStatus.RECORDING)
     rig.app._stop_recording(RecordingEndingReason.MANUAL_STOP)
@@ -836,15 +851,32 @@ def test_session_end_turns_outputs_off(rig, monkeypatch):
     rig.app._set_session_recording_status(SessionRecordingStatus.READY)
 
 
-def test_session_end_turns_outputs_off_after_the_session_has_ended_not_before(rig, monkeypatch):
-    # end_capture_session can refuse, and the session then goes back to recording.
-    order = []
-    monkeypatch.setattr(rig.hardware, "io_all_power_off", lambda reason: order.append("off"))
-    end_capture_session = mock.Mock(side_effect=lambda **_kwargs: order.append("end") or True)
+def test_a_delayed_end_turns_outputs_off_when_the_session_ends(rig, monkeypatch):
+    # A stop within 1.5 s of Record returns False and ends later, on the algorithm's timer.
+    rig.post(_state())
+    spy = mock.Mock(wraps=rig.hardware.io_all_power_off)
+    monkeypatch.setattr(rig.hardware, "io_all_power_off", spy)
+    _stop_recording(rig, monkeypatch, mock.Mock(return_value=False))
+    spy.assert_not_called()
 
-    _stop_recording(rig, monkeypatch, end_capture_session)
+    _capture_ends(rig)
 
-    assert order == ["end", "off"]
+    spy.assert_called_once_with("session ended")
+    assert sorted(rig.device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3)]
+    rig.app._set_session_recording_status(SessionRecordingStatus.READY)
+
+
+def test_a_stop_that_raises_after_the_session_ended_still_turns_outputs_off(rig, monkeypatch):
+    spy = mock.Mock(wraps=rig.hardware.io_all_power_off)
+    monkeypatch.setattr(rig.hardware, "io_all_power_off", spy)
+    rig.post(_state())
+    raises = mock.Mock(side_effect=ZeroDivisionError("after the end"))
+
+    with pytest.raises(ZeroDivisionError, match="after the end"):
+        _stop_recording(rig, monkeypatch, _ends_the_session(rig, raises))
+
+    spy.assert_called_once_with("session ended")
+    assert sorted(rig.device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3)]
     rig.app._set_session_recording_status(SessionRecordingStatus.READY)
 
 

@@ -2457,9 +2457,6 @@ class AppModel(ObservableObject):
             return False
         self._cancel_protocol_operation(token, "recording stopped")
         stopped = self._behavior.algorithm.end_capture_session(reason=reason)
-        if stopped:
-            # Not before: a refusal puts the session back to RECORDING (below), and its outputs stay as they were.
-            self._turn_io_module_outputs_off("session ended")
         if not stopped:
             self._set_session_recording_status(
                 SessionRecordingStatus.RECORDING,
@@ -12488,6 +12485,10 @@ class AppModel(ObservableObject):
     def _on_session_capture_ended(self, reason: RecordingEndingReason):
         self._recording_ending_reason = RecordingEndingReason(reason)
         logger.debug("session capture trigger ended: %s", reason)
+        # Here and not after end_capture_session returns: this fires on every real end, the delayed one
+        # (a stop within 1.5 s of Record returns False and ends later on a timer) and one whose caller then
+        # raises included, and not on a refusal, which leaves the session recording with its outputs as they were.
+        self._turn_io_module_outputs_off("session ended")
         # Freeze the counters here rather than waiting for finalization. The
         # pose process finishes its backlog after capture stops, and those
         # predicts are not frames of this session getting a live pose - once
