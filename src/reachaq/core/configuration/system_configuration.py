@@ -15,7 +15,7 @@ from .. import make_camelize_representer, make_decamelize_constructor
 from .behavior_configuration import BehaviorConfiguration, add_behavior_configuration_representers, \
     add_behavior_configuration_constructors
 from .camera_configuration import CameraConfiguration, CameraId
-from .hardware_configuration import HardwareConfiguration
+from .hardware_configuration import HardwareConfiguration, hardware_configuration_representer
 from .inference_configuration import InferenceConfiguration
 from .laser_configuration import LaserChannelConfiguration, LaserSystemConfiguration
 from .nidaq_port_configuration import NidaqPortConfiguration
@@ -157,6 +157,9 @@ def add_repr(_tag, _cls):
 
 for tag, cls in _tag_2_cls.items():
     add_repr(tag, cls)
+
+# In place of the one above: the same, but the IO module's keys only when they are not the default.
+SystemConfigurationDumper.add_representer(HardwareConfiguration, hardware_configuration_representer)
 
 
 def _hardware_representer(dumper: yaml.SafeDumper, hardware: HardwareConfiguration):

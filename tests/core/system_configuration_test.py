@@ -1,5 +1,7 @@
+import dataclasses
 import io
 
+import humps
 import pytest
 import yaml
 
@@ -13,6 +15,7 @@ from reachaq.core import (
     LaserSystemConfiguration,
 )
 from reachaq.core.configuration import (
+    GenericSafeLoader,
     NidaqDeliveryCalibration,
     NidaqSignalStreamConfiguration,
     SystemConfigurationDumper,
@@ -322,6 +325,7 @@ hardware: !HardwareConfiguration
         {"io_module_analog_modes": ("volts", "amps")},
         {"io_module_power_max_on_seconds": 0},
         {"io_module_power_max_on_seconds": float("nan")},
+        {"io_module_power_max_on_seconds": float("inf")},
         {"io_module_analog_divider_ratio": 0},
         {"io_module_analog_divider_ratio": -1.0},
     ),
@@ -329,3 +333,71 @@ hardware: !HardwareConfiguration
 def test_the_io_module_settings_refuse_what_cannot_work(kwargs):
     with pytest.raises(ValueError, match=next(iter(kwargs))):
         HardwareConfiguration(**kwargs)
+
+
+_IO_MODULE_KEYS = (
+    "ioModuleEnabled", "ioModulePowerMaxOnSeconds", "ioModuleAnalogDividerRatio", "ioModuleAnalogModes",
+)
+
+
+def _written(configuration, section="hardware"):
+    """The keys one section of ``configuration`` is dumped with."""
+    return set(yaml.load(configuration.dump_yaml(), GenericSafeLoader)[section])
+
+
+def test_a_configuration_with_the_module_off_dumps_without_its_keys():
+    # A run of this branch saves the file back, and an older build of version 58 does not take keys it
+    # does not know: its HardwareConfiguration raises TypeError on them.
+    old = f"""
+!SystemConfiguration
+version: {SystemConfiguration.version}
+hardware: !HardwareConfiguration
+  pelletIdentifier: CAN
+  canEnabled: false
+"""
+    configuration = SystemConfiguration.load_yaml(io.StringIO(old))
+
+    text = configuration.dump_yaml()
+
+    assert "ioModule" not in text
+    assert _written(configuration) == {
+        "pelletIdentifier", "canEnabled", "pelletControllerEnabled", "nidaqEnabled", "rfidReaderEnabled",
+        "rfidDevice", "minAckTimeout", "boardStatusTimeout",
+    }
+    assert SystemConfiguration.load_yaml(io.StringIO(text)).hardware == configuration.hardware
+    assert _written(SystemConfiguration()) == _written(configuration)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "key"),
+    (
+        ({"io_module_enabled": True}, "ioModuleEnabled"),
+        ({"io_module_power_max_on_seconds": 4.5}, "ioModulePowerMaxOnSeconds"),
+        ({"io_module_analog_divider_ratio": 0.5952}, "ioModuleAnalogDividerRatio"),
+        ({"io_module_analog_modes": ("volts", "fsr")}, "ioModuleAnalogModes"),
+    ),
+)
+def test_an_io_module_setting_is_written_when_it_differs_from_its_default_and_alone(kwargs, key):
+    configuration = SystemConfiguration(hardware=HardwareConfiguration(**kwargs))
+
+    written = _written(configuration)
+
+    assert written & set(_IO_MODULE_KEYS) == {key}
+    loaded = SystemConfiguration.load_yaml(io.StringIO(configuration.dump_yaml())).hardware
+    assert loaded == configuration.hardware
+
+
+def test_a_setting_put_back_to_its_default_is_not_written():
+    configuration = SystemConfiguration(hardware=HardwareConfiguration(io_module_enabled=True))
+    configuration.hardware.io_module_enabled = False
+
+    assert "ioModuleEnabled" not in _written(configuration)
+
+
+def test_the_other_sections_still_write_every_field():
+    configuration = SystemConfiguration()
+
+    for section in ("inference", "laser", "nidaqPorts", "nidaqStream", "persistence", "watchdog"):
+        attribute = humps.decamelize(section)
+        fields = dataclasses.fields(getattr(configuration, attribute))
+        assert _written(configuration, section) == {humps.camelize(field.name) for field in fields}, section

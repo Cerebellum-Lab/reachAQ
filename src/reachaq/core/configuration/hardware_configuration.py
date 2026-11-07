@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 
 from typing import Optional, Tuple
@@ -80,11 +81,26 @@ class HardwareConfiguration:
         self.io_module_power_max_on_seconds = io_module_power_max_on_seconds
         self.io_module_analog_divider_ratio = io_module_analog_divider_ratio
         self.io_module_analog_modes = tuple(io_module_analog_modes)
-        # Written so that NaN, which compares False with everything, fails them.
-        if not io_module_power_max_on_seconds > 0:
-            raise ValueError(f"io_module_power_max_on_seconds must be above 0, not {io_module_power_max_on_seconds}")
+        # Written so that NaN, which compares False with everything, fails them. An infinite time is no cap.
+        if not (math.isfinite(io_module_power_max_on_seconds) and io_module_power_max_on_seconds > 0):
+            raise ValueError(
+                f"io_module_power_max_on_seconds must be finite and above 0, not {io_module_power_max_on_seconds}")
         if not io_module_analog_divider_ratio > 0:
             raise ValueError(f"io_module_analog_divider_ratio must be above 0, not {io_module_analog_divider_ratio}")
         for mode in self.io_module_analog_modes:
             if mode not in ("volts", "fsr"):
                 raise ValueError(f"io_module_analog_modes takes volts or fsr, not {mode!r}")
+
+
+# Written only when they differ from their default, which is when a file needs them. An older build of
+# this version raises TypeError on keys it does not know, so a rig that never used the IO module is
+# not left with a configuration that build refuses.
+hardware_configuration_representer = make_camelize_representer(
+    "!HardwareConfiguration",
+    omit_when_default=(
+        "io_module_enabled",
+        "io_module_power_max_on_seconds",
+        "io_module_analog_divider_ratio",
+        "io_module_analog_modes",
+    ),
+)

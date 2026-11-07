@@ -243,12 +243,15 @@ def build_kwargs_apply_mapping(
 ConfigItemCls = TypeVar("ConfigItemCls")
 
 
-def make_camelize_representer(section_name: str):
+def make_camelize_representer(section_name: str, omit_when_default: Iterable[str] = ()):
+    """``omit_when_default`` names fields that are written only when they differ from their default."""
+    omit = frozenset(omit_when_default)
 
     def representer(dumper: yaml.SafeDumper, obj):
         return dumper.represent_mapping(section_name, {
             humps.camelize(field.name): getattr(obj, field.name)
             for field in dataclasses.fields(obj)
+            if field.name not in omit or getattr(obj, field.name) != field.default
         })
 
     return representer
