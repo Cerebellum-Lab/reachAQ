@@ -16,9 +16,9 @@ from .io_module_protocol import ZEPHYR_ERRNO, IoChannelMap
 
 logger = logging.getLogger(__name__)
 
-#: How far past a pulse's end, in board time, a sampled read must be before a pin read low is
-#: taken as the pulse having ended. Its own COMPLETED is queued within microseconds of the edge
-#: but can be held behind higher-priority frames, and the edge can be late.
+#: How far past a pulse's end, in board time, a sampled read must be before a pin read low says
+#: anything about the pulse having ended. Its own COMPLETED is queued within microseconds of the
+#: edge but can be held behind higher-priority frames, and the edge can be late.
 _INFERENCE_MARGIN_US = 5_000
 
 #: How much board time with no sample block, while other frames come, is taken as the analog
@@ -168,6 +168,8 @@ class _Pulse:
     asserted_us: Optional[int] = None
     completed: bool = False
     completed_us: Optional[int] = None
+    #: Board time of a sampled read past its end that found the pin low, with none since to say otherwise.
+    low_read_us: Optional[int] = None
 
 
 class PulseTracker:
@@ -195,6 +197,8 @@ class PulseTracker:
         #: Kept so that an ACK read after its pulse ended does not open the pulse again. A key
         #: is dropped when a new pulse of it starts.
         self._closed: Dict[Tuple[int, int], Optional[int]] = {}
+        #: The start stamp of each pulse whose end was inferred, so that a late COMPLETED gives its width.
+        self._inferred_from: Dict[Tuple[int, int], int] = {}
 
     @property
     def in_flight(self) -> Tuple[Tuple[int, int], ...]:
@@ -206,10 +210,23 @@ class PulseTracker:
         """How long the pulse of ``uuid`` on ``gpio_idx`` held the line high, from the board's stamps.
 
         The COMPLETED edge minus the ASSERTED edge. None while the pulse is running, when a
-        stamp is missing, and for a pulse whose end was inferred.
+        stamp is missing, and for a pulse whose end was inferred and whose COMPLETED has not come since.
         """
         with self._lock:
             return self._closed.get((int(uuid), int(gpio_idx)))
+
+    def forget(self, uuid: int, gpio_idx: int) -> None:
+        """The key's uuid is about to be used again. Its request table gave it out because it is not
+        in flight, so what is remembered of it belongs to an earlier use, and would make ``started``
+        take this use for one that has ended. A pulse with no end yet is left: nothing says it is over.
+        """
+        key = (int(uuid), int(gpio_idx))
+        with self._lock:
+            self._closed.pop(key, None)
+            self._inferred_from.pop(key, None)
+            pulse = self._open.get(key)
+            if pulse is not None and pulse.completed:
+                del self._open[key]
 
     def started(self, uuid: int, gpio_idx: int, duration_us: int) -> None:
         """The board acknowledged a pulse: it has started. Opens it, unless a status has already told of it.
@@ -235,12 +252,14 @@ class PulseTracker:
         return [status]
 
     def on_sampled_state(self, state: int, board_us: int) -> List[IoPulseStatus]:
-        """Close every pulse whose COMPLETED never came, when a read shows its pin low.
+        """Close every pulse whose COMPLETED never came, when two reads in a row show its pin low.
 
         ``state`` is a GPIO_READ state (bit n is GPIO index n), and ``board_us`` the time its
-        pins were read. A pulse is ended when that time is ``_INFERENCE_MARGIN_US`` past where it
-        should have ended and its pin is low. A pulse with no start stamp cannot be judged.
-        Returns the statuses it made, as ``completed_inferred``.
+        pins were read. A read counts once that time is ``_INFERENCE_MARGIN_US`` past where the pulse
+        should have ended. One that finds the pin low only arms the pulse: the firmware queues a
+        GPIO_READ ahead of each COMPLETED, and its failsafe ends a pulse 20 ms late (README), so
+        COMPLETED may be next. The next read, later in board time and still low, ends it. A pulse
+        with no start stamp cannot be judged. Returns the statuses it made, as ``completed_inferred``.
         """
         if not self._open:
             return []
@@ -252,9 +271,16 @@ class PulseTracker:
                 if board_us < pulse.asserted_us + pulse.duration_us + _INFERENCE_MARGIN_US:
                     continue
                 if (int(state) >> pulse.gpio_idx) & 1:
+                    pulse.low_read_us = None
+                    continue
+                if pulse.low_read_us is None:
+                    pulse.low_read_us = board_us
+                    continue
+                if board_us <= pulse.low_read_us:
                     continue
                 del self._open[key]
                 self._closed[key] = None
+                self._inferred_from[key] = pulse.asserted_us
                 inferred.append(self._status(pulse, "completed_inferred", board_us=board_us, kind="sampled"))
         for status in inferred:
             logger.warning(
@@ -274,6 +300,7 @@ class PulseTracker:
             lost = [pulse for pulse in self._open.values() if not pulse.completed]
             self._open.clear()
             self._closed.clear()
+            self._inferred_from.clear()
         closed = [self._status(pulse, "board_reset") for pulse in lost]
         if closed:
             logger.warning(
@@ -288,6 +315,7 @@ class PulseTracker:
         at = status.board_time_us
         with self._lock:
             self._closed.pop(key, None)
+            self._inferred_from.pop(key, None)
             pulse = self._open.get(key)
             if pulse is None:
                 pulse = self._open[key] = _Pulse(key[0], key[1], int(status.duration_us))
@@ -297,6 +325,7 @@ class PulseTracker:
             pulse.duration_us = int(status.duration_us)
             pulse.boot_id = status.board_boot_id
             pulse.asserted, pulse.asserted_us = True, at
+            pulse.low_read_us = None
             self._settle(key, pulse)
 
     def _completed(self, status: IoPulseStatus) -> None:
@@ -314,6 +343,12 @@ class PulseTracker:
                 self._board_address, self._name(status.gpio_idx), status.uuid, status.error,
             )
         with self._lock:
+            started_at = self._inferred_from.get(key)
+            if started_at is not None:  # its end was inferred, and this may be the real one come late
+                if at is not None and at >= started_at:
+                    del self._inferred_from[key]
+                    self._closed[key] = at - started_at
+                return
             pulse = self._open.get(key)
             if pulse is None:
                 pulse = self._open[key] = _Pulse(

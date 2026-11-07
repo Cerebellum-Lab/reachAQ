@@ -500,7 +500,7 @@ def test_second_pulse_same_output_reports_busy_and_first_is_untouched():
     assert board.pulses.width_us(first_uuid, TTL1) == 1_000_002
 
 
-def test_a_completed_that_never_came_is_posted_from_the_next_sampled_read():
+def test_a_completed_that_never_came_is_posted_from_the_second_sampled_read():
     bank, board, jc = _module()
     board.control.pulse_ttl("TTL1", 100)
     (_, _, _, _, uuid) = jc.pulses[0]
@@ -510,15 +510,56 @@ def test_a_completed_that_never_came_is_posted_from_the_next_sampled_read():
     still_high = bank.translate(sampled_gpio_read_frame(1 << TTL1, board_us=10_000 + 100 + 5_000))
     assert isinstance(still_high, IoDigitalState) and len(board.outbox) == 0
 
-    read = bank.translate(sampled_gpio_read_frame(0, board_us=110_000))
+    bank.translate(sampled_gpio_read_frame(0, board_us=110_000))
+    assert len(board.outbox) == 0  # its COMPLETED can be right behind this read
+    read = bank.translate(sampled_gpio_read_frame(0, board_us=210_000))
 
     # One frame returns one Source; what it only implies goes to the outbox.
     assert isinstance(read, IoDigitalState)
     (inferred,) = board.drain_outbox()
     assert isinstance(inferred, IoPulseStatus)
     assert (inferred.phase, inferred.uuid, inferred.channel, inferred.board_time_us) == (
-        "completed_inferred", uuid, "TTL1", 110_000)
+        "completed_inferred", uuid, "TTL1", 210_000)
     assert board.pulses.in_flight == ()
+
+
+def test_a_pulse_on_an_uuid_that_came_round_again_starts_clean():
+    bank, board, jc = _module()
+    board.control.pulse_ttl("TTL1", 100)
+    (_, _, _, _, uuid) = jc.pulses[0]
+    bank.translate(pulse_status_frame(TTL1, ASSERTED, uuid=uuid, board_us=10_000))
+    bank.translate(pulse_status_frame(TTL1, COMPLETED, uuid=uuid, board_us=10_100))
+    bank.translate(ack_frame(uuid, 0))
+    assert board.pulses.width_us(uuid, TTL1) == 100
+    board.control.requests._last_uuid = uuid - 1  # as if 254 other commands had gone since
+    send = jc.GPIOPulse
+    width_at_send = []
+    jc.GPIOPulse = lambda *args: (width_at_send.append(board.pulses.width_us(uuid, TTL1)), send(*args))[1]
+
+    board.control.pulse_ttl("TTL1", 100)
+
+    assert jc.pulses[1][-1] == uuid
+    assert width_at_send == [None]  # before the frame goes, or what it sets off could be forgotten
+
+    bank.translate(ack_frame(uuid, 0))  # its ASSERTED was lost
+
+    assert board.pulses.in_flight == ((uuid, TTL1),)
+    assert board.pulses.width_us(uuid, TTL1) is None
+
+
+def test_a_ttl_write_leaves_the_tracker_alone():
+    bank, board, jc = _module()
+    board.control.pulse_ttl("TTL1", 100)
+    (_, _, _, _, uuid) = jc.pulses[0]
+    bank.translate(pulse_status_frame(TTL1, ASSERTED, uuid=uuid, board_us=10_000))
+    bank.translate(pulse_status_frame(TTL1, COMPLETED, uuid=uuid, board_us=10_100))
+    bank.translate(ack_frame(uuid, 0))
+    board.control.requests._last_uuid = uuid - 1
+
+    board.control.set_ttl("TTL1", True)
+
+    assert jc.writes[0][-1] == uuid
+    assert board.pulses.width_us(uuid, TTL1) == 100
 
 
 def test_a_new_boot_closes_the_pulses_into_the_outbox():

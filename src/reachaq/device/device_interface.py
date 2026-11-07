@@ -380,8 +380,8 @@ class IoPulseStatus(Source):
     """One phase of a TTL pulse on an IO module: "rejected", "asserted" or "completed".
 
     The host adds two when it closes a pulse the board did not: "completed_inferred" (no
-    COMPLETED came, but a read found the pin low after the pulse should have ended) and
-    "board_reset" (the board reset while the pulse was running).
+    COMPLETED came, but two reads in a row found the pin low after the pulse should have ended)
+    and "board_reset" (the board reset while the pulse was running).
 
     `channel` is the operator's name for the output, None for a pin that is no digital input
     or TTL output. A pulse is matched by (`uuid`, `gpio_idx`), never by arrival order.

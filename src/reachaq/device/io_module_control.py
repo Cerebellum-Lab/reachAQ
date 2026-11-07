@@ -472,10 +472,12 @@ class IoModuleControl:
         if not TTL_PULSE_MIN_US <= duration_us <= TTL_PULSE_MAX_US:
             limits = f"{TTL_PULSE_MIN_US} us to {TTL_PULSE_MAX_US // 1_000_000} s"
             raise ValueError(f"TTL pulse of {duration_us} us is outside {limits}")
-        return self._submit(
-            "pulse", channel, {"gpio_idx": gpio_idx, "duration_us": duration_us},
-            lambda uuid: self._jc.GPIOPulse(self.board.address, _GPIO_INSTANCE, gpio_idx, duration_us, uuid),
-        )
+
+        def send(uuid: int) -> int:
+            self.board.pulses.forget(uuid, gpio_idx)  # before the frame: its statuses can come at once
+            return self._jc.GPIOPulse(self.board.address, _GPIO_INSTANCE, gpio_idx, duration_us, uuid)
+
+        return self._submit("pulse", channel, {"gpio_idx": gpio_idx, "duration_us": duration_us}, send)
 
     def set_power(self, channel: str, duty_permyriad: int, *, max_on_s: Optional[float] = None) -> Future:
         """Set a power output's duty. ``channel`` is its operator name.

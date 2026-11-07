@@ -152,14 +152,59 @@ def test_completed_lost_is_inferred_from_sampled_state():
     assert tracker.on_sampled_state((1 << TTL1) | (1 << TTL2), due + 100_000) == []
     assert tracker.in_flight == ((5, TTL1),)
 
-    (inferred,) = tracker.on_sampled_state(1 << TTL2, due)  # another output's bit says nothing about this one
+    # Another output's bit says nothing about this one. One read low past the margin is not enough.
+    assert tracker.on_sampled_state(1 << TTL2, due + 200_000) == []
+    assert tracker.in_flight == ((5, TTL1),)
+
+    (inferred,) = tracker.on_sampled_state(1 << TTL2, due + 300_000)
 
     assert isinstance(inferred, IoPulseStatus)
     assert (inferred.board_address, inferred.gpio_idx, inferred.channel, inferred.uuid, inferred.duration_us,
             inferred.phase, inferred.error) == (BOARD, TTL1, "TTL1", 5, 100, "completed_inferred", 0)
-    assert (inferred.board_boot_id, inferred.board_time_us, inferred.board_timestamp_kind) == (0xB007, due, "sampled")
+    assert (inferred.board_boot_id, inferred.board_time_us, inferred.board_timestamp_kind) == (
+        0xB007, due + 300_000, "sampled")
     assert tracker.in_flight == ()
-    assert tracker.on_sampled_state(0, due + 100_000) == []  # said once
+    assert tracker.on_sampled_state(0, due + 400_000) == []  # said once
+
+
+def test_a_read_high_between_two_low_reads_starts_the_count_again():
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", duration_us=100, board_us=10_000))
+
+    assert tracker.on_sampled_state(0, 20_000) == []
+    assert tracker.on_sampled_state(1 << TTL1, 30_000) == []
+    assert tracker.on_sampled_state(0, 40_000) == []
+    assert tracker.in_flight == ((1, TTL1),)
+
+    assert len(tracker.on_sampled_state(0, 50_000)) == 1
+
+
+def test_a_read_stamped_no_later_than_the_low_one_does_not_confirm_it():
+    # Reads are sampled on two contexts, so they can arrive out of order. Only time passing confirms anything.
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", duration_us=100, board_us=10_000))
+
+    assert tracker.on_sampled_state(0, 30_000) == []
+    assert tracker.on_sampled_state(0, 30_000) == []
+    assert tracker.on_sampled_state(0, 20_000) == []
+    assert tracker.in_flight == ((1, TTL1),)
+
+
+def test_a_failsafe_pulse_in_wire_order_is_not_inferred(caplog):
+    # README: the failsafe forces the line low 20 ms late, and the firmware queues GPIO_READ, then COMPLETED.
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", uuid=9, gpio_idx=TTL2, duration_us=1_000, board_us=10_000))
+    end = 10_000 + 1_000
+    failsafe = _status("completed", uuid=9, gpio_idx=TTL2, duration_us=1_000, board_us=end + 20_000, error=-62)
+
+    with caplog.at_level(logging.WARNING):
+        assert tracker.on_sampled_state(0, end + 20_000) == []
+        assert tracker.on_status(failsafe) == [failsafe]
+
+    assert tracker.in_flight == ()
+    assert tracker.width_us(9, TTL2) == 21_000
+    assert tracker.on_sampled_state(0, end + 120_000) == []
+    assert "no COMPLETED came" not in caplog.text
 
 
 def test_a_pulse_with_no_start_stamp_is_never_inferred():
@@ -170,16 +215,106 @@ def test_a_pulse_with_no_start_stamp_is_never_inferred():
     assert tracker.in_flight == ((1, TTL1),)
 
 
-def test_a_late_completed_after_an_inference_is_passed_on_and_opens_nothing():
+def test_a_late_completed_after_an_inference_is_passed_on_and_gives_the_width():
     tracker = _tracker()
     tracker.on_status(_status("asserted", board_us=10_000))
     tracker.on_sampled_state(0, 20_000)
+    assert len(tracker.on_sampled_state(0, 30_000)) == 1
+    assert tracker.width_us(1, TTL1) is None
     late = _status("completed", board_us=10_100)
 
     assert tracker.on_status(late) == [late]
 
+    assert tracker.width_us(1, TTL1) == 100
     assert tracker.in_flight == ()
     assert tracker.on_reset(0xB008) == []
+
+
+def test_a_completed_stamped_before_the_inferred_start_is_another_pulses():
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", board_us=10_000))
+    tracker.on_sampled_state(0, 20_000)
+    tracker.on_sampled_state(0, 30_000)
+
+    tracker.on_status(_status("completed", board_us=9_000))
+    assert tracker.width_us(1, TTL1) is None
+    assert tracker.in_flight == ()
+
+    tracker.on_status(_status("completed", board_us=10_100))
+    assert tracker.width_us(1, TTL1) == 100
+
+
+def test_a_new_start_ends_what_an_inference_kept():
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", board_us=10_000))
+    tracker.on_sampled_state(0, 20_000)
+    tracker.on_sampled_state(0, 30_000)
+
+    tracker.on_status(_status("asserted", board_us=60_000))  # the uuid has come round again
+    tracker.on_status(_status("completed", board_us=60_250))
+
+    assert tracker.width_us(1, TTL1) == 250
+
+
+def test_a_reset_ends_what_an_inference_kept():
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", board_us=10_000))
+    tracker.on_sampled_state(0, 20_000)
+    tracker.on_sampled_state(0, 30_000)
+
+    tracker.on_reset(0xB008)
+    tracker.on_status(_status("completed", board_us=10_100, boot_id=0xB008))
+
+    assert tracker.width_us(1, TTL1) is None  # this boot's clock started again: nothing to pair it with
+
+
+def test_a_closed_use_of_a_key_is_forgotten_for_the_next():
+    # ASSERTED lost, so only the ACK says the second use has begun, and it must not read as the first one's end.
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", board_us=10_000))
+    tracker.on_status(_status("completed", board_us=10_100))
+    assert tracker.width_us(1, TTL1) == 100
+
+    tracker.forget(1, TTL1)
+    tracker.started(1, TTL1, 100)
+
+    assert tracker.in_flight == ((1, TTL1),)
+    assert tracker.width_us(1, TTL1) is None
+
+
+def test_a_hidden_completed_of_an_earlier_use_is_forgotten_for_the_next():
+    tracker = _tracker()
+    tracker.on_status(_status("completed", board_us=10_100))  # its ASSERTED was lost, so it waits for one
+
+    tracker.forget(1, TTL1)
+    tracker.started(1, TTL1, 100)
+
+    assert tracker.in_flight == ((1, TTL1),)
+    tracker.on_status(_status("asserted", board_us=50_000))
+    tracker.on_status(_status("completed", board_us=50_100))
+    assert tracker.width_us(1, TTL1) == 100
+
+
+def test_an_inferred_use_of_a_key_is_forgotten_for_the_next():
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", board_us=10_000))
+    tracker.on_sampled_state(0, 20_000)
+    tracker.on_sampled_state(0, 30_000)
+
+    tracker.forget(1, TTL1)
+    tracker.started(1, TTL1, 100)
+    tracker.on_status(_status("completed", board_us=10_100))  # the first use's, come at last
+
+    assert tracker.width_us(1, TTL1) is None
+
+
+def test_forget_leaves_a_pulse_still_running():
+    tracker = _tracker()
+    tracker.on_status(_status("asserted", board_us=10_000))
+
+    tracker.forget(1, TTL1)
+
+    assert tracker.in_flight == ((1, TTL1),)
 
 
 def test_a_stale_completion_is_not_paired_with_the_next_pulse():
@@ -255,8 +390,9 @@ def test_an_ack_after_an_inference_opens_nothing():
     tracker = _tracker()
     tracker.on_status(_status("asserted", board_us=10_000))
     tracker.on_sampled_state(0, 20_000)
+    tracker.on_sampled_state(0, 30_000)
 
-    tracker.started(1, TTL1, 100)  # held up behind the read that found the pulse over
+    tracker.started(1, TTL1, 100)  # held up behind the reads that found the pulse over
 
     assert tracker.in_flight == ()
 
