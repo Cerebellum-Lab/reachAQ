@@ -319,6 +319,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._nidaq_enabled = False
         self._io_module_enabled = False
         self._io_module_power_max_on_seconds = HardwareConfiguration.io_module_power_max_on_seconds
+        self._io_module_analog_divider_ratio = HardwareConfiguration.io_module_analog_divider_ratio
+        self._io_module_analog_modes = HardwareConfiguration.io_module_analog_modes
 
         self._pending_tokens: Dict[UUID, Tuple[SystemCommandKind, float]] = {}
         # token -> its limit, for the pending commands that wait out delays or tones.
@@ -1266,6 +1268,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         # Both reach the CAN device when it is made, at the next connect.
         self._set_boolean_config(self.IO_MODULE_ENABLED, "_io_module_enabled", config.io_module_enabled)
         self._io_module_power_max_on_seconds = config.io_module_power_max_on_seconds
+        self._io_module_analog_divider_ratio = config.io_module_analog_divider_ratio
+        self._io_module_analog_modes = tuple(config.io_module_analog_modes)
         self.set_device_ack_timeout(config.min_ack_timeout)
         self.set_board_status_timeout(config.board_status_timeout)
         self._rehome_after_can_failure = bool(config.rehome_after_can_failure)
@@ -2063,6 +2067,16 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         """The names this connection's IO modules give their channels, or None when it has no modules."""
         bank = self._io_module_bank()
         return None if bank is None else bank.channel_map
+
+    @property
+    def io_module_analog_divider_ratio(self) -> float:
+        """What the board's divider leaves of an analog input's volts, as configured: 1.0 on the NUCLEO."""
+        return self._io_module_analog_divider_ratio
+
+    @property
+    def io_module_analog_modes(self) -> Tuple[str, ...]:
+        """Each analog input's mode, "volts" or "fsr", as configured. Empty means every input reads volts."""
+        return self._io_module_analog_modes
 
     @property
     def io_module_faults(self) -> Tuple[IoModuleFault, ...]:

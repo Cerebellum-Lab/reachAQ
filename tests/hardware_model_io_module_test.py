@@ -458,6 +458,17 @@ def test_without_a_bank_there_is_no_channel_map(hardware_model):
     assert hardware_model.io_channel_map is None
 
 
+def test_the_analog_settings_are_the_configurations_and_default_to_a_ratio_of_one_in_volts(hardware_model):
+    assert hardware_model.io_module_analog_divider_ratio == 1.0
+    assert hardware_model.io_module_analog_modes == ()
+
+    hardware_model.load_config(HardwareConfiguration(
+        io_module_enabled=True, io_module_analog_divider_ratio=0.5952, io_module_analog_modes=("volts", "fsr")))
+
+    assert hardware_model.io_module_analog_divider_ratio == 0.5952
+    assert hardware_model.io_module_analog_modes == ("volts", "fsr")
+
+
 def test_a_last_report_from_a_closed_connection_is_not_taken_for_this_one(hardware):
     # supervisor.stop posts a last state, and the queue can deliver it after the next connection
     # has begun. That connection has not seen the module: it must not look as if it had.

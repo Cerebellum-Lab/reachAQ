@@ -8,10 +8,13 @@ stay in device.csv. These tests pin where each message goes and what io_digital.
 
 import csv
 import json
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import h5py
 import numpy as np
 import pytest
 
@@ -29,6 +32,7 @@ from reachaq.device.device_interface import (
 )
 from reachaq.device.io_module_protocol import NUCLEO_H1_CHANNEL_MAP
 from reachaq.device.socketcan_jerrycan import JerryCANTimestampKind
+from reachaq.app.model.io_analog_spool import IoAnalogSnapshot, IoAnalogSpool
 from reachaq.app.model.session_boundary import SessionBoundary
 from reachaq.app.model.session_data_recorder import (
     SessionDataRecorder,
@@ -40,6 +44,7 @@ from reachaq.app.model.session_data_recorder import (
 
 DIGITAL = SystemStatusMessageKind.IO_DIGITAL_STATE
 ANALOG = SystemStatusMessageKind.IO_ANALOG_BLOCK
+ANALOG_STOPPED = SystemStatusMessageKind.IO_ANALOG_STOPPED
 
 #: The session starts at perf 10.0 and wall 100.0, so an event's wall time is 90.0 more than its perf.
 START_PERF, START_WALL = 10.0, 100.0
@@ -602,3 +607,473 @@ def test_a_channel_map_given_at_arm_survives_a_model_that_has_gone_by_the_stop(t
         recorder.close()
 
     assert captured["io_channel_map"] == NUCLEO_H1_CHANNEL_MAP.as_record()
+
+
+# --- io_analog.h5, the analog stream -----------------------------------------------------------
+
+class _HardwareWithAnalog(_HardwareWithIo):
+    """A model with an IO bank, and the analog settings its configuration gave it."""
+
+    def __init__(self, channel_map=NUCLEO_H1_CHANNEL_MAP, *, divider_ratio=1.0, modes=()):
+        super().__init__(channel_map)
+        self.io_module_analog_divider_ratio = divider_ratio
+        self.io_module_analog_modes = modes
+
+
+def _io_hardware(**settings):
+    return {"hardware_model": _HardwareWithAnalog(**settings)}
+
+
+def _io_block(perf, *, address=8, instance=0, boot=7, sequence=0, channel_count=8, scan_count=2):
+    """An ANALOG_BLOCK whose first scan was at `perf`, read RECEIVE_LAG later."""
+    block = IoAnalogBlock(board_address=address, instance=instance, channel_count=channel_count,
+                          scan_count=scan_count, scan_period_us=1_000,
+                          samples=tuple(range(channel_count * scan_count)))
+    block.index = round((perf + RECEIVE_LAG) * 1e9)
+    block.event_perf_time = perf
+    block.board_boot_id = boot
+    block.board_sequence = sequence
+    block.board_time_us = sequence * 2_000
+    block.board_timestamp_kind = "sampled"
+    return block
+
+
+def _stopped(*, address=8, boot=7, board_us=4_000, reason="adc_overrun", reason_code=1, detected_by="flag"):
+    source = IoAnalogStopped(board_address=address, reason_code=reason_code, reason=reason,
+                             detected_by=detected_by)
+    source.board_boot_id = boot
+    source.board_time_us = board_us
+    return source
+
+
+def _post_stopped(recorder, source, perf):
+    recorder._on_device_message(ANALOG_STOPPED, source, perf + DISPATCH_LAG, perf + 90.0 + DISPATCH_LAG)
+
+
+def _analog_h5(session_dir):
+    return h5py.File(session_dir / "streams" / "io_analog.h5", "r")
+
+
+def _capture_path(recorder, project):
+    return (Path(project.get_session_path().location) / ".staging" / recorder._metadata_generation_id
+            / "streams" / "io_analog_capture.h5")
+
+
+def _wait_for(path):
+    deadline = time.monotonic() + 10
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert path.exists(), "the analog writer never created its capture"
+
+
+def _spy_on_the_writer(monkeypatch):
+    """What `_write_session` is called with, while it still does its work."""
+    captured = {}
+    real = SessionDataRecorder._write_session
+
+    def spy(**snapshot):
+        captured.update(snapshot)
+        return real(**snapshot)
+
+    monkeypatch.setattr(SessionDataRecorder, "_write_session", staticmethod(spy))
+    return captured
+
+
+def test_blocks_reach_the_file_in_the_session_window_and_leave_the_device_ring_alone(tmp_path):
+    def before_start(recorder):
+        _post_analog(recorder, _io_block(9.0, sequence=0), 9.0)    # before the start: cut
+
+    def post(recorder):
+        for sequence, perf in ((1, 10.5), (2, 10.502), (3, 10.504)):
+            _post_analog(recorder, _io_block(perf, sequence=sequence), perf)
+        _post_analog(recorder, _io_block(11.5, sequence=4), 11.5)  # after the end: cut
+
+    result, session_dir = _record(
+        tmp_path, 20, post, before_start=before_start, recorder_kwargs=_io_hardware())
+
+    assert result["sessionComplete"] is True
+    with _analog_h5(session_dir) as published:
+        group = published["board_8/instance_0"]
+        assert group["board_sequence"][:].tolist() == [1, 2, 3]
+        assert group["event_perf_time"][:] == pytest.approx([10.5, 10.502, 10.504])
+        assert group["samples"].shape == (3, 16)
+        assert list(group.attrs["channel_names"]) == list(NUCLEO_H1_CHANNEL_MAP.analog_names)
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    assert not any(row["kind"] == "IO_ANALOG_BLOCK" for row in device_rows)
+    # The capture is gone once the file is published.
+    assert not (session_dir / ".staging").exists()
+
+
+def test_two_io_modules_give_two_groups_in_one_file(tmp_path):
+    def post(recorder):
+        for sequence in range(3):
+            perf = 10.5 + sequence * 0.002
+            _post_analog(recorder, _io_block(perf, address=8, boot=7, sequence=sequence), perf)
+            _post_analog(recorder, _io_block(perf, address=9, boot=3, sequence=sequence + 10), perf)
+
+    _, session_dir = _record(tmp_path, 21, post, recorder_kwargs=_io_hardware())
+
+    with _analog_h5(session_dir) as published:
+        assert sorted(published) == ["board_8", "board_9"]
+        assert published["board_8/instance_0/board_boot_id"][:].tolist() == [7, 7, 7]
+        assert published["board_9/instance_0/board_boot_id"][:].tolist() == [3, 3, 3]
+        assert published["board_9/instance_0/board_sequence"][:].tolist() == [10, 11, 12]
+
+
+def test_a_pellet_only_session_starts_no_analog_writer_and_writes_no_file(tmp_path):
+    seen = {}
+
+    def post(recorder):
+        _post_analog(recorder, _io_block(10.5), 10.5)   # no module on the bus: nothing keeps it
+        seen["threads"] = {thread.name for thread in threading.enumerate()}
+        seen["spool"] = recorder._io_analog_spool
+
+    result, session_dir = _record(tmp_path, 22, post)
+
+    assert "io-analog-spool" not in seen["threads"]
+    assert seen["spool"] is None
+    assert not (session_dir / "streams" / "io_analog.h5").exists()
+    assert result["sessionComplete"] is True
+
+
+def test_an_io_session_in_which_nothing_streamed_still_has_an_empty_analog_file(tmp_path):
+    result, session_dir = _record(tmp_path, 23, lambda recorder: None, recorder_kwargs=_io_hardware())
+
+    with _analog_h5(session_dir) as published:
+        assert list(published) == []
+    assert result["sessionComplete"] is True
+
+
+def test_stopped_flag_frame_is_not_a_block(tmp_path):
+    seen = {}
+
+    def post(recorder):
+        _post_analog(recorder, _io_block(10.5, sequence=1), 10.5)
+        _post_stopped(recorder, _stopped(board_us=4_000), 10.6)
+        seen["stops"] = [dict(stop) for stop in recorder._io_analog_stops]
+
+    _, session_dir = _record(tmp_path, 24, post, recorder_kwargs=_io_hardware())
+
+    # It goes to the stop list with what the board said, and keeps its row in device.csv.
+    assert seen["stops"] == [{
+        "board_address": 8, "board_boot_id": 7, "board_time_us": 4_000, "reason": "adc_overrun",
+        "reason_code": 1, "detected_by": "flag", "perf_time": pytest.approx(10.6 + DISPATCH_LAG),
+        "resumed_board_us": None,
+    }]
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    assert [row["kind"] for row in device_rows] == ["IO_ANALOG_STOPPED"]
+    assert json.loads(device_rows[0]["payload_json"])["reason"] == "adc_overrun"
+    with _analog_h5(session_dir) as published:
+        assert published["board_8/instance_0/samples"].shape == (1, 16)    # the block, not the stop
+
+
+def test_a_stop_found_by_silence_is_resumed_by_a_block_of_the_same_boot_and_nothing_else_resumes_one(tmp_path):
+    seen = {}
+
+    def post(recorder):
+        # Module 8 boot 7: silence, then its blocks come again.
+        _post_stopped(recorder, _stopped(address=8, boot=7, board_us=300_000, reason="unknown",
+                                         reason_code=0, detected_by="silence"), 10.5)
+        # Module 9 boot 3: the board said so, and a block after it does not undo that.
+        _post_stopped(recorder, _stopped(address=9, boot=3, board_us=500, detected_by="flag"), 10.51)
+        # Module 10 boot 5: silence, but the next block is of the boot after.
+        _post_stopped(recorder, _stopped(address=10, boot=5, board_us=250_000, reason="never_started",
+                                         reason_code=0, detected_by="silence"), 10.52)
+        _post_analog(recorder, _io_block(10.6, address=10, boot=6, sequence=1), 10.6)
+        _post_analog(recorder, _io_block(10.7, address=9, boot=3, sequence=2), 10.7)
+        _post_analog(recorder, _io_block(10.8, address=8, boot=7, sequence=400), 10.8)
+        seen["stops"] = {stop["board_address"]: dict(stop) for stop in recorder._io_analog_stops}
+
+    _record(tmp_path, 25, post, recorder_kwargs=_io_hardware())
+
+    assert seen["stops"][8]["resumed_board_us"] == 800_000
+    assert seen["stops"][9]["resumed_board_us"] is None
+    assert seen["stops"][10]["resumed_board_us"] is None
+    assert seen["stops"][8]["detected_by"] == "silence" and seen["stops"][8]["reason"] == "unknown"
+
+
+def test_a_stop_without_a_boot_or_a_board_time_is_kept(tmp_path):
+    seen = {}
+
+    def post(recorder):
+        _post_stopped(recorder, IoAnalogStopped(board_address=8, reason_code=0, reason="unknown",
+                                                detected_by="silence"), 10.5)
+        _post_analog(recorder, _io_block(10.6, sequence=1), 10.6)
+        seen["stops"] = [dict(stop) for stop in recorder._io_analog_stops]
+
+    _record(tmp_path, 26, post, recorder_kwargs=_io_hardware())
+
+    assert len(seen["stops"]) == 1
+    assert seen["stops"][0]["board_boot_id"] is None and seen["stops"][0]["board_time_us"] is None
+    assert seen["stops"][0]["resumed_board_us"] is None
+
+
+def test_the_stop_list_and_the_analog_settings_are_in_the_snapshot(tmp_path, monkeypatch):
+    captured = _spy_on_the_writer(monkeypatch)
+
+    def post(recorder):
+        _post_analog(recorder, _io_block(10.5, sequence=1), 10.5)
+        _post_stopped(recorder, _stopped(), 10.6)
+
+    _, session_dir = _record(
+        tmp_path, 27, post, recorder_kwargs=_io_hardware(divider_ratio=0.5952, modes=("volts", "fsr")))
+
+    assert [(stop["board_address"], stop["reason"]) for stop in captured["io_analog_stops"]] == [
+        (8, "adc_overrun")]
+    assert captured["io_analog_divider_ratio"] == 0.5952
+    assert captured["io_analog_modes"] == ("volts", "fsr")
+    snapshot = captured["io_analog_snapshot"]
+    assert isinstance(snapshot, IoAnalogSnapshot)
+    assert snapshot.block_count == 1 and snapshot.error == ""
+    assert snapshot.path == (session_dir / ".staging" / captured["metadata_generation_id"] / "streams"
+                             / "io_analog_capture.h5")
+    with _analog_h5(session_dir) as published:
+        attrs = published["board_8/instance_0"].attrs
+        assert attrs["divider_ratio"] == 0.5952
+        assert list(attrs["modes"]) == ["volts", "fsr"] + ["volts"] * 6
+
+
+def test_the_analog_settings_default_to_a_ratio_of_one_and_volts_throughout(tmp_path, monkeypatch):
+    class Bare(_HardwareWithIo):
+        """An IO bank, and a model that does not know the analog settings."""
+
+    captured = _spy_on_the_writer(monkeypatch)
+
+    def post(recorder):
+        _post_analog(recorder, _io_block(10.5, sequence=1), 10.5)
+
+    _, session_dir = _record(tmp_path, 28, post, recorder_kwargs={"hardware_model": Bare(NUCLEO_H1_CHANNEL_MAP)})
+
+    assert captured["io_analog_divider_ratio"] == 1.0
+    assert captured["io_analog_modes"] == ()
+    with _analog_h5(session_dir) as published:
+        attrs = published["board_8/instance_0"].attrs
+        assert attrs["divider_ratio"] == 1.0
+        assert list(attrs["modes"]) == ["volts"] * 8
+
+
+def test_a_model_that_cannot_give_the_analog_settings_costs_the_session_only_the_settings(
+        tmp_path, monkeypatch, caplog):
+    class Broken(_HardwareWithAnalog):
+        @property
+        def io_module_analog_divider_ratio(self):
+            raise RuntimeError("the configuration is gone")
+
+        @io_module_analog_divider_ratio.setter
+        def io_module_analog_divider_ratio(self, value):
+            pass
+
+    captured = _spy_on_the_writer(monkeypatch)
+
+    def post(recorder):
+        _post_analog(recorder, _io_block(10.5, sequence=1), 10.5)
+
+    with caplog.at_level("ERROR"):
+        result, _ = _record(tmp_path, 29, post, recorder_kwargs={"hardware_model": Broken()})
+
+    assert captured["io_analog_divider_ratio"] == 1.0
+    assert result["sessionComplete"] is True
+    assert "analog" in caplog.text
+
+
+def test_failed_spool_fails_the_source_not_the_session_write(tmp_path, monkeypatch, caplog):
+    captured = _spy_on_the_writer(monkeypatch)
+
+    def failing_write(self, batch):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(IoAnalogSpool, "_write_batch", failing_write)
+
+    def post(recorder):
+        for sequence in range(20):
+            _post_analog(recorder, _io_block(10.5 + sequence * 0.002, sequence=sequence), 10.5)
+
+    with caplog.at_level("ERROR"):
+        result, session_dir = _record(tmp_path, 30, post, recorder_kwargs=_io_hardware())
+
+    # The session is finalized: what failed is the analog file, and the snapshot says why.
+    assert result is not None
+    streams = session_dir / "streams"
+    for name in ("device.csv", "pressure.csv", "alignment.json", "stream_manifest.json"):
+        assert (streams / name).is_file(), name
+    assert not (streams / "io_analog.h5").exists()
+    assert "disk full" in captured["io_analog_snapshot"].error
+    assert "disk full" in caplog.text and "io_analog" in caplog.text
+
+
+def test_a_stalled_disk_holds_neither_the_recorders_lock_nor_the_reader(tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    original = IoAnalogSpool._write_batch
+
+    def stalled(self, batch):
+        entered.set()
+        release.wait(30)
+        original(self, batch)
+
+    monkeypatch.setattr(IoAnalogSpool, "_write_batch", stalled)
+    project = _project(tmp_path, 31)
+    recorder = _recorder(**_io_hardware())
+    try:
+        recorder.arm(project)
+        recorder.commit_start(START_PERF, START_WALL)
+        _post_analog(recorder, _io_block(10.5, sequence=0), 10.5)
+        assert entered.wait(10), "the writer never reached the disk"
+
+        # The writer is stuck in its write. The recorder's lock is free, and the reader is not slowed.
+        assert recorder._lock.acquire(blocking=False)
+        recorder._lock.release()
+        blocks = [_io_block(10.5 + n * 0.0002, sequence=n) for n in range(1, 2_001)]
+        # On a thread, so that a reader that waits for the writer fails the test instead of hanging it.
+        reader = threading.Thread(
+            target=lambda: [_post_analog(recorder, block, block.event_perf_time) for block in blocks],
+            daemon=True)
+        reader.start()
+        reader.join(10)
+        assert not reader.is_alive(), "the CAN reader waited for the stalled writer"
+        release.set()
+        result = recorder.stop(11.0)
+    finally:
+        release.set()
+        recorder.close()
+
+    assert result["sessionComplete"] is True
+    with _analog_h5(Path(project.get_session_path().location)) as published:
+        assert published["board_8/instance_0/samples"].shape[0] == 1 + 2_000
+
+
+def test_aborting_removes_the_capture_and_ends_the_writer(tmp_path):
+    project = _project(tmp_path, 32)
+    recorder = _recorder(**_io_hardware())
+    try:
+        recorder.arm(project)
+        recorder.commit_start(START_PERF, START_WALL)
+        for sequence in range(10):
+            _post_analog(recorder, _io_block(10.5 + sequence * 0.002, sequence=sequence), 10.5)
+        capture = _capture_path(recorder, project)
+        _wait_for(capture)
+
+        recorder.abort()
+
+        assert not capture.exists()
+        assert recorder._io_analog_spool is None
+        assert not any(thread.name == "io-analog-spool" for thread in threading.enumerate())
+    finally:
+        recorder.close()
+
+
+def test_a_session_stopped_before_it_started_discards_the_capture(tmp_path):
+    project = _project(tmp_path, 33)
+    recorder = _recorder(**_io_hardware())
+    try:
+        recorder.arm(project)
+        _post_analog(recorder, _io_block(9.0, sequence=0), 9.0)
+        capture = _capture_path(recorder, project)
+        _wait_for(capture)
+
+        result = recorder.stop(11.0)
+
+        assert result is None
+        assert not capture.exists()
+        assert recorder._io_analog_spool is None
+        assert not any(thread.name == "io-analog-spool" for thread in threading.enumerate())
+    finally:
+        recorder.close()
+
+
+def test_each_session_gets_its_own_stop_list(tmp_path):
+    recorder = _recorder(**_io_hardware())
+    try:
+        recorder.arm(_project(tmp_path, 35))
+        _post_stopped(recorder, _stopped(), 10.5)
+        assert len(recorder._io_analog_stops) == 1
+        recorder.abort()
+        recorder.arm(_project(tmp_path, 36))
+        assert recorder._io_analog_stops == []
+    finally:
+        recorder.close()
+
+
+def _recorder_whose_finalization_fails(tmp_path, monkeypatch, session):
+    """An IO session stopped while the writer fails: the snapshot is retained, with 3 blocks in its capture."""
+    state = {"fail": True}
+    real = SessionDataRecorder._write_session
+
+    def flaky(**snapshot):
+        if state["fail"]:
+            raise OSError("disk full")
+        return real(**snapshot)
+
+    monkeypatch.setattr(SessionDataRecorder, "_write_session", staticmethod(flaky))
+    project = _project(tmp_path, session)
+    recorder = _recorder(**_io_hardware())
+    recorder.arm(project)
+    recorder.commit_start(START_PERF, START_WALL)
+    for sequence in range(3):
+        _post_analog(recorder, _io_block(10.5 + sequence * 0.002, sequence=sequence), 10.5)
+    with pytest.raises(RuntimeError, match="finalization failed"):
+        recorder.stop(11.0)
+    return recorder, project, state, _capture_path(recorder, project)
+
+
+def test_a_failed_finalization_keeps_the_analog_capture_and_the_retry_publishes_from_it(tmp_path, monkeypatch):
+    recorder, project, state, capture = _recorder_whose_finalization_fails(tmp_path, monkeypatch, 37)
+    try:
+        assert capture.is_file()
+        assert not any(thread.name == "io-analog-spool" for thread in threading.enumerate())
+
+        state["fail"] = False
+        result = recorder.retry_pending_finalization()
+
+        assert result["sessionComplete"] is True
+        assert not capture.exists()
+        with _analog_h5(Path(project.get_session_path().location)) as published:
+            assert published["board_8/instance_0/board_sequence"][:].tolist() == [0, 1, 2]
+    finally:
+        recorder.close()
+
+
+def test_aborting_a_failed_finalization_removes_its_analog_capture(tmp_path, monkeypatch):
+    recorder, _, _, capture = _recorder_whose_finalization_fails(tmp_path, monkeypatch, 38)
+    try:
+        assert capture.is_file()
+
+        recorder.abort()
+
+        assert not capture.exists()
+    finally:
+        recorder.close()
+
+
+def test_a_stop_between_sessions_is_not_kept(tmp_path):
+    recorder = _recorder(**_io_hardware())
+    try:
+        for _ in range(5):
+            _post_stopped(recorder, _stopped(), 10.5)    # nothing is armed
+
+        assert recorder._io_analog_stops == []
+        assert recorder._io_analog_open_stops == {}
+    finally:
+        recorder.close()
+
+
+def test_a_session_with_no_model_has_the_default_analog_settings(tmp_path, monkeypatch):
+    captured = _spy_on_the_writer(monkeypatch)
+
+    _record(tmp_path, 39, lambda recorder: None)
+
+    assert captured["io_analog_divider_ratio"] == 1.0
+    assert captured["io_analog_modes"] == ()
+    assert captured["io_analog_snapshot"] is None
+    assert captured["io_analog_stops"] == ()
+
+
+def test_a_session_that_knows_its_channel_map_but_has_no_spool_still_has_an_empty_analog_file(tmp_path):
+    project = _project(tmp_path, 40)
+
+    SessionDataRecorder._write_session(
+        project, START_PERF, START_WALL, 11.0, (), (), (), (),
+        io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record(),
+    )
+
+    with _analog_h5(Path(project.get_session_path().location)) as published:
+        assert list(published) == []
