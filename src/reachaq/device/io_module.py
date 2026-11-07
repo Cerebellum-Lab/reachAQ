@@ -19,6 +19,7 @@ from typing import Callable, Deque, Dict, List, Optional, Tuple
 from .device_interface import (IoAnalogBlock, IoAnalogStopped, IoCommandResult, IoDigitalState,
                                IoPulseStatus, Source)
 from .io_module_control import IoModuleControl
+from .io_module_heartbeat import HeartbeatLease
 from .io_module_monitors import PulseTracker
 from .io_module_protocol import (IO_MODULE_BOARD_TYPE, NUCLEO_H1_CHANNEL_MAP, IoChannelMap,
                                  decode_analog_flags)
@@ -65,8 +66,9 @@ class IoModule:
         self.outbox: Deque[Source] = collections.deque()
         #: Follows each TTL pulse from its start to its end.
         self.pulses = PulseTracker(channel_map, board_address=address)
-        #: The commands to this module.
-        self.control = IoModuleControl(self, jc, channel_map, max_on_cap_s=max_on_cap_s)
+        #: The commands to this module, and the lease on its heartbeat.
+        self.control = IoModuleControl(self, jc, channel_map, lease=HeartbeatLease(jc, address),
+                                       max_on_cap_s=max_on_cap_s)
 
     def note_frame(self, message: JerryCANMsg, host_perf: float) -> None:
         """Record what every frame from this board says of the board, before its type is read."""

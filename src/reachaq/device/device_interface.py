@@ -399,7 +399,9 @@ class IoPulseStatus(Source):
 class IoCommandResult(Source):
     """How a command to an IO module ended: `outcome`, and `refusal` when it did not take effect.
 
-    `error` is the board's return code (negative for a refusal), `request` what was asked.
+    `outcome` is "ok", "refused", "ack_lost", "send_failed" or "superseded". `error` is the board's
+    return code (negative for a refusal), or for "send_failed" the host's own negative errno, which
+    is Linux's and not the board's. `request` is what was asked.
     """
     board_address: int = 0
     command: str = ""
