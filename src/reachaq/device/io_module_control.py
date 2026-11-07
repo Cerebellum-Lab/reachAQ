@@ -7,6 +7,8 @@ are tracked here instead: each board has its own uuid pool, and a missing ACK is
 
 A request is never sent again by this table. After a lost ACK the command may or may not have
 taken effect; the caller decides what to do about it.
+
+``IoModuleControl`` sends a module's commands through its table, after the host's own checks.
 """
 
 from __future__ import annotations
@@ -16,10 +18,14 @@ import logging
 import threading
 import time
 from concurrent.futures import Future, InvalidStateError
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 from .device_interface import IoCommandResult
-from .io_module_protocol import IoRefusal
+from .io_module_protocol import (TTL_PULSE_MAX_US, TTL_PULSE_MIN_US, IoChannelMap, IoRefusal,
+                                 gpio_refusal)
+
+if TYPE_CHECKING:
+    from .io_module import IoModule
 
 logger = logging.getLogger(__name__)
 
@@ -132,3 +138,111 @@ def _resolve(future: Future, result: IoCommandResult) -> None:
         future.set_result(result)
     except InvalidStateError:
         pass  # the caller gave up on it; the result still goes to whoever called us
+
+
+#: The instance of the IO module's GPIO pins in ``GPIO_WRITE`` and ``GPIO_PULSE``: it has one.
+_GPIO_INSTANCE = 0
+
+
+class IoModuleControl:
+    """The commands to one IO module, and the host's checks before each is sent.
+
+    A call that cannot be right raises ``ValueError`` before anything is registered or sent: an
+    output the module does not have, or a pulse outside the range the board accepts. A call that
+    is right but not allowed, because nothing has qualified the module, does not raise: it
+    returns a Future already holding a ``refused`` result, which is also posted through the
+    module's outbox. Every other result comes with the board's ACK, so a Future resolves when
+    the ACK is read, or as ``ack_lost`` when ``expire_requests`` finds it overdue.
+
+    ``commands_allowed`` starts False. Whatever qualifies the module (its firmware, its
+    capabilities) sets it.
+    """
+
+    def __init__(self, board: IoModule, jc, channel_map: IoChannelMap, *, max_on_cap_s: float,
+                 now: Callable[[], float] = time.perf_counter):
+        self.board = board
+        #: The longest a power output may be left on, in seconds.
+        self.max_on_cap_s = max_on_cap_s
+        self.requests = IoRequestTable(board.address, now=now)
+        self.commands_allowed = False
+        self.commands_reason = "not yet qualified"
+        self._jc = jc
+        self._channel_map = channel_map
+
+    def set_commands_allowed(self, allowed: bool, reason: str) -> None:
+        """Allow or refuse commands to this module, and say why."""
+        allowed = bool(allowed)
+        if allowed != self.commands_allowed:
+            logger.info("IO module %d: commands %s (%s)", self.board.address,
+                        "allowed" if allowed else "refused", reason)
+        self.commands_reason = reason
+        self.commands_allowed = allowed
+
+    def set_ttl(self, channel: str, level: bool) -> Future:
+        """Hold a TTL output high or low until it is written again. ``channel`` is its operator name."""
+        gpio_idx = self._channel_map.ttl_index(channel)
+        level = bool(level)
+        return self._submit(
+            "ttl", channel, {"gpio_idx": gpio_idx, "level": level},
+            lambda uuid: self._jc.GPIOWrite(self.board.address, _GPIO_INSTANCE, gpio_idx, level, uuid),
+        )
+
+    def pulse_ttl(self, channel: str, duration_us: int) -> Future:
+        """Drive a TTL output high for ``duration_us``, timed by the board, then low.
+
+        The Future's result is the board's ACK, which says the pulse started, not that it ended:
+        what follows is in the board's ``pulses`` tracker and the pulse statuses.
+        """
+        gpio_idx = self._channel_map.ttl_index(channel)
+        duration_us = int(duration_us)
+        if not TTL_PULSE_MIN_US <= duration_us <= TTL_PULSE_MAX_US:
+            limits = f"{TTL_PULSE_MIN_US} us to {TTL_PULSE_MAX_US // 1_000_000} s"
+            raise ValueError(f"TTL pulse of {duration_us} us is outside {limits}")
+        return self._submit(
+            "pulse", channel, {"gpio_idx": gpio_idx, "duration_us": duration_us},
+            lambda uuid: self._jc.GPIOPulse(self.board.address, _GPIO_INSTANCE, gpio_idx, duration_us, uuid),
+        )
+
+    def on_ack(self, uuid: int, error: int) -> Optional[IoCommandResult]:
+        """The board's ACK for ``uuid``: the result of that command, or None if no command is waiting for it."""
+        result = self.requests.on_ack(uuid, error)
+        if result is not None and result.command == "pulse" and result.outcome == "ok":
+            self.board.pulses.started(result.uuid, result.request["gpio_idx"], result.request["duration_us"])
+        return result
+
+    def expire_requests(self) -> List[IoCommandResult]:
+        """End every command whose ACK is overdue as ``ack_lost``, and post each through the outbox.
+
+        Nothing returns these from a frame, since no frame came. A command is not sent again.
+        """
+        lost = self.requests.expire()
+        self.board.outbox.extend(lost)
+        return lost
+
+    def _submit(self, command: str, channel: str, request: dict, send: Callable[[int], int]) -> Future:
+        """Register a command with the table, then send it: an ACK that comes back at once finds its entry."""
+        if not self.commands_allowed:
+            return self._refuse(command, channel, request, IoRefusal.NOT_QUALIFIED)
+        uuid, future = self.requests.register(command, channel, request, gpio_refusal)
+        rc = send(uuid)
+        if rc != 0:
+            # The frame did not go out, but it is not taken back: the table ends it as ack_lost,
+            # which is what the caller must be ready for from any command.
+            logger.warning(
+                "IO module %d: %s on %s (uuid %d) was not sent (error %d)",
+                self.board.address, command, channel, uuid, rc,
+            )
+        return future
+
+    def _refuse(self, command: str, channel: str, request: dict, refusal: IoRefusal) -> Future:
+        """A result for a command the host will not send. It has no uuid and nothing waits on it."""
+        result = IoCommandResult(
+            board_address=self.board.address, command=command, channel=channel, uuid=0,
+            outcome="refused", error=0, refusal=refusal.value, request=dict(request),
+        )
+        logger.warning("IO module %d: %s on %s refused, %s (%s)", self.board.address, command, channel,
+                       refusal.value, self.commands_reason)
+        self.board.outbox.append(result)
+        future: Future = Future()
+        future.set_result(result)
+        return future

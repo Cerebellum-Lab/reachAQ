@@ -379,6 +379,10 @@ class IoAnalogStopped(Source):
 class IoPulseStatus(Source):
     """One phase of a TTL pulse on an IO module: "rejected", "asserted" or "completed".
 
+    The host adds two when it closes a pulse the board did not: "completed_inferred" (no
+    COMPLETED came, but a read found the pin low after the pulse should have ended) and
+    "board_reset" (the board reset while the pulse was running).
+
     `channel` is the operator's name for the output, None for a pin that is no digital input
     or TTL output. A pulse is matched by (`uuid`, `gpio_idx`), never by arrival order.
     """
@@ -820,11 +824,14 @@ class Acknowledge(Source):
     uuid: int = 0
     #: The board's return code for the command it is acknowledging. Zero means
     #: it ran. Negative is a system errno, which is how a board reports that it
-    #: refused: -EPERM for a pulse aimed at a tone confirmation line, -EBUSY for
-    #: a second pulse while one is in flight, -EINVAL for a duration out of
-    #: range, -ENOTSUP for a board with no pulse counter. An acknowledgement is
-    #: not by itself a success, so callers that care must read this. -EAGAIN
-    #: is the exception: the axis is already at the target (board_refusal).
+    #: refused: -EPERM for a pulse aimed at a tone confirmation line, -EINVAL
+    #: for a duration out of range, -ENOTSUP for a board with no pulse counter.
+    #: -EBUSY is a second pulse the board cannot start: on the pellet, while its
+    #: one board-wide pulse is in flight; on the IO module, only if that same
+    #: output is still pulsing or all 8 slots are in use.
+    #: An acknowledgement is not by itself a success, so callers that care must
+    #: read this. -EAGAIN is the exception: the axis is already at the target
+    #: (board_refusal).
     error: int = 0
 
     @property

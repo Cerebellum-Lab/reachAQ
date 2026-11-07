@@ -29,6 +29,11 @@ IO_MODULE_BOARD_TYPE = 2
 #: The IO module that is also the timekeeper.
 TIMEKEEPER_ADDRESS = 8
 
+#: The range of a ``GPIO_PULSE``'s ``duration_us`` (README, TTL outputs). The board refuses one
+#: outside it with ``-EINVAL``; the host refuses it first.
+TTL_PULSE_MIN_US = 100
+TTL_PULSE_MAX_US = 5_000_000
+
 #: The firmware's errno numbers, from picolibc (Zephyr's libc), whose ``sys/errno.h`` follows
 #: newlib. They are not Linux's: ``ETIMEDOUT`` is 116 here and 110 on Linux. Never take one
 #: from Python's ``errno`` module. Each value was read from that header in Zephyr SDK 0.16.8

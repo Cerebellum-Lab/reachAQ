@@ -16,11 +16,13 @@ import collections
 import threading
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
-from .device_interface import (IoAnalogBlock, IoAnalogStopped, IoDigitalState, IoPulseStatus,
-                               Source)
+from .device_interface import (IoAnalogBlock, IoAnalogStopped, IoCommandResult, IoDigitalState,
+                               IoPulseStatus, Source)
+from .io_module_control import IoModuleControl
+from .io_module_monitors import PulseTracker
 from .io_module_protocol import (IO_MODULE_BOARD_TYPE, NUCLEO_H1_CHANNEL_MAP, IoChannelMap,
                                  decode_analog_flags)
-from .socketcan_jerrycan import JerryCANCmdType, JerryCANMsg
+from .socketcan_jerrycan import JerryCANCmdType, JerryCANMsg, JerryCANTimestampKind
 
 #: Bit 0 of the timing trailer's flags: the board merged several changes into this message.
 _TIMING_FLAG_COALESCED = 0x01
@@ -39,10 +41,12 @@ class IoModule:
     """What the host knows of one IO module from the frames it has sent.
 
     Written by the CAN reader thread and read by others: each field is one assignment, and
-    ``outbox`` is a deque.
+    ``outbox`` is a deque. ``control`` sends this module's commands and ``pulses`` follows the
+    TTL pulses they start; each is safe to call from any thread.
     """
 
-    def __init__(self, address: int):
+    def __init__(self, address: int, jc=None, channel_map: IoChannelMap = NUCLEO_H1_CHANNEL_MAP,
+                 max_on_cap_s: float = 10.0):
         self.address = address
         self.boot_id: Optional[int] = None
         self.capabilities: Optional[int] = None
@@ -59,15 +63,26 @@ class IoModule:
         self.last_echo_board_us: Optional[int] = None
         #: Sources a frame could not return, for the supervisor to post.
         self.outbox: Deque[Source] = collections.deque()
+        #: Follows each TTL pulse from its start to its end.
+        self.pulses = PulseTracker(channel_map, board_address=address)
+        #: The commands to this module.
+        self.control = IoModuleControl(self, jc, channel_map, max_on_cap_s=max_on_cap_s)
 
     def note_frame(self, message: JerryCANMsg, host_perf: float) -> None:
         """Record what every frame from this board says of the board, before its type is read."""
         if not message.board_timing_valid:
             return
         timing = message.timing
+        previous_boot_id = self.boot_id
         self.last_frame_host_perf = host_perf
         self.boot_id = int(timing.boot_id)
         self.last_board_us = int(timing.board_time_us)
+        if previous_boot_id is not None and previous_boot_id != self.boot_id:
+            self.on_new_boot(self.boot_id)
+
+    def on_new_boot(self, boot_id: int) -> None:
+        """The board has reset and forgotten what it was doing: close its pulses into the outbox."""
+        self.outbox.extend(self.pulses.on_reset(boot_id))
 
     def note_echo(self, board_us: int) -> None:
         self.last_echo_board_us = board_us
@@ -87,7 +102,7 @@ class IoModuleBank:
     """The IO modules on one bus, and the one place their frames are read."""
 
     def __init__(self, jc, channel_map: IoChannelMap = NUCLEO_H1_CHANNEL_MAP, max_on_cap_s: float = 10.0):
-        # Nothing is sent in this class yet; the control path will use these.
+        # Handed to each module, whose control sends with them.
         self.jc = jc
         self.channel_map = channel_map
         self.max_on_cap_s = max_on_cap_s
@@ -109,7 +124,9 @@ class IoModuleBank:
         board = self._boards.get(address)
         if board is None:  # once per module; every later frame skips the lock
             with self._boards_lock:
-                board = self._boards.setdefault(address, IoModule(address))
+                board = self._boards.setdefault(
+                    address, IoModule(address, self.jc, self.channel_map, self.max_on_cap_s)
+                )
         return board
 
     def boards(self) -> Tuple[IoModule, ...]:
@@ -126,10 +143,14 @@ class IoModuleBank:
 
     @staticmethod
     def _digital_state(board: IoModule, message: JerryCANMsg) -> IoDigitalState:
-        coalesced = message.board_timing_valid and bool(message.timing.flags & _TIMING_FLAG_COALESCED)
-        return IoDigitalState(
-            board_address=board.address, state=int(message.gpio_read.state), coalesced=coalesced,
-        )
+        timed = message.board_timing_valid
+        coalesced = timed and bool(message.timing.flags & _TIMING_FLAG_COALESCED)
+        state = int(message.gpio_read.state)
+        if timed and message.timing.kind == JerryCANTimestampKind.SAMPLED:
+            # Only a sampled read is stamped with the time its pins were read, which is what shows
+            # that a pulse is over. One frame returns one Source, so what it shows goes to the outbox.
+            board.outbox.extend(board.pulses.on_sampled_state(state, int(message.timing.board_time_us)))
+        return IoDigitalState(board_address=board.address, state=state, coalesced=coalesced)
 
     @staticmethod
     def _analog_block(board: IoModule, message: JerryCANMsg) -> Source:
@@ -147,21 +168,29 @@ class IoModuleBank:
             scan_period_us=int(block.scan_period_us), samples=tuple(block.samples),
         )
 
-    def _pulse_status(self, board: IoModule, message: JerryCANMsg) -> IoPulseStatus:
+    def _pulse_status(self, board: IoModule, message: JerryCANMsg) -> Optional[IoPulseStatus]:
         status = message.gpio_pulse_status
         phase = int(status.phase)
-        return IoPulseStatus(
+        pulse_status = IoPulseStatus(
             board_address=board.address, gpio_idx=int(status.gpio_idx),
             channel=self.channel_map.channel_of_index(int(status.gpio_idx)),
             uuid=int(message.uuid), duration_us=int(status.duration_us),
             phase=_PULSE_PHASES.get(phase, f"unknown_{phase}"), error=int(status.error),
         )
+        if message.board_timing_valid:
+            # The tracker pairs a pulse's two edges by these stamps. The interface copies them onto
+            # every Source, but only after this returns.
+            pulse_status.board_boot_id = int(message.timing.boot_id)
+            pulse_status.board_time_us = int(message.timing.board_time_us)
+        reported = board.pulses.on_status(pulse_status)
+        board.outbox.extend(reported[1:])
+        return reported[0] if reported else None
 
     @staticmethod
-    def _acknowledge(board: IoModule, message: JerryCANMsg) -> None:
+    def _acknowledge(board: IoModule, message: JerryCANMsg) -> Optional[IoCommandResult]:
         # Not an Acknowledge: the pellet's matches by uuid alone, and the IO module's belong to
-        # its own requests.
-        return None
+        # its own requests. The Source is the result of the one it answers, if any is waiting.
+        return board.control.on_ack(int(message.uuid), int(message.ack.error))
 
     @staticmethod
     def _heartbeat(board: IoModule, message: JerryCANMsg) -> None:
