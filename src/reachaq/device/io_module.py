@@ -222,26 +222,31 @@ class IoModuleBank:
             except Exception:  # the other modules must not depend on this one
                 logger.exception("IO module %d: could not ESTOP it (%s)", board.address, reason)
 
-    def release_estop_all(self) -> None:
-        """Tell every module it may accept a non-zero duty again. This turns nothing on."""
+    def release_estop_all(self) -> bool:
+        """Tell every module it may accept a non-zero duty again. This turns nothing on. Whether it is
+        done: no module is left latched (a frame that could not go leaves its latch), or, with none seen,
+        the one frame went."""
         boards = self.boards()
+        sent = True
         if not boards:
-            self._broadcast_estop(False)
+            sent = self._broadcast_estop(False)
         for board in boards:
             try:
                 board.control.release_estop()
             except Exception:  # the other modules must not depend on this one
                 logger.exception("IO module %d: could not release its ESTOP", board.address)
+        return sent and not any(board.control.estop_latched for board in boards)
 
-    def _broadcast_estop(self, enable: bool) -> None:
-        """One ESTOP frame, for no module in particular. It has no ACK, so this is all anyone will know."""
+    def _broadcast_estop(self, enable: bool) -> bool:
+        """One ESTOP frame, for no module in particular. Whether it went: it has no ACK, so nothing else will say."""
         try:
             rc = self.jc.EStop(enable)
         except Exception:  # the transport returns -errno, but python-can raises its own
             logger.exception("ESTOP(%d) was not sent", enable)
-            return
+            return False
         if rc != 0:
             logger.error("ESTOP(%d) was not sent (error %d)", enable, rc)
+        return rc == 0
 
     def translate(self, message: JerryCANMsg) -> Optional[Source]:
         """Read one frame from an IO module. Returns its Source, or None when it is consumed or ignored."""

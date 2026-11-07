@@ -781,7 +781,8 @@ class IoModuleControl:
         return order.future
 
     def _start_lease_for(self, order: _PowerOn) -> None:
-        """Start the lease for a request already waiting for the echo, or end it as ``send_failed``."""
+        """Start the lease for a request already waiting for the echo, or end it as ``send_failed``. The
+        lease is stopped again if a stop or a reset passed the request while it started."""
         try:
             self.lease.start()
         except Exception as exc:  # python-can raises CanOperationError, not OSError
@@ -795,7 +796,12 @@ class IoModuleControl:
                 self._end_unsent(order.command, order.channel, order.request, "send_failed",
                                  error=_send_error(exc), future=order.future)
         else:
-            if self._estop_latched:  # a stop passed this request, and its lease.stop may have beaten that start
+            with self._lock:
+                closed = order not in self._awaiting_echo
+            # A stop passed this request, and its lease.stop may have beaten that start. So may a reset's, and
+            # a reset that closed the request has nothing left for a lease to serve: a tick clears the failure
+            # it set while one runs. Only a reset can close it here: every other way takes the send lock.
+            if self._estop_latched or closed:
                 self.lease.stop()
 
     def _next_awaiting_echo(self) -> Optional[Tuple[_PowerOn, int, Optional[IoRefusal]]]:

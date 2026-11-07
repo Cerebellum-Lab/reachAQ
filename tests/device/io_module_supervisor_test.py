@@ -1510,6 +1510,40 @@ def test_release_estop_all_with_no_board_seen_sends_one_frame():
     assert jc.estops == [False]
 
 
+def test_release_estop_all_with_no_board_seen_says_if_the_frame_went():
+    # It has no ACK and no board's latch to show it, so the answer is the caller's only word.
+    jc = mock.Mock()
+    jc.EStop.return_value = 0
+    assert IoModuleBank(jc).release_estop_all() is True
+
+    jc.EStop.return_value = -105
+    assert IoModuleBank(jc).release_estop_all() is False
+
+    jc.EStop.side_effect = OSError("no buffer space")
+    assert IoModuleBank(jc).release_estop_all() is False
+
+
+def test_release_estop_all_says_if_a_board_kept_its_latch():
+    rig = Rig()
+    other = rig.bank.board(9)
+    rig.control.estop("test")
+    other.control.estop("test")
+    for thread in threading.enumerate():
+        if thread.name.startswith("IoModuleEstop"):
+            thread.join(2)
+
+    assert rig.bank.release_estop_all() is True
+
+    rig.control.estop("test")
+    for thread in threading.enumerate():
+        if thread.name.startswith("IoModuleEstop"):
+            thread.join(2)
+    rig.jc.EStop = mock.Mock(return_value=-105)
+
+    assert rig.bank.release_estop_all() is False
+    assert rig.control.estop_latched  # its frame could not go
+
+
 def test_release_estop_all_goes_on_past_a_board_that_fails(caplog):
     rig = Rig()
     other = rig.bank.board(9)

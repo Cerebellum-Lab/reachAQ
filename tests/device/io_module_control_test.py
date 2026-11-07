@@ -2481,6 +2481,33 @@ def test_a_reset_sets_its_failure_after_the_lease_has_stopped():
     assert module.board.failure == "board reset with outputs on"
 
 
+def test_a_reset_during_a_lease_start_does_not_leave_the_lease_running():
+    # The request was waiting for the echo when the reset closed it, and the start lands after the reset's
+    # lease.stop. A lease nothing waits on would be running, and a tick clears the failure while one runs.
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    module.lease.stop()
+    module.lease.calls.clear()
+    module.lease.on_start = lambda: _new_boot(module)
+
+    future = module.control.set_power("PWR2", 1000, max_on_s=5.0)
+
+    assert future.result(timeout=0).outcome == "board_reset"
+    assert module.board.failure == "board reset with outputs on"
+    assert not module.lease.active
+    assert module.lease.calls == ["start", "stop", "stop"]  # the start, the reset's stop, and this one
+    assert len(module.jc.pwm) == 1  # PWR1's. Nothing was sent for the request the reset closed
+
+
+def test_a_lease_start_with_nothing_in_the_way_leaves_the_lease_running():
+    module = _power_module(armed=False)
+
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    assert module.lease.active
+    assert module.lease.calls == ["start"]
+
+
 def test_reset_with_nothing_on_stops_an_idle_lease_and_is_no_failure():
     module = _power_module()
     _heard_from(module)
