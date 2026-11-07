@@ -81,6 +81,11 @@ support the adapter, or when the application intentionally requires PEAK's
 character-device APIs such as PCAN-Basic or `libpcan`. Do not install both
 driver models for the same application path without a specific reason.
 
+The IO module's heartbeat is sent by the kernel through a SocketCAN broadcast
+manager socket, so it also needs the `can_bcm` module (`CONFIG_CAN_BCM=m` or
+`=y`). The kernel loads it on demand when the first heartbeat starts; no
+`modprobe` is needed, and `lsmod | grep can_bcm` shows it afterwards.
+
 ## 2. Verify wiring and termination
 
 Confirm the PEAK connector pinout from the exact adapter manual and confirm the

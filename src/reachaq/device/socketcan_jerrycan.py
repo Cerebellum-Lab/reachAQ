@@ -1058,20 +1058,22 @@ class SocketCanJerryCAN:
             )
             return -errno.EMSGSIZE
         try:
-            import can
-            message = can.Message(
-                arbitration_id=can_id,
-                data=payload,
-                is_extended_id=False,
-                is_fd=self.configuration.fd or len(payload) > 8,
-                bitrate_switch=self.configuration.fd,
-            )
-            self._bus.send(message)
+            self._bus.send(self._can_message(can_id, payload))
         except OSError as exc:
             return -getattr(exc, "errno", errno.EIO)
         except Exception:
             return -errno.EIO
         return 0
+
+    def _can_message(self, can_id: int, payload: bytes):
+        import can
+        return can.Message(
+            arbitration_id=can_id,
+            data=payload,
+            is_extended_id=False,
+            is_fd=self.configuration.fd or len(payload) > 8,
+            bitrate_switch=self.configuration.fd,
+        )
 
     def ReceiveMessage(self) -> Optional[JerryCANMsg]:
         messages = self.ReceiveMessages(1, 0)
@@ -1195,11 +1197,29 @@ class SocketCanJerryCAN:
         )
         self._error_notice_log[description] = (now + _ERROR_NOTICE_LOG_PERIOD_S, 0)
 
-    def Heartbeat(self, dst_id: int = 0x1F) -> int:
+    @staticmethod
+    def _heartbeat_message() -> JerryCANMsg:
         msg = JerryCANMsg()
         msg.type = JerryCANCmdType.HEARTBEAT
         msg.heartbeat.rsvd = 0xFF
-        return self.SendMessage(msg, dst_id)
+        return msg
+
+    def Heartbeat(self, dst_id: int = 0x1F) -> int:
+        return self.SendMessage(self._heartbeat_message(), dst_id)
+
+    def start_heartbeat_task(self, dst_id: int, period_s: float, lease_s: float):
+        """Have the kernel send a HEARTBEAT to ``dst_id`` every ``period_s`` for ``lease_s``.
+
+        Returns python-can's ``CyclicSendTask``, which runs on a SocketCAN BCM socket: the
+        kernel owns the timing, so the frames keep their period while this process stalls,
+        and stop when ``lease_s`` has run out, when the task is stopped, or when the socket
+        is closed (which includes the process dying). The frame is the one ``Heartbeat``
+        sends. Raises ``OSError`` when the transport is not open.
+        """
+        if self._bus is None:
+            raise OSError(errno.ENOTCONN, "CAN transport is not open")
+        can_id, payload = encode_frame(self._heartbeat_message(), dst_id)
+        return self._bus.send_periodic(self._can_message(can_id, payload), period_s, duration=lease_s)
 
     def EStop(self, enable: bool) -> int:
         msg = JerryCANMsg()
