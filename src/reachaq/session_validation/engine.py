@@ -1222,6 +1222,56 @@ def _session_gap_totals(context):
     return totals
 
 
+# The tier of a row the clock chain moved. The recorder states them again
+# (board_clock_chain.EVENT_TIMESTAMP_METHOD and EVENT_TIMING_CONFIDENCE).
+_CHAIN_EVENT_METHOD = "board_clock_chain"
+_CHAIN_EVENT_CONFIDENCE = "nidaq_chain"
+# How far a chain row's event time may be from niToHost(board_ni_seconds).
+_CHAIN_EVENT_TOLERANCE_SECONDS = 1e-6
+
+
+def _chain_row_checks(context, chain_rows, errors):
+    """A chain row needs finite NI seconds, and its event time is them through the recorded niToHost.
+
+    chain_rows holds (line number, board_ni_seconds, event_perf_time, confidence). The
+    fit is read from alignment.json as every other reader of it does, and only when a
+    row needs it, so a session with no chain row never imports it.
+    """
+    usable = []
+    for line_number, ni_seconds, event_perf, confidence in chain_rows:
+        if confidence != _CHAIN_EVENT_CONFIDENCE:
+            errors.append(f"row {line_number}: chain event has incorrect confidence")
+        if ni_seconds is None:
+            errors.append(f"row {line_number}: chain event lacks board_ni_seconds")
+        elif event_perf is None:
+            errors.append(f"row {line_number}: chain event lacks event_perf_time")
+        else:
+            usable.append((line_number, ni_seconds, event_perf))
+    if not usable:
+        return
+    import numpy
+
+    from reachaq.latency import clocks
+
+    try:
+        camera = context.json("streams/alignment.json").get("cameraNidaqAlignment") or {}
+        ni_to_host = clocks.fit_from_record(camera.get("niToHost"))
+    except (OSError, ValueError, AttributeError):
+        ni_to_host = None
+    if ni_to_host is None:
+        errors.append(
+            f"{len(usable)} chain event row(s), and alignment.json has no usable "
+            "cameraNidaqAlignment.niToHost to check them against"
+        )
+        return
+    lines, ni_seconds, event_perf = zip(*usable)
+    off = numpy.asarray(event_perf) - ni_to_host.map(numpy.asarray(ni_seconds))
+    for position in numpy.flatnonzero(numpy.abs(off) > _CHAIN_EVENT_TOLERANCE_SECONDS).tolist():
+        errors.append(
+            f"row {lines[position]}: chain event time is {off[position] * 1e6:.1f} us from niToHost(board_ni_seconds)"
+        )
+
+
 def _board_time_rule(context):
     path = context.path("streams/device.csv")
     if not path.is_file():
@@ -1230,6 +1280,8 @@ def _board_time_rule(context):
     timestamped = 0
     envelopes = {}
     model_ids = set()
+    chain_count = 0
+    chain_rows = []
     with path.open("r", encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
         required = {
@@ -1248,10 +1300,20 @@ def _board_time_rule(context):
             )
         for line_number, row in enumerate(reader, 2):
             try:
+                # Before anything that leaves the row: a chain row is checked with or without a TIME_SYNC model.
+                chain_row = row.get("event_timestamp_method") == _CHAIN_EVENT_METHOD
+                if chain_row:
+                    chain_count += 1
+                    chain_rows.append((
+                        line_number, _optional_float(row, "board_ni_seconds"),
+                        _optional_float(row, "event_perf_time"), row.get("event_timing_confidence"),
+                    ))
                 boot = _optional_int(row, "board_boot_id")
                 sequence = _optional_int(row, "board_sequence")
                 board_us = _optional_int(row, "board_time_us")
                 if boot is None and sequence is None and board_us is None:
+                    if chain_row:
+                        errors.append(f"row {line_number}: chain event has no board time")
                     continue
                 timestamped += 1
                 if None in (boot, sequence, board_us):
@@ -1311,7 +1373,8 @@ def _board_time_rule(context):
                 if latest_queue_us is not None and board_us < latest_queue_us - _QUEUE_CLOCK_TOLERANCE_US:
                     errors.append(f"row {line_number}: board clock moved backward")
                 latest_queue_us = board_us if latest_queue_us is None else max(latest_queue_us, board_us)
-    if not timestamped:
+    _chain_row_checks(context, chain_rows, errors)
+    if not timestamped and not chain_count:
         return _result(
             "events.board_time", "not_applicable",
             "No board timing envelopes were present; host receive timing remains in use",
@@ -1332,6 +1395,7 @@ def _board_time_rule(context):
             "boot_epochs": len(envelopes),
             "session_missing_messages": sum(missing for _, missing in session_gaps),
             "clock_models": sorted(model_ids),
+            "chain_rows": chain_count,
             "warnings": len(warnings),
             "errors": len(errors),
         },

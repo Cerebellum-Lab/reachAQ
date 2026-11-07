@@ -76,6 +76,7 @@ _PRESSURE_FIELDS = (
     ("board_aligned_perf_time", np.float64),
     ("board_sequence", np.int64),
     ("board_time_us", np.int64),
+    ("board_boot_id", np.int64),
 )
 
 # Threads that deflate nidaq.h5's chunks. Deflated one chunk at a time inside
@@ -158,11 +159,11 @@ class _PressureRing:
     The board sends roughly 166 samples a second across its two sensors, two
     orders of magnitude above every other device message. Held as row tuples
     like the rest of the device stream that is about 120 MB an hour, so these
-    samples get numeric columns instead: the same hour costs about 32 MB.
+    samples get numeric columns instead: the same hour costs about 37 MB.
 
     The columns start small and double on demand up to ``capacity``, after
     which the buffer wraps and keeps the newest samples. Sizing the full cap up
-    front would cost 162 MB at construction whether or not a long session was
+    front would cost 186 MB at construction whether or not a long session was
     ever recorded, which is most of a short session's footprint for nothing.
 
     Every field the board supplies is numeric, so nothing is lost by storing
@@ -326,6 +327,12 @@ def _optional_int(value):
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _board_envelope(value) -> int:
+    """A device row's board boot or time for a numeric column: -1 when it has none, as in the rings."""
+    value = _optional_int(value)
+    return value if value is not None and 0 <= value < 1 << 63 else -1
 
 
 def _persistence_reason(source) -> str:
@@ -1611,6 +1618,7 @@ class SessionDataRecorder:
                 numeric(board_aligned_perf, numeric(event_perf, float(perf_time))),
                 int(numeric(getattr(data, "board_sequence", None))),
                 int(numeric(getattr(data, "board_time_us", None))),
+                int(numeric(getattr(data, "board_boot_id", None))),
             ))
             if (
                 self._start_perf is not None
@@ -2315,6 +2323,23 @@ class SessionDataRecorder:
             frame_timeline=recorded_frame_timeline,
             ni_fit=ni_fit,
         )
+        # Everything above read the rows as they were captured. From here on, a
+        # row the chain covers has the chain's event time. Which rows the session
+        # holds and their order are settled by the captured times, which stay.
+        chain_mapper, chain_refusal = SessionDataRecorder._chain_event_mapper(
+            board_clock_chain_record, ni_fit,
+        )
+        device_rows, device_ni_seconds = SessionDataRecorder._apply_chain_tier(
+            device_rows, chain_mapper,
+        )
+        board_clock_chain_record = {
+            **board_clock_chain_record,
+            "applied": SessionDataRecorder._chain_tier_summary(
+                device_rows, device_ni_seconds, chain_mapper, chain_refusal,
+            ),
+        }
+        pressure_columns = SessionDataRecorder._with_chain_times(pressure_columns, chain_mapper)
+        io_digital = SessionDataRecorder._with_chain_times(io_digital, chain_mapper)
         trial_records = tuple(
             dict(record)
             for record in trial_records
@@ -2375,6 +2400,7 @@ class SessionDataRecorder:
                 "event_to_frame_start_seconds",
                 "alignment_method",
                 "alignment_confidence",
+                "board_ni_seconds",
             ),
             (
                 (
@@ -2428,6 +2454,7 @@ class SessionDataRecorder:
                             confidence=event_timing_confidence,
                         )
                     ),
+                    board_ni_seconds,
                 )
                 for (
                     perf,
@@ -2453,7 +2480,7 @@ class SessionDataRecorder:
                     event_perf,
                     event_timestamp_method,
                     event_timing_confidence,
-                ) in device_rows
+                ), board_ni_seconds in zip(device_rows, device_ni_seconds)
             ),
         )
         SessionDataRecorder._atomic_write_csv(
@@ -2607,7 +2634,8 @@ class SessionDataRecorder:
             ("perf_time", "offset_seconds", "wall_time", "instance",
              "counts", "volts", "event_perf_time",
              "event_offset_seconds", "board_aligned_perf_time",
-             "board_sequence", "board_time_us", "nidaq_sample_index"),
+             "board_sequence", "board_time_us", "nidaq_sample_index",
+             "board_ni_seconds"),
             (
                 (
                     float(perf),
@@ -2625,9 +2653,10 @@ class SessionDataRecorder:
                     None if sequence < 0 else int(sequence),
                     None if board_us < 0 else int(board_us),
                     None if nidaq_index < 0 else int(nidaq_index),
+                    None if math.isnan(ni_seconds) else float(ni_seconds),
                 )
                 for perf, wall, instance, counts, event_perf, board_perf,
-                    sequence, board_us, nidaq_index in zip(
+                    sequence, board_us, nidaq_index, ni_seconds in zip(
                         pressure_columns["perf_time"],
                         pressure_columns["wall_time"],
                         pressure_columns["instance"],
@@ -2637,6 +2666,7 @@ class SessionDataRecorder:
                         pressure_columns["board_sequence"],
                         pressure_columns["board_time_us"],
                         pressure_nidaq_index,
+                        pressure_columns["board_ni_seconds"],
                     )
             ),
         )
@@ -2680,6 +2710,7 @@ class SessionDataRecorder:
                     io_analog_snapshot,
                     start_perf,
                     end_perf,
+                    mapper=chain_mapper,
                     divider_ratio=io_analog_divider_ratio,
                     modes=io_analog_modes,
                     channel_names=analog_names,
@@ -3464,17 +3495,24 @@ class SessionDataRecorder:
         no_frame = (None,) * 9
         for (
             perf, wall, address, state, kind, coalesced, event_perf, board_perf,
-            boot_id, sequence, board_us, changed,
+            boot_id, sequence, board_us, changed, ni_seconds,
         ) in zip(
             *(columns[name].tolist() for name, _ in _IO_DIGITAL_FIELDS),
             columns["changed"].tolist(),
+            columns["board_ni_seconds"].tolist(),
         ):
-            # The ring does not keep the Source's method. The device layer gives
-            # a read a board-aligned time exactly when it timed it by the
-            # board's clock, so that is how the two are told apart here.
+            # The ring does not keep the Source's method. The chain gives a read
+            # NI seconds exactly when it moved its event time, and the device layer
+            # gives it a board-aligned time exactly when it timed it by the board's
+            # clock, so that is how the three are told apart here.
             board_timed = board_perf >= 0
-            method = "board_clock_affine" if board_timed else "host_receive_perf_time"
-            confidence = "board_timestamp" if board_timed else "host_timestamp"
+            chained = not math.isnan(ni_seconds)
+            if chained:
+                method = board_clock_chain.EVENT_TIMESTAMP_METHOD
+                confidence = board_clock_chain.EVENT_TIMING_CONFIDENCE
+            else:
+                method = "board_clock_affine" if board_timed else "host_receive_perf_time"
+                confidence = "board_timestamp" if board_timed else "host_timestamp"
             frame = no_frame
             if kind == observed:
                 frame = SessionDataRecorder._csv_frame_alignment_fields(
@@ -3501,7 +3539,7 @@ class SessionDataRecorder:
                 None if sequence < 0 else sequence,
                 None if board_us < 0 else board_us,
                 board_perf if board_timed else None,
-                None,  # board_ni_seconds: the clock chain's, once it is applied to events
+                ni_seconds if chained else None,
                 event_perf,
                 method,
                 *frame,
@@ -3874,6 +3912,74 @@ class SessionDataRecorder:
             return board_clock_chain.unavailable(
                 f"board clock chain failed: {type(error).__name__}: {error}",
             )
+
+    @staticmethod
+    def _chain_event_mapper(record, ni_fit):
+        """(The chain's event mapper or None, why it is None). Raises nothing, as _board_clock_chain does not."""
+        try:
+            mapper = board_clock_chain.event_mapper(record, ni_fit)
+            return mapper, "" if mapper is not None else board_clock_chain.mapper_refusal(record, ni_fit)
+        except Exception as error:  # finalization must never fail on this evidence
+            logging.getLogger(__name__).exception("The board clock chain could not be applied")
+            return None, f"board clock chain not applied: {type(error).__name__}: {error}"
+
+    @staticmethod
+    def _apply_chain_tier(device_rows, mapper) -> Tuple[tuple, list]:
+        """(device_rows with the chain's event times, each row's NI seconds or None).
+
+        A row the chain covers gets the chain's event_perf_time, method and
+        confidence. Every other column stays, perf_time and the raw board, TIME_SYNC
+        and host times among them, and so does the order of the rows. A row with no
+        board time, of a boot with no link or outside its evidence keeps its tier.
+        The NI seconds are a list beside the rows, so a row keeps its 23 fields.
+        """
+        if mapper is None:
+            return device_rows, [None] * len(device_rows)
+        ni_seconds = mapper.ni_seconds_array(
+            np.fromiter((_board_envelope(row[12]) for row in device_rows), np.int64, len(device_rows)),
+            np.fromiter((_board_envelope(row[14]) for row in device_rows), np.int64, len(device_rows)),
+        )
+        covered = np.flatnonzero(np.isfinite(ni_seconds))
+        rows = list(device_rows)
+        for position, event_perf in zip(covered.tolist(), mapper.perf_times(ni_seconds[covered]).tolist()):
+            rows[position] = (
+                *rows[position][:20],
+                event_perf,
+                board_clock_chain.EVENT_TIMESTAMP_METHOD,
+                board_clock_chain.EVENT_TIMING_CONFIDENCE,
+            )
+        return tuple(rows), [None if math.isnan(value) else value for value in ni_seconds.tolist()]
+
+    @staticmethod
+    def _chain_tier_summary(device_rows, ni_seconds, mapper, refusal) -> dict:
+        """alignment.json's boardClockChain.applied. The counts are of device.csv's rows that have a board time."""
+        if mapper is None:
+            return board_clock_chain.not_applied(refusal)
+        summary = mapper.as_summary()
+        for row, row_ni_seconds in zip(device_rows, ni_seconds):
+            if row_ni_seconds is not None:
+                summary["rows"] += 1
+                continue
+            boot_id = _board_envelope(row[12])
+            if boot_id < 0 or _board_envelope(row[14]) < 0:
+                continue
+            summary["skippedOutsideSpan" if mapper.has_boot(boot_id) else "skippedNoLink"] += 1
+        return summary
+
+    @staticmethod
+    def _with_chain_times(columns, mapper):
+        """`columns` with board_ni_seconds and, where the chain covers a row, its event_perf_time.
+
+        board_ni_seconds is NaN where the chain does not. The columns given are not
+        written to: they can be the ring's snapshot or a view of it.
+        """
+        if mapper is None:
+            return {**columns, "board_ni_seconds": np.full(len(columns["event_perf_time"]), np.nan)}
+        ni_seconds = mapper.ni_seconds_array(columns["board_boot_id"], columns["board_time_us"])
+        covered = np.isfinite(ni_seconds)
+        event_perf = np.array(columns["event_perf_time"], dtype=np.float64)
+        event_perf[covered] = mapper.perf_times(ni_seconds[covered])
+        return {**columns, "event_perf_time": event_perf, "board_ni_seconds": ni_seconds}
 
     @staticmethod
     def _read_primary_latency_stream(project, boundary):
@@ -5477,13 +5583,15 @@ class SessionDataRecorder:
         One group per board and instance, `board_{address}/instance_{instance}`. Its
         `samples` holds a row per block, `scan_count * channel_count` raw counts
         scan-major, and the other datasets hold that block's times and ids, all in
-        arrival order. A block is kept when its event time, the board-aligned time of its
-        first scan, falls in [start_perf, end_perf]. Nothing is padded or interpolated:
-        a skipped pair is a missing row, and shows as a step in `board_time_us`. The
-        group's attributes carry what turns counts into volts, and what the channels are.
+        arrival order. A block is kept when its event time as captured, the board-aligned
+        time of its first scan, falls in [start_perf, end_perf]. Nothing is padded or
+        interpolated: a skipped pair is a missing row, and shows as a step in
+        `board_time_us`. The group's attributes carry what turns counts into volts, and
+        what the channels are.
 
-        `board_ni_seconds` is NaN, the NI-DAQ time of each block not being known yet.
-        `mapper`, the board clock chain's event mapper, is not read yet.
+        `mapper`, the board clock chain's event mapper, fills `board_ni_seconds` with the
+        NI-DAQ time of each block it covers and moves that block's `event_perf_time` to
+        it. The rest are NaN and keep their time.
 
         With no snapshot, or a spool that never wrote a capture, the file has no groups.
         """
@@ -5498,6 +5606,7 @@ class SessionDataRecorder:
                             capture[board_name][instance_name],
                             start_perf,
                             end_perf,
+                            mapper=mapper,
                             divider_ratio=divider_ratio,
                             modes=modes,
                             channel_names=channel_names,
@@ -5505,7 +5614,7 @@ class SessionDataRecorder:
 
     @staticmethod
     def _copy_io_analog_group(
-        target, source, start_perf, end_perf, *, divider_ratio, modes, channel_names,
+        target, source, start_perf, end_perf, *, mapper, divider_ratio, modes, channel_names,
     ) -> None:
         channel_count = int(source.attrs["channel_count"])
         for name in SHAPE_ATTRIBUTES:
@@ -5536,7 +5645,7 @@ class SessionDataRecorder:
             slabs = {"samples": source["samples"][first:last][keep]}
             for name, _ in CAPTURE_COLUMNS:
                 slabs[name] = source[name][first:last][keep]
-            slabs["board_ni_seconds"] = np.full(keep.size, np.nan)
+            slabs = SessionDataRecorder._with_chain_times(slabs, mapper)
             for name, values in slabs.items():
                 target[name].resize(end, axis=0)
                 target[name][start:end] = values

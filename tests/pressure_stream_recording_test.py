@@ -101,7 +101,7 @@ def test_pressure_capture_falls_back_to_host_receipt_without_a_board_clock():
 
 
 def test_pressure_buffer_starts_small_and_grows_only_as_needed():
-    """Sizing the five-hour cap up front would cost 162 MB per app start."""
+    """Sizing the five-hour cap up front would cost 186 MB per app start."""
     ring = _PressureRing(3_000_000)
     assert ring.allocated == _PressureRing.INITIAL_CAPACITY
 

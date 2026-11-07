@@ -360,12 +360,22 @@ recorded before 2026-09-24 can have
 rows out of order, and fail `events.alignment` and `events.frames` with
 `nonmonotonic performance timestamp`.
 
+`event_perf_time` is the row's best event time, and `event_timestamp_method` with
+`event_timing_confidence` says which it is: `board_clock_chain` with `nidaq_chain`
+where the clock chain covers the row, `board_clock_affine` with `board_timestamp`
+for a board-aligned row, else `host_receive_perf_time` with `host_timestamp` (see
+Event-time tiers, under Board clock chain). `board_ni_seconds`, the last column, is
+the row's NI time on the chain, and is blank otherwise. `perf_time` stays as it was
+captured, so the file's order does not depend on the chain, and a moved
+`event_perf_time` can be out of order by the difference between the tiers.
+
 Every row also records the first actual written primary-camera frame beginning
 at or after the event, its zero-based video index, frame-start performance/wall/
 relative times, event-to-frame delay, relation, alignment method, and confidence.
-Device/CAN association uses its preserved source or host performance timestamp
-and is labeled `host_timestamp`; it is not hardware timing unless a separately
-wired NI confirmation exists.
+Device/CAN association uses `event_perf_time` and carries its confidence. A row
+labeled `host_timestamp` or `board_timestamp` is not hardware timing unless a
+separately wired NI confirmation exists; one labeled `nidaq_chain` is on the NI
+timeline, through the clock chain.
 
 Pellet-board tone events are stored here. Electrical tone confirmations wired to
 NI-DAQ are separate signals in `nidaq.h5`; `alignment.json` correlates the two.
@@ -398,11 +408,12 @@ session is compared with the last one before it. It is blank for the first read
 of a boot, or a read with no boot id. `board_boot_id`, `board_sequence` and
 `board_time_us` are the board's envelope; `board_aligned_perf_time` is the
 board's time on the host clock when the board's clock timed the read, and
-`event_perf_time` with `event_timestamp_method` (`board_clock_affine`, else
-`host_receive_perf_time`) says which time `perf_time` is. `board_ni_seconds` is
-blank: it is reserved for the clock chain's NI time of the read. The frame
-columns are those of `device.csv`, and are filled for `observed` reads only,
-since a periodic read restates a level and is not an event.
+`event_perf_time` with `event_timestamp_method` (`board_clock_chain`, else
+`board_clock_affine`, else `host_receive_perf_time`) says which time is the read's
+best. `board_ni_seconds` is the read's NI time on the clock chain, and is blank
+where the chain does not cover it. `perf_time` stays as it was captured. The frame
+columns are those of `device.csv`, go by `event_perf_time`, and are filled for
+`observed` reads only, since a periodic read restates a level and is not an event.
 
 If the ring rolls, the newest reads are kept and the loss is reported under
 `retentionLimited` (`io_digital`), not as an incomplete session. The source is
@@ -431,17 +442,18 @@ Its datasets, one row per block, are:
 - `board_boot_id` and `board_sequence`, the board's envelope. All three board
   values are -1 where the board gave none;
 - `host_perf_time`, when the host received the block, and `event_perf_time`, the
-  board-aligned time of its first scan when the board's clock timed it, else the
-  receive time;
-- `board_ni_seconds`: NaN. It is reserved for the clock chain's NI time of each
-  block and is not filled in yet.
+  clock chain's time of its first scan where the chain covers it, else the
+  board-aligned time when the board's clock timed it, else the receive time;
+- `board_ni_seconds`: the NI time of the block's first scan on the clock chain, and
+  NaN where the chain does not cover it.
 
 The group's attributes are `channel_count`, `scan_count`, `scan_period_us`,
 `channel_names` (by position, from `alignment.json` `ioModule`), `divider_ratio`,
 `modes` and `volts_formula = "count / 4095 * 3.3 / divider_ratio"`. The ratio and
 the modes (`volts` or `fsr`, per input) come from the hardware configuration; the
-NUCLEO board has no divider, so its ratio is 1. A block is kept when its
-`event_perf_time` is inside the canonical boundary, both ends included.
+NUCLEO board has no divider, so its ratio is 1. A block is kept when its event time
+as captured, before the chain moves it, is inside the canonical boundary, both ends
+included.
 
 The CAN decode thread only queues each block. A writer thread of its own writes
 the queue to a capture file under the session's `.staging` directory every half
@@ -612,8 +624,8 @@ CAN warnings and errors remain in both logs.
   command/immediate status/periodic GPIO observations, unmatched valid events
   and pulses, and separately classified short-pulse artifacts;
 - `boardClockChain`: pellet board time linked to NI-DAQ time through the IO
-  module's clap and barcode, or why that is unavailable (see Board clock chain,
-  below);
+  module's clap and barcode, or why that is unavailable, and under `applied` what
+  that did to the session's event times (see Board clock chain, below);
 - `ioModule`, for a session with IO modules only: `channelMap`, the names the
   hardware configuration gave the modules' channels (`name`, and under `di`,
   `ttl`, `power` and `analog` each channel name with its GPIO index, PWM channel
@@ -1275,13 +1287,55 @@ whether there were 100, so a handful of tones that all land is not a pass of the
 acceptance. `p95AbsResidualSeconds` is `null` when the 95th percentile is itself
 a failure. The mean, median and maximum residuals are over the tones that matched.
 
-Device event times are never rewritten. No `device.csv` row's `perf_time`,
-`event_perf_time`, `event_timestamp_method` or `event_timing_confidence` changes,
-and `device.csv` gets no NI-time column. A pellet event's NI time is its
-`board_time_us` through the board-to-NI link whose `bootId` equals the row's
-`board_boot_id`. The result lives only in `alignment.json`, whose `schemaVersion`
-stays 4: `boardClockChain` was added within it, and earlier schema-4 files lack
-it.
+**Event-time tiers.** Where a board's link is valid and covers a row, the row's
+event time moves to the chain. The tiers, best first:
+
+1. An NI physical edge, for a tone wired to the NI-DAQ: `toneConfirmation`, as it
+   always was, read before anything moves.
+2. `board_clock_chain`, with confidence `nidaq_chain`: the row's `board_time_us`
+   through the link whose `bootId` equals its `board_boot_id` gives
+   `board_ni_seconds`, and `cameraNidaqAlignment.niToHost` of that gives
+   `event_perf_time`. `frame_id` and the other frame columns go by that time.
+3. `board_clock_affine`, with confidence `board_timestamp`: the board's TIME_SYNC
+   model.
+4. `host_receive_perf_time`, with confidence `host_timestamp`.
+
+`perf_time`, `offset_seconds`, `host_receive_*`, `board_time_us` and `board_aligned_*`
+are never overwritten, so the raw evidence stays beside the moved time. Which rows
+a session holds, and their order, go by the captured `perf_time`, so a row moved to
+just outside the boundary stays. `device.csv`, `io_digital.csv`, `pressure.csv` and
+`io_analog.h5` all work this way. `pressure.csv` has `event_perf_time` and
+`board_ni_seconds` and no method column: a filled `board_ni_seconds` says the sample
+is on the chain. Its `nidaq_sample_index` still names the NI sample of `perf_time`.
+
+The chain never extrapolates. A row keeps its tier unless all of these hold:
+
+- It has a board time. A pellet on firmware v2.3.0 sends no timing trailers, so
+  its rows and pressure samples have none, are left as they were, and are not
+  counted.
+- Its boot has a link: the timekeeper boot in use, or a board with a valid `toNi`.
+  One timekeeper boot is used, so after a mid-session timekeeper reset the rows of
+  the other boot keep their tier. A boot id two boards report has no link, since a
+  row names only its boot.
+- It is inside the evidence. For the timekeeper that is `timekeeper.toNi`'s span.
+  For a board it is the `toTimekeeper` span, the claps, cut to the board times the
+  timekeeper's span covers: a clap after the last barcode is evidence for the
+  board's link and none for the timekeeper's. `toNi`'s own table runs past both.
+
+Nothing moves when `status` is not `fitted`, when the session has no valid NI-to-host
+fit, or when any board's `toneCrossCheck.meetsTarget` is false. A `meetsTarget` of
+`null`, no tone judged, does not stop it, and `crossChecked` says so.
+
+`boardClockChain.applied` is `{applied, reason, rows, skippedNoLink,
+skippedOutsideSpan, crossChecked}`. `reason` says why nothing moved, and is empty
+when `applied` is true. `rows` is the `device.csv` rows moved; `skippedNoLink` and
+`skippedOutsideSpan` are its rows with a board time that stayed, for those two
+reasons. All three are 0 when nothing was applied, and none counts the IO or pressure
+streams, whose own `board_ni_seconds` columns show row by row what happened.
+`crossChecked` is true when at least one board's tones were judged and met the
+target; `enoughTonesForAcceptance` on that board says whether there were enough. The
+field is additive. `schemaVersion` is still 4 here: whether moved event times
+need schema 5 is an open decision (trial rebase, 2026-11-19).
 
 `status` is `fitted` when the timekeeper-to-NI link was made, and `unavailable`
 with a `reason` when it was not. It says nothing about a board: a board is usable
@@ -1315,8 +1369,15 @@ Finalization never fails because of the chain. If the chain raises, or its recor
 cannot be written as JSON (the writer rejects NaN and infinity and sorts keys),
 the single `boardClockChain` record is replaced by an `unavailable` record whose
 reason is `board clock chain failed: <exception>`; the exception is logged and
-the session is written as usual. Only synthetic captures have exercised the chain
-so far; end-to-end validation needs an IO module on the bus.
+the session is written as usual. If the chain's record cannot be turned into event
+times, no row moves and `applied.reason` is `board clock chain not applied:
+<exception>`. Only synthetic captures have exercised the chain so far; end-to-end
+validation needs an IO module on the bus.
+
+`events.board_time` fails a row on the chain's tier unless `board_ni_seconds` is
+finite, its confidence is `nidaq_chain`, it has a board time, and `event_perf_time`
+is within 1 us of `cameraNidaqAlignment.niToHost(board_ni_seconds)`. The rule fails
+those rows if `alignment.json` has no usable `niToHost`.
 
 `events.board_time` judges each board boot's rows in that boot's sequence order,
 not in `device.csv` order. Rows are in `perf_time` order, where an aligned

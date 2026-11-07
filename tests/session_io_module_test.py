@@ -33,6 +33,9 @@ from reachaq.device.device_interface import (
 )
 from reachaq.device.io_module_protocol import NUCLEO_H1_CHANNEL_MAP
 from reachaq.device.socketcan_jerrycan import JerryCANTimestampKind
+from board_clock_chain_synthetic import (
+    IO_BOOT, PELLET_BOOT, RATE, clock_rig, io_to_ni, linear_clock, pellet_to_io, synthetic_rig,
+)
 from reachaq.app.model import session_data_recorder as recorder_module
 from reachaq.app.model.io_analog_spool import IoAnalogSnapshot, IoAnalogSpool
 from reachaq.app.model.session_boundary import SessionBoundary
@@ -43,6 +46,8 @@ from reachaq.app.model.session_data_recorder import (
     _PRESSURE_FIELDS,
     _PressureRing,
 )
+from reachaq.latency import clocks
+from reachaq.session_validation import ValidationProfile, validate_session
 
 DIGITAL = SystemStatusMessageKind.IO_DIGITAL_STATE
 ANALOG = SystemStatusMessageKind.IO_ANALOG_BLOCK
@@ -303,7 +308,7 @@ def test_digital_csv_has_edges_and_restatements(tmp_path):
     assert rows[1]["alignment_confidence"] == "board_timestamp"
     for sampled in (rows[0], rows[2], rows[3]):
         assert not any(sampled[name] for name in IO_DIGITAL_HEADER[15:]), sampled
-    assert all(row["board_ni_seconds"] == "" for row in rows)  # the chain fills it, in a later task
+    assert all(row["board_ni_seconds"] == "" for row in rows)  # this session has no clock chain
 
 
 def test_digital_event_times_follow_the_receive_fallback(tmp_path):
@@ -481,10 +486,12 @@ def test_pellet_only_session_writes_no_io_files(tmp_path):
     assert not any("io_" in source.get("id", "") for source in result["enabledSources"])
     device_header, device_rows = _csv_rows(streams / "device.csv")
     pressure_header, pressure_rows = _csv_rows(streams / "pressure.csv")
-    assert device_header == DEVICE_HEADER
-    assert pressure_header == PRESSURE_HEADER
+    # Every column in the place it has always had, and the chain's one after them, blank with no chain.
+    assert device_header == [*DEVICE_HEADER, "board_ni_seconds"]
+    assert pressure_header == [*PRESSURE_HEADER, "board_ni_seconds"]
     assert [row["kind"] for row in device_rows] == ["TONE_STATUS"]
     assert len(pressure_rows) == 1
+    assert device_rows[0]["board_ni_seconds"] == "" and pressure_rows[0]["board_ni_seconds"] == ""
 
 
 # --- alignment.json --------------------------------------------------------------------------
@@ -1368,3 +1375,413 @@ def test_blocks_the_spool_gave_up_or_refused_warn_and_do_not_fail_the_source(tmp
     assert any("3 analog block(s)" in warning and "shape" in warning for warning in analog["warnings"])
     assert any("2 analog block(s)" in warning and "disk" in warning for warning in analog["warnings"])
     assert result["sessionComplete"] is True
+
+
+# --- the clock chain as an event-time tier ---------------------------------------------------
+
+#: The synthetic rigs' host clock reads NI seconds plus 1000, and these sessions run from NI second 0.
+CHAIN_START, CHAIN_WALL, CHAIN_END = 1000.0, 2000.0, 1042.0
+#: A second on the pellet's clock and on the timekeeper's that the synthetic rig's links both cover.
+PELLET_SECOND, IO_SECOND = 20.0, 25.0
+
+
+def _chain_chunks(channels, names=("barcode", "tone1"), block=100):
+    """The capture as the recorder holds it, one stamped copy per `block` samples, so its NI-to-host fit is valid."""
+    samples = len(channels[names[0]])
+    indices = np.arange(samples, dtype=np.int64)
+    values = np.vstack([channels[name] for name in names]).astype(np.float32)
+    chunks = []
+    for start in range(0, samples, block):
+        stop = min(start + block, samples)
+        stamp = CHAIN_START + (start - 1) / RATE + 0.0003
+        chunks.append((
+            indices[start:stop], CHAIN_START + indices[start:stop] / RATE, CHAIN_WALL + indices[start:stop] / RATE,
+            values[:, start:stop], tuple(names), RATE, 1, 0, 0, stamp, CHAIN_START + stamp, float("nan"),
+        ))
+    return tuple(chunks)
+
+
+def _timed_row(kind, boot, sequence, board_us, receive_perf, *, aligned=None):
+    """A device row of `boot` received at `receive_perf`, placed by TIME_SYNC at `aligned` if it gives one."""
+    event = receive_perf if aligned is None else aligned
+    return (
+        event, event + 1000.0, "inbound", kind, "", "", None, None, "{}",
+        receive_perf, receive_perf + 1000.0, None, boot, sequence, board_us, "physical_start", aligned,
+        None if aligned is None else "model-1", None if aligned is None else 0.001, "{}", event,
+        "host_receive_perf_time" if aligned is None else "board_clock_affine",
+        "host_timestamp" if aligned is None else "board_timestamp",
+    )
+
+
+def _frames_around(host_perf, *, spacing=0.001, each_side=50):
+    """A frame ledger of frames 100 on, `spacing` apart, around `host_perf` on the session's perf clock."""
+    first = host_perf - each_side * spacing
+    return "frame_id,frame_when,frame_present_primary,frame_present_secondary,utc_when\n" + "".join(
+        f"{100 + n},{n},1,1,{first + n * spacing + CHAIN_WALL - CHAIN_START:.6f}\n" for n in range(2 * each_side)
+    )
+
+
+def _chain_session(tmp_path, session, rows, channels, *, frames=None, end=CHAIN_END, block=100, **writer_kwargs):
+    """The real writer over a capture the chain can fit. Returns (its result, the session directory)."""
+    project = _project(tmp_path, session)
+    session_dir = Path(project.get_session_path().location)
+    if frames is not None:
+        session_dir.mkdir(parents=True, exist_ok=True)
+        Path(project.get_frame_timing_path()).write_text(frames, encoding="utf-8")
+        writer_kwargs["boundary"] = SessionBoundary(
+            session_id=project.short_id, primary_camera="left", primary_frame_id=100,
+            start_perf_time=CHAIN_START, start_wall_time=CHAIN_WALL, camera_when=1.0)
+    result = SessionDataRecorder._write_session(
+        project, CHAIN_START, CHAIN_WALL, end, rows, (), (), _chain_chunks(channels, block=block), **writer_kwargs)
+    return result, session_dir
+
+
+def _chain_truth(session_dir, *, boot):
+    """(toNi, niToHost) as the session recorded them, for mapping a board second by hand."""
+    alignment = _alignment(session_dir)
+    chain = alignment["boardClockChain"]
+    links = {board["bootId"]: board["toNi"] for board in chain["boards"]}
+    links[chain["timekeeper"]["bootId"]] = chain["timekeeper"]["toNi"]
+    return (clocks.fit_from_record(links[boot]),
+            clocks.fit_from_record(alignment["cameraNidaqAlignment"]["niToHost"]))
+
+
+def _is_sorted(values):
+    return all(earlier <= later for earlier, later in zip(values, values[1:]))
+
+
+def test_device_row_moves_to_chain_tier_and_keeps_raw_columns(tmp_path):
+    rows, channels, _ = synthetic_rig()
+    true_ni = io_to_ni(pellet_to_io(PELLET_SECOND))
+    # TIME_SYNC reads 3 ms late here, which on frames 1 ms apart is another frame.
+    aligned, receive = 1000.0 + true_ni + 0.003, 1000.0 + true_ni + 0.005
+    event = _timed_row("PELLET_SENT", PELLET_BOOT, 7000, int(PELLET_SECOND * 1e6), receive, aligned=aligned)
+
+    result, session_dir = _chain_session(
+        tmp_path, 70, (*rows, event), channels, frames=_frames_around(1000.0 + true_ni))
+
+    assert result["boardClockChain"]["applied"]["applied"] is True, result["boardClockChain"]["applied"]
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    row = next(item for item in device_rows if item["kind"] == "PELLET_SENT")
+    to_ni, ni_to_host = _chain_truth(session_dir, boot=PELLET_BOOT)
+    ni_seconds = float(to_ni.map(PELLET_SECOND))
+    event_perf = float(ni_to_host.map(ni_seconds))
+    assert ni_seconds == pytest.approx(true_ni, abs=150e-6)
+    assert float(row["board_ni_seconds"]) == pytest.approx(ni_seconds, abs=1e-9)
+    assert float(row["event_perf_time"]) == pytest.approx(event_perf, abs=1e-9)
+    assert row["event_timestamp_method"] == "board_clock_chain"
+    assert row["event_timing_confidence"] == "nidaq_chain"
+    # What was captured stays in its own columns.
+    assert float(row["perf_time"]) == aligned
+    assert float(row["board_aligned_perf_time"]) == aligned
+    assert float(row["host_receive_perf_time"]) == receive
+    assert row["board_time_us"] == "20000000"
+    assert row["board_boot_id"] == str(PELLET_BOOT)
+    assert row["board_clock_model_id"] == "model-1"
+    # The frame is the one the chain time falls before, not the one TIME_SYNC's did.
+    ledger = _frames_around(1000.0 + true_ni).splitlines()[1:]
+    frame_perf = {int(line.split(",")[0]): float(line.split(",")[4]) - CHAIN_WALL + CHAIN_START for line in ledger}
+    expected = min(frame_id for frame_id, perf in frame_perf.items() if perf >= event_perf)
+    assert int(row["frame_id"]) == expected
+    assert expected != min(frame_id for frame_id, perf in frame_perf.items() if perf >= aligned)
+    assert float(row["event_to_frame_start_seconds"]) == pytest.approx(frame_perf[expected] - event_perf, abs=1e-6)
+    assert row["alignment_method"].startswith("board_clock_chain_via_")
+    assert row["alignment_confidence"] == "nidaq_chain"
+    # The file is still in perf_time order.
+    assert _is_sorted([float(item["perf_time"]) for item in device_rows])
+
+
+def test_the_alignment_says_what_the_tier_did(tmp_path):
+    rows, channels, _ = synthetic_rig()
+
+    result, session_dir = _chain_session(tmp_path, 71, rows, channels)
+
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    applied = _alignment(session_dir)["boardClockChain"]["applied"]
+    moved = [row for row in device_rows if row["event_timestamp_method"] == "board_clock_chain"]
+    left = [row for row in device_rows if row["event_timestamp_method"] != "board_clock_chain"]
+    assert all(row["board_ni_seconds"] for row in moved) and not any(row["board_ni_seconds"] for row in left)
+    assert applied == {
+        "applied": True, "reason": "", "rows": len(moved), "skippedNoLink": 0,
+        # The rig's last clap, the timekeeper's and the pellet's, follows its last barcode.
+        "skippedOutsideSpan": len(left), "crossChecked": True,
+    }
+    assert moved and left
+    assert result["boardClockChain"]["applied"] == applied
+    assert _alignment(session_dir)["schemaVersion"] == 3
+
+
+def test_row_of_the_other_timekeeper_boot_keeps_its_tier(tmp_path):
+    io_clock, pellet_clock = linear_clock(20.0, 0.99998), linear_clock(500.0, 0.99999)
+    rows, channels, _ = clock_rig(
+        io_eras=[(0xA, io_clock, 1, 100, 10.0), (0xB, linear_clock(-110.0, 1.00003), 1, 30, 113.0)],
+        pellet_eras=[(PELLET_BOOT, pellet_clock, -20.0, 400.0)],
+        ni_seconds=150.0, tones=[(60.30043, 5000), (130.30071, 5000)],
+    )
+    other = _timed_row("IO_PULSE_STATUS", 0xB, 7000, 7_000_000, 1120.005, aligned=1120.003)
+
+    result, session_dir = _chain_session(tmp_path, 72, (*rows, other), channels, end=1150.0, block=1000)
+
+    chain = result["boardClockChain"]
+    assert chain["timekeeper"]["bootId"] == 0xA
+    assert [boot["bootId"] for boot in chain["ignoredTimekeeperBoots"]] == [0xB]
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    row = next(item for item in device_rows if item["kind"] == "IO_PULSE_STATUS")
+    assert row["event_timestamp_method"] == "board_clock_affine"
+    assert row["event_timing_confidence"] == "board_timestamp"
+    assert float(row["event_perf_time"]) == 1120.003
+    assert row["board_ni_seconds"] == ""
+    # Boot B's 30 barcodes and 30 of its own claps, and this row: none has a link, and each is counted.
+    other_boot = [item for item in device_rows if item["board_boot_id"] == str(0xB)]
+    assert len(other_boot) == 61
+    assert not any(item["board_ni_seconds"] for item in other_boot)
+    assert chain["applied"]["skippedNoLink"] == 61
+
+
+def test_tone_confirmation_is_read_before_the_tier_applies(tmp_path, monkeypatch):
+    rows, channels, _ = synthetic_rig()
+    seen = []
+    real = SessionDataRecorder._correlate_tone_confirmations
+
+    def spy(device_rows, *args, **kwargs):
+        seen.append(device_rows)
+        return real(device_rows, *args, **kwargs)
+
+    monkeypatch.setattr(SessionDataRecorder, "_correlate_tone_confirmations", staticmethod(spy))
+
+    with_tier, _ = _chain_session(tmp_path, 73, rows, channels)
+
+    assert with_tier["boardClockChain"]["applied"]["rows"] > 0
+    assert seen[0] and all(row[21] == "host_receive_perf_time" for row in seen[0])
+    monkeypatch.setattr(recorder_module.board_clock_chain, "event_mapper", lambda *_args: None)
+    without_tier, _ = _chain_session(tmp_path, 74, rows, channels)
+    assert without_tier["boardClockChain"]["applied"]["applied"] is False
+    assert with_tier["toneConfirmation"] == without_tier["toneConfirmation"]
+
+
+def test_pressure_and_io_streams_get_ni_seconds(tmp_path):
+    rows, channels, _ = synthetic_rig()
+    pellet_ni, io_ni = io_to_ni(pellet_to_io(PELLET_SECOND)), io_to_ni(IO_SECOND)
+    pellet_perf, io_perf = 1000.0 + pellet_ni + 0.003, 1000.0 + io_ni + 0.003    # TIME_SYNC is 3 ms late
+    pressure = _PressureRing(8)
+    pressure.append((pellet_perf, pellet_perf + 1000.0, 0, 2048, pellet_perf, pellet_perf, 1,
+                     int(PELLET_SECOND * 1e6), PELLET_BOOT))
+    pressure.append((pellet_perf + 1.0, pellet_perf + 1001.0, 0, 2048, pellet_perf + 1.0, pellet_perf + 1.0, -1, -1, -1))
+    observed, sampled = _BOARD_TIMESTAMP_KINDS.index("observed"), _BOARD_TIMESTAMP_KINDS.index("sampled")
+    digital = _PressureRing(8, fields=_IO_DIGITAL_FIELDS)
+    digital.append((io_perf, io_perf + 1000.0, 8, 1, observed, 0, io_perf, io_perf, IO_BOOT, 1, int(IO_SECOND * 1e6)))
+    digital.append((io_perf + 0.5, io_perf + 1000.5, 8, 1, sampled, 0, io_perf + 0.5, io_perf + 0.5, 0xBAD, 1, 1_000))
+    digital.append((io_perf + 0.6, io_perf + 1000.6, 8, 1, sampled, 0, io_perf + 0.6, -1.0, -1, -1, -1))
+    spool = IoAnalogSpool(tmp_path / "capture.h5")
+    block = _io_block(io_perf, boot=IO_BOOT, sequence=int(IO_SECOND * 1e6) // 2_000)
+    spool.append(block, io_perf + RECEIVE_LAG)
+    far = _io_block(io_perf + 0.5, boot=0xBAD, sequence=1)
+    spool.append(far, io_perf + 0.5 + RECEIVE_LAG)
+
+    _, session_dir = _chain_session(
+        tmp_path, 75, rows, channels, frames=_frames_around(1000.0 + io_ni),
+        pressure_columns=pressure.snapshot(), io_digital_columns=digital.snapshot(),
+        io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record(), io_analog_snapshot=spool.close())
+
+    streams = session_dir / "streams"
+    pellet_to_ni, ni_to_host = _chain_truth(session_dir, boot=PELLET_BOOT)
+    io_to_ni_link, _ = _chain_truth(session_dir, boot=IO_BOOT)
+    pellet_mapped = float(pellet_to_ni.map(PELLET_SECOND))
+    io_mapped = float(io_to_ni_link.map(IO_SECOND))
+    io_event = float(ni_to_host.map(io_mapped))
+
+    _, pressure_rows = _csv_rows(streams / "pressure.csv")
+    assert float(pressure_rows[0]["board_ni_seconds"]) == pytest.approx(pellet_mapped, abs=1e-9)
+    assert float(pressure_rows[0]["event_perf_time"]) == pytest.approx(float(ni_to_host.map(pellet_mapped)), abs=1e-9)
+    assert float(pressure_rows[0]["event_offset_seconds"]) == pytest.approx(
+        float(ni_to_host.map(pellet_mapped)) - CHAIN_START, abs=1e-9)
+    assert float(pressure_rows[0]["perf_time"]) == pellet_perf
+    assert float(pressure_rows[0]["board_aligned_perf_time"]) == pellet_perf
+    # No trailer, no board time: as it was.
+    assert pressure_rows[1]["board_ni_seconds"] == ""
+    assert float(pressure_rows[1]["event_perf_time"]) == pellet_perf + 1.0
+
+    header, digital_rows = _csv_rows(streams / "io_digital.csv")
+    assert header == IO_DIGITAL_HEADER
+    edge, other, no_trailer = digital_rows
+    assert float(edge["board_ni_seconds"]) == pytest.approx(io_mapped, abs=1e-9)
+    assert float(edge["event_perf_time"]) == pytest.approx(io_event, abs=1e-9)
+    assert edge["event_timestamp_method"] == "board_clock_chain"
+    assert edge["alignment_confidence"] == "nidaq_chain"
+    assert float(edge["perf_time"]) == io_perf
+    assert float(edge["board_aligned_perf_time"]) == io_perf
+    assert float(edge["event_to_frame_start_seconds"]) >= 0
+    assert float(edge["frame_start_perf_time"]) - io_event < 0.001    # the frame after the chain time, not TIME_SYNC's
+    assert other["board_ni_seconds"] == "" and other["event_timestamp_method"] == "board_clock_affine"
+    assert no_trailer["board_ni_seconds"] == "" and no_trailer["event_timestamp_method"] == "host_receive_perf_time"
+
+    with _analog_h5(session_dir) as published:
+        group = published["board_8/instance_0"]
+        assert group["board_ni_seconds"][0] == pytest.approx(io_mapped, abs=1e-9)
+        assert group["event_perf_time"][0] == pytest.approx(io_event, abs=1e-9)
+        assert group["host_perf_time"][0] == pytest.approx(io_perf + RECEIVE_LAG)
+        assert np.isnan(group["board_ni_seconds"][1])
+        assert group["event_perf_time"][1] == pytest.approx(io_perf + 0.5, abs=1e-9)
+
+
+def test_the_session_window_is_the_captured_times_not_the_chains(tmp_path):
+    # Each of these was captured just inside the window and the chain puts it just before the start. They stay:
+    # moving a time must not lose a row. The window is a statement about what was captured.
+    rows, channels, _ = synthetic_rig()
+    start = 1000.0 + io_to_ni(IO_SECOND) + 0.003
+    event = _timed_row("IO_PULSE_STATUS", IO_BOOT, 7000, int(IO_SECOND * 1e6), start + 0.002, aligned=start)
+    digital = _PressureRing(4, fields=_IO_DIGITAL_FIELDS)
+    digital.append((start, start + 1000.0, 8, 1, 1, 0, start, start, IO_BOOT, 1, int(IO_SECOND * 1e6)))
+    spool = IoAnalogSpool(tmp_path / "capture.h5")
+    spool.append(_io_block(start, boot=IO_BOOT, sequence=int(IO_SECOND * 1e6) // 2_000), start + RECEIVE_LAG)
+    project = _project(tmp_path, 76)
+
+    SessionDataRecorder._write_session(
+        project, start, start + 1000.0, CHAIN_END, (*rows, event), (), (), _chain_chunks(channels),
+        io_digital_columns=digital.snapshot(), io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record(),
+        io_analog_snapshot=spool.close())
+
+    session_dir = Path(project.get_session_path().location)
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    row = next(item for item in device_rows if item["kind"] == "IO_PULSE_STATUS")
+    assert float(row["perf_time"]) == start and float(row["event_perf_time"]) < start
+    _, digital_rows = _csv_rows(session_dir / "streams" / "io_digital.csv")
+    assert float(digital_rows[0]["event_perf_time"]) < start
+    with _analog_h5(session_dir) as published:
+        assert published["board_8/instance_0/event_perf_time"][0] < start
+
+
+def test_v2_3_0_pellet_rows_with_no_trailer_are_untouched(tmp_path):
+    rows, channels, _ = synthetic_rig()
+    # The pellet sends no trailers, so it has no board time and reports no clap: only the timekeeper has rows that map.
+    timekeeper_rows = tuple(row for row in rows if row[12] == IO_BOOT)
+    pellet_row = SessionDataRecorder._normalize_device_row(
+        (1020.0, 2020.0, "inbound", "PELLET_SENT", "", "", None, None, "{}"))
+    pressure = _PressureRing(4)
+    pressure.append((1020.0, 2020.0, 0, 2048, 1020.0, 1020.0, -1, -1, -1))
+
+    result, session_dir = _chain_session(
+        tmp_path, 77, (*timekeeper_rows, pellet_row), channels, pressure_columns=pressure.snapshot())
+
+    applied = result["boardClockChain"]["applied"]
+    assert result["boardClockChain"]["boards"] == []
+    assert applied["applied"] is True and applied["crossChecked"] is False
+    assert applied["rows"] > 0 and applied["skippedNoLink"] == 0
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    row = next(item for item in device_rows if item["kind"] == "PELLET_SENT")
+    assert row["board_ni_seconds"] == ""
+    assert float(row["event_perf_time"]) == 1020.0
+    assert row["event_timestamp_method"] == "host_receive_perf_time"
+    assert row["event_timing_confidence"] == "host_timestamp"
+    _, pressure_rows = _csv_rows(session_dir / "streams" / "pressure.csv")
+    assert pressure_rows[0]["board_ni_seconds"] == "" and float(pressure_rows[0]["event_perf_time"]) == 1020.0
+
+
+def test_a_session_with_no_chain_writes_empty_ni_seconds_and_says_why(tmp_path):
+    def post(recorder):
+        _post_digital(recorder, _digital(1, 10.2), 10.2)
+        _post_analog(recorder, _io_block(10.3, sequence=1), 10.3)
+        recorder._on_device_message(
+            SystemStatusMessageKind.PRESSURE_READING,
+            SimpleNamespace(instance=0, pressure=2048, board_boot_id=7, board_sequence=2, board_time_us=2_000,
+                            board_aligned_perf_time=10.4, event_perf_time=10.4),
+            10.4, 100.4)
+        recorder._on_device_message(
+            SystemStatusMessageKind.IO_PULSE_STATUS,
+            SimpleNamespace(board_boot_id=7, board_sequence=3, board_time_us=3_000, board_aligned_perf_time=10.5,
+                            event_perf_time=10.5, timestamp_method="board_clock_affine",
+                            timing_confidence="board_timestamp"),
+            10.5, 100.5)
+
+    result, session_dir = _record(tmp_path, 78, post, recorder_kwargs=_io_hardware())
+
+    streams = session_dir / "streams"
+    _, device_rows = _csv_rows(streams / "device.csv")
+    assert device_rows[0]["board_ni_seconds"] == ""
+    assert device_rows[0]["event_timestamp_method"] == "board_clock_affine"
+    assert float(device_rows[0]["event_perf_time"]) == pytest.approx(10.5)
+    assert _csv_rows(streams / "pressure.csv")[1][0]["board_ni_seconds"] == ""
+    digital = _csv_rows(streams / "io_digital.csv")[1][0]
+    assert digital["board_ni_seconds"] == "" and digital["event_timestamp_method"] == "board_clock_affine"
+    with _analog_h5(session_dir) as published:
+        assert np.isnan(published["board_8/instance_0/board_ni_seconds"][:]).all()
+    applied = _alignment(session_dir)["boardClockChain"]["applied"]
+    assert applied["applied"] is False and "no SYNC_BARCODE reports" in applied["reason"]
+    assert (applied["rows"], applied["skippedNoLink"], applied["skippedOutsideSpan"], applied["crossChecked"]) == (
+        0, 0, 0, False)
+    assert result["boardClockChain"]["applied"] == applied
+
+
+def test_failed_tones_leave_every_row_where_it_was_and_say_why(tmp_path):
+    rows, channels, _ = synthetic_rig()
+    channels["tone1"][:] = 0.0
+
+    result, session_dir = _chain_session(tmp_path, 79, rows, channels)
+
+    assert result["boardClockChain"]["status"] == "fitted"
+    applied = result["boardClockChain"]["applied"]
+    assert applied["applied"] is False and "tone cross-check failed" in applied["reason"]
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    assert not any(row["event_timestamp_method"] == "board_clock_chain" for row in device_rows)
+    assert not any(row["board_ni_seconds"] for row in device_rows)
+
+
+def test_a_mapper_that_raises_costs_the_session_only_the_tier(tmp_path, monkeypatch):
+    def explode(*_args):
+        raise ValueError("synthetic mapper failure")
+
+    monkeypatch.setattr(recorder_module.board_clock_chain, "event_mapper", explode)
+    rows, channels, _ = synthetic_rig()
+
+    result, session_dir = _chain_session(tmp_path, 80, rows, channels)
+
+    applied = _alignment(session_dir)["boardClockChain"]["applied"]
+    assert applied["applied"] is False and "ValueError: synthetic mapper failure" in applied["reason"]
+    assert result["boardClockChain"]["status"] == "fitted"
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    assert not any(row["board_ni_seconds"] for row in device_rows)
+
+
+def test_the_pressure_ring_keeps_the_board_boot():
+    recorder = _recorder()
+    try:
+        for boot in (0xB007, None):
+            recorder._on_device_message(
+                SystemStatusMessageKind.PRESSURE_READING,
+                SimpleNamespace(instance=0, pressure=1, board_boot_id=boot, event_perf_time=10.0), 10.0, 100.0)
+        assert recorder._pressure.snapshot()["board_boot_id"].tolist() == [0xB007, -1]
+    finally:
+        recorder.close()
+
+
+def test_with_no_mapper_the_device_rows_are_the_same_rows():
+    row = _timed_row("PELLET_SENT", PELLET_BOOT, 1, 2_000_000, 1020.0, aligned=1019.9)
+
+    rows, ni_seconds = SessionDataRecorder._apply_chain_tier((row,), None)
+
+    assert rows == (row,) and ni_seconds == [None]
+
+
+def test_the_chain_does_not_write_to_the_columns_it_is_given():
+    # A finalization that failed is retried from the same snapshot, which must still be as captured.
+    mapper = SimpleNamespace(ni_seconds_array=lambda boots, board_us: np.array([5.0]),
+                             perf_times=lambda ni_seconds: ni_seconds + 1000.0)
+    captured = {"event_perf_time": np.array([1.0]), "board_boot_id": np.array([7]), "board_time_us": np.array([9])}
+
+    moved = SessionDataRecorder._with_chain_times(captured, mapper)
+
+    assert moved["event_perf_time"].tolist() == [1005.0] and moved["board_ni_seconds"].tolist() == [5.0]
+    assert captured["event_perf_time"].tolist() == [1.0] and "board_ni_seconds" not in captured
+
+
+def test_a_recorded_chain_session_passes_the_board_time_rule(tmp_path):
+    # The recorder and the validator must agree on what a chain row is.
+    rows, channels, _ = synthetic_rig(tone_pellet_times=(15.25,))
+
+    result, session_dir = _chain_session(tmp_path, 81, rows, channels)
+
+    assert result["boardClockChain"]["applied"]["rows"] > 0
+    report = validate_session(session_dir, profile=ValidationProfile.FAST)
+    rule = next(item for item in report.results if item.rule_id == "events.board_time")
+    assert rule.status.value == "pass", rule.message
+    assert rule.observed["chain_rows"] == result["boardClockChain"]["applied"]["rows"]

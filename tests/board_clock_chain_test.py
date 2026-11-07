@@ -1,3 +1,4 @@
+import copy
 import json
 import math
 import tracemalloc
@@ -879,3 +880,186 @@ def test_a_line_with_no_frames_names_no_timekeeper_either():
     assert record["ignoredTimekeeperBoots"] == [
         {"address": IO_ADDRESS, "bootId": IO_BOOT, "reports": 19, "framesPaired": 0},
     ]
+
+
+# -- The chain as an event-time tier: event_mapper --------------------------------------------------
+
+#: An edge is seen at the next sample, so a link reads half a sample late on average: 5 us at this rate.
+MAPPER_RATE = 100_000.0
+
+
+def _mapper_rig(tones=((15.25, 5000), (21.75, 5000))):
+    """40 s on IO_CLOCK and PELLET_CLOCK: barcodes from 1 s to 38 s, each clap 0.2 s after its barcode."""
+    return clock_rig(
+        io_eras=[(IO_BOOT, IO_CLOCK, 1, 38, 1.0)],
+        pellet_eras=[(PELLET_BOOT, PELLET_CLOCK, -20.0, 100.0)],
+        ni_seconds=40.0, tones=list(tones), rate=MAPPER_RATE,
+    )
+
+
+def _mapper_record(tones=((15.25, 5000), (21.75, 5000))):
+    rows, channels, indices = _mapper_rig(tones)
+    return _chain(rows, channels, indices, rate=MAPPER_RATE)
+
+
+def _us(board_seconds):
+    return int(round(board_seconds * 1e6))
+
+
+def test_mapper_covers_the_timekeeper_and_clapping_boards():
+    mapper = chain.event_mapper(_mapper_record(), NI_TO_HOST)
+
+    for boot, clock in ((IO_BOOT, IO_CLOCK), (PELLET_BOOT, PELLET_CLOCK)):
+        for true_s in (1.5, 20.0, 37.5):
+            ni_seconds = mapper.ni_seconds(boot, _us(clock(true_s)))
+            assert ni_seconds == pytest.approx(true_s, abs=10e-6)
+            assert mapper.perf_time(ni_seconds) == pytest.approx(1000.0 + ni_seconds, abs=1e-9)
+
+
+def test_mapper_refuses_rows_outside_the_evidence_span():
+    record = _mapper_record()
+    mapper = chain.event_mapper(record, NI_TO_HOST)
+    (board,) = record["boards"]
+    first_clap = board["toTimekeeper"]["x_min"]
+    # The board's toNi table runs back to the first barcode, 0.2 s before its first clap: no evidence for this board.
+    assert board["toNi"]["x_min"] < first_clap - 0.1
+    assert mapper.ni_seconds(PELLET_BOOT, _us(board["toNi"]["x_min"]) + 1) is None
+    assert mapper.ni_seconds(PELLET_BOOT, _us(first_clap) - 1) is None
+    assert mapper.ni_seconds(PELLET_BOOT, _us(first_clap) + 1) is not None
+    # The timekeeper's span is its own link's.
+    to_ni = record["timekeeper"]["toNi"]
+    assert mapper.ni_seconds(IO_BOOT, _us(to_ni["x_min"]) - 1) is None
+    assert mapper.ni_seconds(IO_BOOT, _us(to_ni["x_min"]) + 1) is not None
+    assert mapper.ni_seconds(IO_BOOT, _us(to_ni["x_max"]) - 1) is not None
+    assert mapper.ni_seconds(IO_BOOT, _us(to_ni["x_max"]) + 2) is None
+
+
+def test_mapper_refuses_a_board_row_past_the_last_barcode_though_claps_cover_it():
+    # The last clap follows the last barcode by 0.2 s. A row in between has clap evidence, and reaches NI time
+    # only by carrying the timekeeper's link past its last barcode edge: that is extrapolation too.
+    record = _mapper_record()
+    mapper = chain.event_mapper(record, NI_TO_HOST)
+    (board,) = record["boards"]
+    to_timekeeper = clocks.fit_from_record(board["toTimekeeper"])
+    last_edge = float(to_timekeeper.inverse(record["timekeeper"]["toNi"]["x_max"]))
+    assert last_edge < to_timekeeper.x_max - 0.1
+
+    assert mapper.ni_seconds(PELLET_BOOT, _us(last_edge) - 2) is not None
+    assert mapper.ni_seconds(PELLET_BOOT, _us(last_edge) + 2) is None
+    assert mapper.ni_seconds(PELLET_BOOT, _us(to_timekeeper.x_max)) is None
+
+
+def test_mapper_refuses_an_unknown_boot():
+    mapper = chain.event_mapper(_mapper_record(), NI_TO_HOST)
+
+    assert mapper.ni_seconds(0xDEAD, _us(PELLET_CLOCK(20.0))) is None
+    assert not mapper.has_boot(0xDEAD)
+    assert mapper.has_boot(PELLET_BOOT) and mapper.has_boot(IO_BOOT)
+
+
+def test_mapper_arrays_give_the_single_lookups_and_nan_where_there_is_none():
+    mapper = chain.event_mapper(_mapper_record(), NI_TO_HOST)
+    boots = [IO_BOOT, PELLET_BOOT, 0xDEAD, -1, PELLET_BOOT]
+    board_us = [_us(IO_CLOCK(20.0)), _us(PELLET_CLOCK(20.0)), _us(PELLET_CLOCK(20.0)), -1, _us(PELLET_CLOCK(0.5))]
+
+    found = mapper.ni_seconds_array(np.array(boots, dtype=np.int64), np.array(board_us, dtype=np.int64))
+
+    assert found[0] == mapper.ni_seconds(IO_BOOT, board_us[0])
+    assert found[1] == mapper.ni_seconds(PELLET_BOOT, board_us[1])
+    assert np.isnan(found[2:]).all()
+    assert mapper.perf_times(found[:2]).tolist() == [mapper.perf_time(found[0]), mapper.perf_time(found[1])]
+
+
+def test_no_mapper_when_chain_not_fitted_or_ni_fit_invalid():
+    record = _mapper_record()
+    assert chain.mapper_refusal(record, NI_TO_HOST) == ""
+
+    not_fitted = chain.unavailable("no timekeeper today")
+    assert chain.event_mapper(not_fitted, NI_TO_HOST) is None
+    assert "no timekeeper today" in chain.mapper_refusal(not_fitted, NI_TO_HOST)
+
+    invalid = clocks.invalid_piecewise_fit("NI sample rate unknown")
+    assert chain.event_mapper(record, invalid) is None
+    assert "NI sample rate unknown" in chain.mapper_refusal(record, invalid)
+    assert chain.event_mapper(record, None) is None
+    assert "NI-to-host" in chain.mapper_refusal(record, None)
+
+
+def test_no_mapper_when_the_timekeepers_link_cannot_be_read_back():
+    record = _mapper_record()
+    record["timekeeper"]["toNi"]["knots"][1] = record["timekeeper"]["toNi"]["knots"][0]
+
+    assert chain.event_mapper(record, NI_TO_HOST) is None
+    assert "timekeeper" in chain.mapper_refusal(record, NI_TO_HOST)
+
+
+def test_no_mapper_when_any_tone_cross_check_failed():
+    rows, channels, indices = _mapper_rig()
+    channels["tone1"][:] = 0.0  # the tones never reached the NI-DAQ
+    record = _chain(rows, channels, indices, rate=MAPPER_RATE)
+    assert record["boards"][0]["toneCrossCheck"]["meetsTarget"] is False
+
+    assert chain.event_mapper(record, NI_TO_HOST) is None
+    reason = chain.mapper_refusal(record, NI_TO_HOST)
+    assert "tone cross-check failed" in reason and f"{PELLET_BOOT:#x}" in reason
+
+
+def test_one_boards_failed_tones_refuse_the_whole_chain():
+    record = _mapper_record()
+    assert record["boards"][0]["toneCrossCheck"]["meetsTarget"] is True
+    other = copy.deepcopy(record["boards"][0])
+    other.update(address=9, bootId=0x99)
+    other["toneCrossCheck"]["meetsTarget"] = False
+    record["boards"].append(other)
+
+    assert chain.event_mapper(record, NI_TO_HOST) is None
+    assert "0x99" in chain.mapper_refusal(record, NI_TO_HOST)
+
+
+def test_mapper_applies_without_tones_and_says_so():
+    record = _mapper_record(tones=())
+    assert record["boards"][0]["toneCrossCheck"]["meetsTarget"] is None
+
+    mapper = chain.event_mapper(record, NI_TO_HOST)
+
+    assert mapper is not None
+    assert mapper.ni_seconds(PELLET_BOOT, _us(PELLET_CLOCK(20.0))) is not None
+    assert mapper.as_summary() == {
+        "applied": True, "reason": "", "rows": 0, "skippedNoLink": 0, "skippedOutsideSpan": 0, "crossChecked": False,
+    }
+
+
+def test_mapper_says_when_tones_met_the_target():
+    assert chain.event_mapper(_mapper_record(), NI_TO_HOST).as_summary()["crossChecked"] is True
+
+
+def test_a_board_with_no_valid_link_has_no_mapping_and_spoils_nothing():
+    record = _mapper_record(tones=())
+    record["boards"][0]["toNi"] = clocks.invalid_piecewise_line_fit("board to timekeeper: too few claps").as_record()
+
+    mapper = chain.event_mapper(record, NI_TO_HOST)
+
+    assert not mapper.has_boot(PELLET_BOOT)
+    assert mapper.ni_seconds(IO_BOOT, _us(IO_CLOCK(20.0))) is not None
+
+
+def test_a_boot_two_boards_report_is_not_mapped():
+    # A row names only its boot, so which board's clock it is on could not be told.
+    record = _mapper_record(tones=())
+    other = copy.deepcopy(record["boards"][0])
+    other["address"] = 9
+    record["boards"].append(other)
+
+    mapper = chain.event_mapper(record, NI_TO_HOST)
+
+    assert not mapper.has_boot(PELLET_BOOT)
+    assert mapper.has_boot(IO_BOOT)
+
+
+def test_the_mapper_leaves_the_record_as_it_was():
+    record = _mapper_record()
+    before = json.dumps(record, sort_keys=True)
+
+    chain.event_mapper(record, NI_TO_HOST)
+
+    assert json.dumps(record, sort_keys=True) == before

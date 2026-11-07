@@ -1433,6 +1433,114 @@ def test_no_or_unreadable_session_gap_total_adds_no_warning(tmp_path, gaps):
     assert result.status.value == "pass", result.message
 
 
+# --------------------------------------- rows on the clock chain tier (events.board_time)
+
+_CHAIN_COLUMNS = (*_BOARD_COLUMNS, "board_ni_seconds")
+#: Host seconds read NI seconds plus 1000.
+_CHAIN_ALIGNMENT = {"cameraNidaqAlignment": {"niToHost": {
+    "valid": True, "method": "piecewise_envelope", "residual_rms": 0.0, "points": 1000, "knotCount": 2,
+    "knots": [0.0, 1e6], "knotHost": [1000.0, 1000.0 + 1e6],
+}}}
+
+
+def _chain_row(ni_seconds=20.0, *, event_perf=None, aligned=1020.003, confidence="nidaq_chain", envelope=(7, 1, 1000)):
+    """A row the chain moved: its event time is niToHost(ni_seconds), and TIME_SYNC read 3 ms later."""
+    event_perf = 1000.0 + float(ni_seconds) if event_perf is None else event_perf
+    timed = aligned != ""
+    return (
+        1020.003, 1020.005, *envelope, "physical_start", aligned, "m1" if timed else "", 0.001 if timed else "",
+        0.002 if timed else "", event_perf, "board_clock_chain", confidence, ni_seconds,
+    )
+
+
+def test_validator_checks_chain_rows_against_ni_to_host(tmp_path):
+    result = _board_time_result(tmp_path, (_chain_row(),), columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "pass", result.message
+    assert result.observed["chain_rows"] == 1
+
+
+def test_a_chain_row_within_a_microsecond_of_ni_to_host_passes(tmp_path):
+    rows = (_chain_row(event_perf=1020.0000009),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "pass", result.message
+
+
+def test_a_chain_row_off_ni_to_host_fails_and_names_the_row(tmp_path):
+    rows = (_chain_row(), _chain_row(event_perf=1020.000002, envelope=(7, 2, 2000)))
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail"
+    assert "row 3: chain event time" in result.message
+    assert "row 2" not in result.message
+
+
+def test_a_chain_row_with_no_time_sync_model_is_still_checked(tmp_path):
+    # With no aligned time the rest of the row's clock checks are skipped; this one is not.
+    good = _board_time_result(
+        tmp_path / "good", (_chain_row(aligned=""),), columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+    bad = _board_time_result(
+        tmp_path / "bad", (_chain_row(aligned="", event_perf=1021.0),), columns=_CHAIN_COLUMNS,
+        alignment=_CHAIN_ALIGNMENT)
+
+    assert good.status.value == "pass", good.message
+    assert bad.status.value == "fail" and "row 2: chain event time" in bad.message
+
+
+@pytest.mark.parametrize("ni_seconds", ("", "nan", "inf"), ids=("blank", "nan", "inf"))
+def test_a_chain_row_needs_finite_ni_seconds(tmp_path, ni_seconds):
+    rows = (_chain_row(ni_seconds, event_perf=1020.0),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail"
+    assert "row 2" in result.message and "board_ni_seconds" in result.message
+
+
+def test_a_chain_row_needs_the_ni_seconds_column(tmp_path):
+    result = _board_time_result(
+        tmp_path, (_chain_row()[:-1],), columns=_BOARD_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail" and "board_ni_seconds" in result.message
+
+
+def test_a_chain_row_needs_its_confidence(tmp_path):
+    rows = (_chain_row(confidence="board_timestamp"),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail" and "row 2: chain event has incorrect confidence" in result.message
+
+
+def test_a_chain_row_needs_a_board_time(tmp_path):
+    rows = (_chain_row(aligned="", envelope=("", "", "")),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail" and "row 2: chain event has no board time" in result.message
+
+
+@pytest.mark.parametrize("alignment", (
+    {},
+    {"cameraNidaqAlignment": {}},
+    {"cameraNidaqAlignment": {"niToHost": None}},
+    {"cameraNidaqAlignment": {"niToHost": {"valid": False, "reason": "no fit"}}},
+), ids=("no-anchor", "no-record", "null-record", "invalid-record"))
+def test_chain_rows_fail_without_a_usable_ni_to_host_record(tmp_path, alignment):
+    result = _board_time_result(tmp_path, (_chain_row(),), columns=_CHAIN_COLUMNS, alignment=alignment)
+
+    assert result.status.value == "fail" and "niToHost" in result.message
+
+
+def test_rows_of_the_other_tiers_do_not_need_the_ni_to_host_record(tmp_path):
+    rows = (_host_row(10.0, 7, 1, 1000, "tx_queue"),)
+
+    assert _board_time_result(tmp_path, rows, alignment={}).status.value == "pass"
+
+
 # ------------------------------------------------ the IO module's streams (io_module.streams)
 
 _IO_START = 10.0
