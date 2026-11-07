@@ -2745,6 +2745,56 @@ def test_a_storm_while_estopped_keeps_resending_and_stays_stopped():
     assert not module.lease.active and module.jc.pwm == []
 
 
+# --- The end of a connection ----------------------------------------------------------------------
+
+def test_a_nonzero_open_at_the_end_keeps_its_deadline():
+    # The board has most likely acted on it, and the host has not been told: it is an ACK lost, not a refusal.
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500, max_on_s=5.0)
+    module.clock.now += 1.0
+    module.control.set_power("PWR1", 4000, max_on_s=9.0)
+
+    module.control.end_pending()
+
+    assert module.control.pending_deadlines == {0: 110.0}
+    assert module.control.duties == (2500, 0, 0, 0)
+
+
+def test_an_off_open_at_the_end_leaves_the_output_counted_on():
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500, max_on_s=5.0)
+    module.control.set_power("PWR1", 0)
+
+    module.control.end_pending()
+
+    assert set(module.control.pending_deadlines) == {0}
+    assert module.control.duties == (2500, 0, 0, 0)
+
+
+def test_end_pending_leaves_nothing_counted_in_flight():
+    module = _power_module()
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    module.control.end_pending()
+
+    assert module.control._nonzero_in_flight == [0, 0, 0, 0]
+    assert module.bank.translate(ack_frame(module.jc.pwm[-1][-1], 0)) is None  # an ACK that comes after is nothing
+
+
+def test_end_pending_waits_for_a_send_in_progress():
+    module = _power_module()
+    entered, unblock = _stall_a_frame(module)
+    on = _in_thread(module.control.set_power, "PWR1", 2500, max_on_s=5.0)
+    assert entered.wait(5.0)
+
+    ending = _in_thread(module.control.end_pending)
+    ending.join(0.05)
+    assert ending.is_alive()
+
+    unblock.set()
+    _join(on, ending)
+
+
 # --- The echo gap -------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("gap_us,fails", [(1_800_000, False), (1_900_000, False), (1_900_001, True)])

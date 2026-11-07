@@ -564,9 +564,11 @@ class CanInterface(DeviceInterface):
         # What an IO module's frame still gets from the handlers above when IO modules are
         # enabled; every other type is read by the IO bank. Later tasks add to it. A time-sync
         # answer is here and not in _any_board_types: it fits the clock of the board that sent
-        # it, but with IO modules off it is foreign traffic like the rest.
+        # it, but with IO modules off it is foreign traffic like the rest. A clap is here so that
+        # its handler drops it. The bank must not see these: its first act is to note the board as
+        # alive, and a timer can go on making them when the board has stopped answering.
         self._io_passthrough_types = self._any_board_types.union(
-            kind for kind in (getattr(cmd_type, "TIME_SYNC_RESPONSE", None),)
+            kind for kind in (getattr(cmd_type, "TIME_SYNC_RESPONSE", None), getattr(cmd_type, "SYNC_CLAP", None))
             if kind is not None
         )
 

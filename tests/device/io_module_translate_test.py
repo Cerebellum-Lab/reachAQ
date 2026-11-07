@@ -480,6 +480,25 @@ def test_a_frame_without_a_trailer_is_no_sign_the_module_is_alive():
     assert (board.boot_id, board.last_board_us) == (None, None)
 
 
+@pytest.mark.parametrize("frame", [
+    lambda: io_frame(JerryCANCmdType.SYNC_CLAP, kind=JerryCANTimestampKind.TX_QUEUE),
+    lambda: io_frame(JerryCANCmdType.SYNC_CLAP_OBSERVED, struct.pack("<IB", 41, 9),
+                     kind=JerryCANTimestampKind.OBSERVED),
+    lambda: io_frame(JerryCANCmdType.SYNC_BARCODE, struct.pack("<I", 41), kind=JerryCANTimestampKind.PHYSICAL_START),
+    lambda: io_frame(JerryCANCmdType.TIME_SYNC_RESPONSE, struct.pack("<IQQ", 1, 1_000_000, 1_000_200),
+                     kind=JerryCANTimestampKind.TX_QUEUE),
+], ids=["SYNC_CLAP", "SYNC_CLAP_OBSERVED", "SYNC_BARCODE", "TIME_SYNC_RESPONSE"])
+def test_timing_frames_are_no_sign_the_module_is_alive(frame):
+    # A timer in a hardware peripheral can go on making these when the board has stopped answering.
+    interface = _interface()
+
+    interface._translate(frame())
+
+    board = interface.io_modules.board(IO_MODULE)
+    assert board.last_frame_host_perf is None
+    assert (board.boot_id, board.last_board_us) == (None, None)
+
+
 def test_outbox_drain_returns_in_order_and_empties():
     board = IoModuleBank(jc=None).board(IO_MODULE)
     first = IoAnalogStopped(board_address=IO_MODULE, reason_code=0, reason="unspecified", detected_by="silence")

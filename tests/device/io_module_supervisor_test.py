@@ -465,6 +465,25 @@ def test_silent_module_stops_the_lease():
     assert rig.state.silent and rig.state.detail == "module silent"
 
 
+def test_claps_alone_do_not_keep_a_module_from_going_silent():
+    # A timekeeper whose thread has stopped can go on clapping from its timer: 12 s of lease, without this.
+    rig = Rig()
+    interface = CanInterface(required_targets=(Target.PELLET_DEVICE,),
+                             can_transport=CanTransportConfiguration(kind="socketcan"))
+    interface._io_modules = rig.bank
+    rig.turn_on(max_on_s=10.0)
+    rig.step()
+    clap = io_frame(JerryCANCmdType.SYNC_CLAP, kind=JerryCANTimestampKind.TX_QUEUE)
+
+    for _ in range(8):
+        clap.index = int(rig.clock.now * 1e9)
+        interface._translate(clap)
+        rig.step(module=False)
+
+    assert not rig.lease.active
+    assert rig.state.silent and rig.state.detail == "module silent"
+
+
 def test_silence_is_not_believed_while_the_reader_is_behind():
     # 1.5 s behind is under the reader's own limit, and every module would look silent.
     rig = Rig()
@@ -1080,7 +1099,7 @@ def test_a_transient_tick_failure_does_not_stop_the_next_ticks():
     assert rig.lease.active and rig.state.detail == ""
 
 
-def test_a_consumer_that_raises_costs_only_its_own_source_and_stops_the_leases(caplog):
+def test_a_consumer_that_raises_costs_only_its_own_source(caplog):
     rig = Rig()
     rig.turn_on(max_on_s=10.0)
     rig.step()
@@ -1099,19 +1118,38 @@ def test_a_consumer_that_raises_costs_only_its_own_source_and_stops_the_leases(c
         rig.step()
 
     assert seen[:2] == [first, second]
-    assert not rig.lease.active
-    assert "supervisor" in rig.board.failure
+    assert rig.lease.active and rig.board.failure == ""  # a lost report leaves enforcement as it was
+    assert rig.offs == []
+    (logged,) = [r for r in caplog.records if r.exc_info and r.exc_info[0] is ValueError]
+    assert "IoCommandResult" in logged.getMessage()
 
 
-def test_a_consumer_that_always_raises_cannot_raise_out_of_a_tick():
+def test_a_consumer_that_always_raises_changes_nothing_but_what_it_is_told(caplog):
     rig = Rig()
-    rig.turn_on(max_on_s=10.0)
+    rig.turn_on(max_on_s=1.0)
     rig.supervisor._post = mock.Mock(side_effect=ValueError("a bug in a consumer"))
 
-    rig.step()
-    rig.step()
+    with caplog.at_level(logging.ERROR):
+        rig.run(1.0)
 
-    assert not rig.lease.active
+    assert rig.supervisor._post.called
+    assert rig.lease.active and rig.board.failure == ""
+    assert [frame[1] for frame in rig.offs] == [0]  # the deadline still gets its off
+
+
+def test_a_consumer_that_always_raises_is_logged_once_per_window_with_a_count(caplog):
+    rig = Rig()
+    rig.supervisor._post = mock.Mock(side_effect=ValueError("a bug in a consumer"))
+
+    with caplog.at_level(logging.ERROR):
+        for uuid in range(100):
+            rig.board.outbox.append(IoCommandResult(board_address=BOARD, uuid=uuid))
+            rig.step()  # 25 s
+
+    logged = [r.getMessage() for r in caplog.records if r.exc_info and r.exc_info[0] is ValueError]
+    assert len(logged) == 3
+    # One a tick for 10 s, and the first tick's state, which came after its first line.
+    assert "1 dropped" in logged[0] and "41 dropped" in logged[1]
 
 
 def test_a_tick_survives_the_fail_safe_itself_failing():
@@ -1279,6 +1317,59 @@ def test_stop_turns_everything_off_and_says_so():
     assert len(rig.board.outbox) == 0
 
 
+def test_stop_ends_what_is_still_open_and_posts_it():
+    rig = Rig()
+    rig.armed()
+    ttl = rig.control.set_ttl("TTL1", True)
+    on = rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    rig.supervisor.stop("disconnect")
+
+    # No tick will come to expire them, and a caller may be waiting.
+    for future, command in ((ttl, "ttl"), (on, "pwm")):
+        result = future.result(timeout=0)
+        assert (result.outcome, result.command, result.refusal, result.error) == ("disconnected", command, None, 0)
+        assert result in rig.posted
+    assert len(rig.results("disconnected")) == 6  # with the four offs stop itself sent
+    assert len(rig.board.outbox) == 0
+    assert rig.control.requests.expire() == []
+
+
+def test_stop_ends_a_request_that_came_in_behind_its_offs():
+    rig = Rig()
+    futures = []
+    stop_all = rig.bank.stop_all
+
+    def stop_all_with_a_caller_behind_it(reason):
+        stop_all(reason)
+        futures.append(rig.control.set_power("PWR1", 2500, max_on_s=5.0))
+
+    rig.bank.stop_all = stop_all_with_a_caller_behind_it
+    assert rig.lease.active is False
+
+    rig.supervisor.stop("disconnect")
+
+    result = futures[0].result(timeout=0)
+    assert (result.outcome, result.uuid) == ("disconnected", 0)
+    assert result in rig.posted
+    assert not rig.lease.active  # what it started, with no supervisor left to renew or stop it
+    assert rig.ons == []
+
+
+def test_stop_goes_on_past_a_module_it_cannot_close(caplog):
+    rig = Rig()
+    other = rig.bank.board(9)
+    other.control.set_commands_allowed(True, "test")
+    open_on_the_other = other.control.set_ttl("TTL1", True)
+    rig.control.end_pending = mock.Mock(side_effect=ZeroDivisionError("a bug"))
+
+    with caplog.at_level(logging.ERROR):
+        rig.supervisor.stop("disconnect")
+
+    assert open_on_the_other.result(timeout=0).outcome == "disconnected"
+    assert "IO module 8" in caplog.text
+
+
 def test_stop_acts_once():
     rig = Rig()
     rig.turn_on(max_on_s=10.0)
@@ -1297,17 +1388,18 @@ def test_stop_never_raises():
     rig.supervisor.stop("test")
 
 
-def test_stop_from_the_supervisors_own_thread_does_not_join_itself():
+def test_stop_from_the_supervisors_own_thread_does_not_join_itself(caplog):
     supervisor, _bank, board, _jc, _ticks, posted = _threaded_rig()
     board.outbox.append(IoCommandResult(board_address=BOARD, uuid=1))
     supervisor._post = lambda source: supervisor.stop("a consumer shut the device down")
 
-    supervisor.start()
-    thread = supervisor._thread
-    thread.join(timeout=5)
+    with caplog.at_level(logging.ERROR):
+        supervisor.start()
+        thread = supervisor._thread
+        thread.join(timeout=5)
 
     assert not thread.is_alive()
-    assert board.failure == ""  # a thread joining itself raises, and that would have failed the tick
+    assert "dropped" not in caplog.text  # a thread joining itself raises, and that post would have been lost
 
 
 def test_an_exception_in_the_thread_does_not_end_it():
@@ -1350,6 +1442,7 @@ def test_stop_all_runs_on_every_board_and_one_failing_does_not_stop_the_rest(cap
         rig.bank.stop_all("test")
 
     rig.control.all_power_off.assert_called_once_with("test")
+    assert not rig.lease.active  # the offs are one way to an output off, and this is the other
     assert [frame[0] for frame in rig.jc.pwm if frame[0] == other.address] == [9, 9, 9, 9]
     assert "IO module 8" in caplog.text
 
@@ -1475,6 +1568,21 @@ def test_connect_starts_it_after_the_command_thread_and_disconnect_stops_it_befo
     device.disconnect()
 
     assert recording.events == [("start", True), ("stop", "disconnect", False, True)]
+
+
+def test_connect_forgets_when_the_modules_were_last_heard_before_its_supervisor_starts(recording, monkeypatch):
+    # On the last connection's stamps a new supervisor would call every module silent, for no reason.
+    device = _device()
+    recording.device = device
+    board = device.io_modules.board(BOARD)
+    board.last_frame_host_perf = 1.0
+    heard_at_start = []
+    monkeypatch.setattr(recording, "start", lambda self: heard_at_start.append(board.last_frame_host_perf))
+
+    device.connect()
+    device.disconnect()
+
+    assert heard_at_start == [None]
 
 
 def test_disconnect_twice_stops_it_once(recording):

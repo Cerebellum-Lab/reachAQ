@@ -233,9 +233,10 @@ class IoModuleControl:
     result, which is also posted through the module's outbox. So does a command that ends here
     for any other reason: ``send_failed`` when its frame could not go out, ``superseded`` when a
     later off replaced it before it went, ``board_reset`` when the board reset before it was
-    answered. Every other result comes with the board's ACK, so a Future resolves when the ACK is
-    read, or as ``ack_lost`` when ``expire_requests`` finds it overdue. No command is sent twice by
-    this class: duty 0 may be, and the supervisor does that.
+    answered, ``disconnected`` when the supervisor stopped first. Every other result comes with the
+    board's ACK, so a Future resolves when the ACK is read, or as ``ack_lost`` when
+    ``expire_requests`` finds it overdue. No command is sent twice by this class: duty 0 may be, and
+    the supervisor does that.
 
     ``commands_allowed`` starts False. Whatever qualifies the module (its firmware, its
     capabilities) sets it.
@@ -570,6 +571,22 @@ class IoModuleControl:
             self.lease.stop()
             return True
 
+    def end_pending(self) -> None:
+        """No tick will come for this module again, so nothing else would end what is still open, and a
+        caller may be waiting on its Future. All of it ends as ``disconnected``, into the outbox. What
+        has gone out may have taken effect, so its deadline stands. A request that came in behind the
+        last off may have started a lease, and with no supervisor left that stops too.
+        """
+        with self._send_lock:
+            with self._lock:
+                waiting = list(self._awaiting_echo)
+                self._awaiting_echo.clear()
+                in_flight = self.requests.take_all()
+            self.lease.stop()
+        self.board.outbox.extend(self.requests.close(in_flight, "disconnected"))
+        for order in waiting:
+            self._end_unsent(order.command, order.channel, order.request, "disconnected", future=order.future)
+
     def service(self) -> None:
         """What no frame and no caller sets off: lost ACKs, and the requests waiting for the echo.
         The supervisor calls it each tick."""
@@ -856,7 +873,7 @@ class IoModuleControl:
         return self._end_unsent("pwm", channel, request, "ack_lost" if rc == 0 else "send_failed", error=rc)
 
     def _power_on_ended(self, order: _PowerOn, result: IoCommandResult) -> None:
-        """A non-zero duty's result. After a lost ACK the board has most likely acted, so its
+        """A non-zero duty's result. With no answer the board has most likely acted, so its
         deadline stays. A refused or unsent one took no effect, so it gives back the deadline it
         replaced: what that belongs to may still be on, and a command that changed nothing must
         not take its time away."""
@@ -865,7 +882,7 @@ class IoModuleControl:
             self._nonzero_in_flight[pwm_channel] -= 1
             if result.outcome == "ok":
                 self._duties[pwm_channel] = order.duty
-            elif result.outcome != "ack_lost" and self._deadlines.get(pwm_channel) is order.deadline:
+            elif result.outcome in ("refused", "send_failed") and self._deadlines.get(pwm_channel) is order.deadline:
                 if order.replaced is None:
                     del self._deadlines[pwm_channel]
                 else:

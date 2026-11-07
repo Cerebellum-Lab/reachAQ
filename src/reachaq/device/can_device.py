@@ -1329,6 +1329,8 @@ class CanDevice(Device):
         bank = self.io_modules
         if bank is None:
             return
+        for board in bank.boards():
+            board.last_frame_host_perf = None  # a frame of the last connection says nothing of this one
         interface = self._interface
         self._io_supervisor = IoModuleSupervisor(
             bank,

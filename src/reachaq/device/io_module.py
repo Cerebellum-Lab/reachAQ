@@ -207,6 +207,7 @@ class IoModuleBank:
                 board.control.all_power_off(reason)
             except Exception:  # the other modules must not depend on this one
                 logger.exception("IO module %d: could not turn its outputs off (%s)", board.address, reason)
+                board.control.lease.stop()  # never raises, and then the board turns them off by itself
 
     def estop_all(self, reason: str) -> None:
         """Stop every module's power outputs, and refuse non-zero duties until ``release_estop_all``.

@@ -51,6 +51,9 @@ _OFF_RETRY_S = 0.25
 _MIN_WAIT_S = 0.001
 _THREAD_JOIN_S = 3.0
 
+#: The most often it is logged that a consumer could not take what was posted, in seconds.
+_DROPPED_POST_LOG_S = 10.0
+
 _CAPABILITIES_RETRY_S = 1.0
 #: Bit 1 of a module's capabilities: it answers ``TIME_SYNC_REQUEST``.
 _CAPABILITY_TIME_SYNC = 0x2
@@ -135,6 +138,8 @@ class IoModuleSupervisor:
         self._last_gate_tick: Optional[float] = None
         self._next_due = math.inf
         self._tick_failing = False
+        self._dropped_post_logged_at: Optional[float] = None
+        self._posts_dropped = 0
         self._wake = threading.Event()
         self._stopping = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -151,7 +156,8 @@ class IoModuleSupervisor:
 
     def stop(self, reason: str) -> None:
         """End the thread, with every output sent its off and every lease stopped. Acts once, never
-        raises, and does not wait on the thread before the offs: it may be what has gone wrong."""
+        raises, and does not wait on the thread before the offs: it may be what has gone wrong. What
+        is still open then ends and is posted, since no tick will come to end it."""
         if self._stopping.is_set():
             return
         self._stopping.set()
@@ -162,6 +168,11 @@ class IoModuleSupervisor:
             thread.join(_THREAD_JOIN_S)
             if thread.is_alive():
                 logger.warning("IO module supervisor thread still alive: %s", thread)
+        for board in self._bank.boards():
+            try:
+                board.control.end_pending()
+            except Exception:  # the other modules must not depend on this one
+                logger.exception("IO module %d: could not end what was still open", board.address)
         try:
             self._report(self._bank.boards())
         except Exception:
@@ -356,10 +367,9 @@ class IoModuleSupervisor:
         return min(coming, default=math.inf)
 
     def _report(self, boards: Iterable[IoModule]) -> None:
-        """Post what each module has waiting, then its state if that changed. One source that a
-        consumer cannot take does not cost the others, which may be all the host learns of a
-        command. What the consumer raised is raised afterwards."""
-        error = None
+        """Post what each module has waiting, then its state if that changed. A source that a
+        consumer cannot take is dropped, and costs neither the others, which may be all the host
+        learns of a command, nor the tick: what keeps the outputs bounded does not depend on it."""
         for board in boards:
             watch = self._watch_of(board)
             sources = board.drain_outbox()
@@ -370,10 +380,20 @@ class IoModuleSupervisor:
             for source in sources:
                 try:
                     self._post(source)
-                except Exception as exc:
-                    error = error or exc
-        if error is not None:
-            raise error
+                except Exception:
+                    self._log_dropped_post(source)
+
+    def _log_dropped_post(self, source: Source) -> None:
+        """Called from the ``except``, for its traceback. A consumer that always raises must not
+        write a line per source."""
+        self._posts_dropped += 1
+        now = self._now()
+        if self._dropped_post_logged_at is not None and now - self._dropped_post_logged_at < _DROPPED_POST_LOG_S:
+            return
+        logger.exception("IO module supervisor: a consumer could not take an %s, so it is dropped "
+                         "(%d dropped since the last line)", type(source).__name__, self._posts_dropped)
+        self._dropped_post_logged_at = now
+        self._posts_dropped = 0
 
     @staticmethod
     def _state_of(board: IoModule, watch: _Watch) -> IoModuleState:
