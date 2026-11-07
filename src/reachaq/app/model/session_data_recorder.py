@@ -2522,10 +2522,8 @@ class SessionDataRecorder:
                     ),
                     board_clock_model_id,
                     board_clock_uncertainty,
-                    (
-                        None
-                        if board_aligned_perf is None
-                        else float(host_receive_perf) - float(board_aligned_perf)
+                    SessionDataRecorder._transport_delay(
+                        host_receive_perf, board_aligned_perf, event_perf, event_timestamp_method,
                     ),
                     board_sequence_status_json,
                     event_perf,
@@ -4100,6 +4098,14 @@ class SessionDataRecorder:
                 board_clock_chain.EVENT_TIMING_CONFIDENCE,
             )
         return tuple(rows), [None if math.isnan(value) else value for value in ni_seconds.tolist()]
+
+    @staticmethod
+    def _transport_delay(host_receive_perf, board_aligned_perf, event_perf, event_timestamp_method):
+        """device.csv's estimated_transport_delay_seconds: receive minus the board's time for the event,
+        which on a chain row is the chain's, and on any other TIME_SYNC's. Blank with neither."""
+        on_chain = event_timestamp_method == board_clock_chain.EVENT_TIMESTAMP_METHOD
+        event = event_perf if on_chain else board_aligned_perf
+        return None if event is None else float(host_receive_perf) - float(event)
 
     @staticmethod
     def _chain_tier_summary(device_rows, ni_seconds, mapper, refusal) -> dict:

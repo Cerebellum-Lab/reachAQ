@@ -1364,7 +1364,9 @@ def _board_time_rule(context):
                         errors.append(f"row {line_number}: selected event time differs from board alignment")
                     if confidence != "board_timestamp":
                         errors.append(f"row {line_number}: board event has incorrect confidence")
-                if transport is not None and uncertainty is not None:
+                # A chain row's is from the chain's time, and the model's uncertainty says nothing of that:
+                # how far past the receive it may be is _chain_row_checks's to judge.
+                if transport is not None and uncertainty is not None and not (chain_row and transport < 0):
                     if transport < -uncertainty:
                         errors.append(f"row {line_number}: transport delay precedes uncertainty bound")
                     elif transport < 0:

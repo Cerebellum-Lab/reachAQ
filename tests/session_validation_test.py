@@ -1498,6 +1498,17 @@ def test_a_chain_row_a_little_after_the_host_received_the_frame_is_within_the_li
     assert result.status.value == "pass", result.message
 
 
+def test_a_chain_rows_transport_delay_is_not_held_to_the_time_sync_models_uncertainty(tmp_path):
+    # It is from the chain's time, 0.5 ms past the receive here, with a model that claims 1 us: the chain's own check judges it.
+    row = list(_chain_row(20.0055))
+    row[_CHAIN_COLUMNS.index("board_clock_uncertainty_seconds")] = 1e-6
+    row[_CHAIN_COLUMNS.index("estimated_transport_delay_seconds")] = -0.0005
+
+    result = _board_time_result(tmp_path, (tuple(row),), columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "pass", result.message
+
+
 def test_a_chain_row_after_the_receive_is_found_with_no_time_sync_model_and_no_ni_to_host_record(tmp_path):
     rows = (_chain_row(20.007, aligned=""),)
 

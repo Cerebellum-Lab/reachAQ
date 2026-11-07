@@ -2146,6 +2146,54 @@ def test_a_chain_row_moved_before_the_first_frame_or_after_the_last_names_that_f
     assert float(last["event_to_frame_start_seconds"]) < -0.04    # the last frame is well before it
 
 
+def test_a_rows_transport_delay_is_from_the_time_it_ends_up_with(tmp_path):
+    rows, channels, _ = synthetic_rig()
+    true_ni = io_to_ni(pellet_to_io(PELLET_SECOND))
+    aligned, receive = 1000.0 + true_ni + 0.003, 1000.0 + true_ni + 0.005
+    # On the chain, with TIME_SYNC's time and with none. Off it, with a boot it has no link for, and with no board time.
+    on_chain = _timed_row("ON_CHAIN", PELLET_BOOT, 7000, int(PELLET_SECOND * 1e6), receive, aligned=aligned)
+    on_chain_alone = _timed_row("ON_CHAIN_ALONE", PELLET_BOOT, 7001, int(PELLET_SECOND * 1e6) + 1000, receive + 0.001)
+    off_chain = _timed_row("OFF_CHAIN", 99, 7002, 20_000_000, receive, aligned=aligned)
+    no_board = SessionDataRecorder._normalize_device_row(
+        (receive, receive + 1000.0, "inbound", "NO_BOARD_TIME", "", "", None, None, "{}"))
+
+    result, session_dir = _chain_session(tmp_path, 95, (*rows, on_chain, on_chain_alone, off_chain, no_board), channels)
+
+    assert result["boardClockChain"]["applied"]["applied"] is True
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    row_of = {row["kind"]: row for row in device_rows}
+    for kind in ("ON_CHAIN", "ON_CHAIN_ALONE"):
+        row = row_of[kind]
+        assert row["event_timestamp_method"] == "board_clock_chain"
+        assert float(row["estimated_transport_delay_seconds"]) == pytest.approx(
+            float(row["host_receive_perf_time"]) - float(row["event_perf_time"]), abs=1e-9)
+    assert row_of["ON_CHAIN"]["board_aligned_perf_time"] != row_of["ON_CHAIN"]["event_perf_time"]
+    # A row that stayed on its tier is as it was: from TIME_SYNC's time, and blank with none.
+    assert row_of["OFF_CHAIN"]["event_timestamp_method"] == "board_clock_affine"
+    assert float(row_of["OFF_CHAIN"]["estimated_transport_delay_seconds"]) == pytest.approx(0.002, abs=1e-9)
+    assert row_of["NO_BOARD_TIME"]["estimated_transport_delay_seconds"] == ""
+
+
+def test_a_chain_row_moved_a_little_past_its_receive_passes_the_board_time_rule(tmp_path):
+    # The chain's own check bounds that, by 1 ms. TIME_SYNC's uncertainty says nothing of a time it did not give.
+    rows, channels, _ = synthetic_rig(tone_pellet_times=(15.25,))
+    true_ni = io_to_ni(pellet_to_io(PELLET_SECOND))
+    receive = 1000.0 + true_ni - 0.0005
+    late = _timed_row("PELLET_SENT", PELLET_BOOT, 7000, int(PELLET_SECOND * 1e6), receive, aligned=receive - 0.0005)
+    late = (*late[:18], 0.0001, *late[19:])
+
+    result, session_dir = _chain_session(tmp_path, 96, (*rows, late), channels)
+
+    assert result["boardClockChain"]["applied"]["applied"] is True
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    row = next(item for item in device_rows if item["kind"] == "PELLET_SENT")
+    assert row["event_timestamp_method"] == "board_clock_chain"
+    assert float(row["estimated_transport_delay_seconds"]) < -0.0001
+    report = validate_session(session_dir, profile=ValidationProfile.FAST)
+    rule = next(item for item in report.results if item.rule_id == "events.board_time")
+    assert rule.status.value == "pass", rule.message
+
+
 def test_the_alignment_says_what_the_tier_did(tmp_path):
     rows, channels, _ = synthetic_rig()
 

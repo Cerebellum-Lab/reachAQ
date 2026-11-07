@@ -1428,7 +1428,10 @@ whose `event_perf_time` is more than 1 ms after its `host_receive_perf_time`: a
 frame is not received before the event it reports, as the affine tier's transport
 delay check says of that tier, and this needs no tone to be present. The 1 ms is the
 NI-to-host fit's lateness and a board's link error; a wrong tick or boot is a second
-out. `io_module.streams` makes the first two of these checks (finite NI seconds, and
+out. On a chain row `estimated_transport_delay_seconds` is `host_receive_perf_time`
+minus its `event_perf_time`, with or without a TIME_SYNC model, so a negative one is
+this check's to judge and not the affine tier's, whose bound is the TIME_SYNC model's
+uncertainty. `io_module.streams` makes the first two of these checks (finite NI seconds, and
 the `niToHost` agreement) on the chain rows of `io_digital.csv`, which has no receive
 time or confidence column of its own.
 
