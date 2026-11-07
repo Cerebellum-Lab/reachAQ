@@ -1578,12 +1578,12 @@ off by itself.
 |---|---|---|---|
 | Per-call deadline passes (protocol hung, UI wedged) | Supervisor | Send duty 0, up to 3 tries at 0.25 s; if none is acked, stop the lease, go FAILED, and refuse non-zero (`no_echo`, no lease started) until an off is acked or the boot changes | At the ack; else 0.75 s of tries, then the lease stops, then 2 s: 2.75 s |
 | Caller turns everything to 0 | Ack | Stop the lease after 30 s idle | At the ack |
-| `estop()` from any thread | Caller | Latch, stop the lease, send `ESTOP(1)` 3 times, refuse arming until `release_estop()` | About 30 ms if a frame lands; else 2 s |
+| `estop()` from any thread | Caller | Latch, stop the lease, send `ESTOP(1)` 3 times, refuse arming and read FAILED "IO module in ESTOP" until `release_estop()` | About 30 ms if a frame lands; else 2 s |
 | CAN failure, safety shutdown | `HardwareModel._on_can_failure` | `all_power_off`, stop the lease | 2 s |
 | `disconnect()` or `close()` | `CanDevice` | `all_power_off`, stop the lease, read every duty as 0, then close. Commands end as `disconnected` until the next connect; duty 0 still goes | 2 s |
 | Reader or command thread stale 2 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED | About 4.2 s |
 | No frame from the module for 1 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED "module silent" | Board state unknown; 2 s after its last heartbeat |
-| Board says `-ETIMEDOUT`, or heartbeat echoes more than 1.9 s apart in board time | Reader | Mark every duty 0, stop the lease, FAILED "outputs may be off". Never re-assert | Already off |
+| Board says `-ETIMEDOUT`, or heartbeat echoes more than 1.9 s apart in board time | Reader | Mark every duty 0, stop the lease, FAILED "outputs may be off". Never re-assert | At most 2 s |
 | New `boot_id` | Reader | Mark every duty 0, stop the lease, report. Never re-assert | Off at boot |
 | `-EIO` | Result | Latch `board_fault`, stop the lease, refuse non-zero until the boot changes | Already refused |
 | Python stuck (GIL, deadlock), supervisor stuck | Kernel | Renewals stop, count runs out | 3 s + 2 s = 5 s |

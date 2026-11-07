@@ -92,6 +92,11 @@ def _io_module_faults(state: IoModuleState, verdict: Optional[FirmwareCompatibil
             f"Module {address} refused a power output with -EIO: its watchdog did not start. "
             "Outputs stay off until the board is reset.",
         ))
+    if state.estop_latched:
+        faults.append(IoModuleFault(
+            address, "estop_latched", "IO module in ESTOP",
+            f"Module {address} is in ESTOP. Power outputs stay off until the ESTOP is released.",
+        ))
     if _OUTPUTS_MAY_BE_OFF in state.detail:
         faults.append(IoModuleFault(
             address, "outputs_may_be_off", "IO module outputs may be off",

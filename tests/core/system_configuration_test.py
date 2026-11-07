@@ -329,6 +329,8 @@ hardware: !HardwareConfiguration
         {"io_module_power_max_on_seconds": float("inf")},
         {"io_module_analog_divider_ratio": 0},
         {"io_module_analog_divider_ratio": -1.0},
+        {"io_module_analog_divider_ratio": float("nan")},
+        {"io_module_analog_divider_ratio": float("inf")},
     ),
 )
 def test_the_io_module_settings_refuse_what_cannot_work(kwargs):

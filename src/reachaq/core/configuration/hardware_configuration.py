@@ -85,8 +85,9 @@ class HardwareConfiguration:
         if not (math.isfinite(io_module_power_max_on_seconds) and io_module_power_max_on_seconds > 0):
             raise ValueError(
                 f"io_module_power_max_on_seconds must be finite and above 0, not {io_module_power_max_on_seconds}")
-        if not io_module_analog_divider_ratio > 0:
-            raise ValueError(f"io_module_analog_divider_ratio must be above 0, not {io_module_analog_divider_ratio}")
+        if not (math.isfinite(io_module_analog_divider_ratio) and io_module_analog_divider_ratio > 0):
+            raise ValueError(
+                f"io_module_analog_divider_ratio must be finite and above 0, not {io_module_analog_divider_ratio}")
         for mode in self.io_module_analog_modes:
             if mode not in ("volts", "fsr"):
                 raise ValueError(f"io_module_analog_modes takes volts or fsr, not {mode!r}")

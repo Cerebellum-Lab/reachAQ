@@ -1217,12 +1217,17 @@ class SocketCanJerryCAN:
         is closed (which includes the process dying). The frame is the one ``Heartbeat``
         sends. Raises ``ValueError`` for a task that would not run out, and ``OSError`` when
         the transport is not open.
+
+        The caller owns the task, so the bus does not keep it: ``shutdown`` would stop it again, and
+        with the adapter unplugged that raises before the raw socket closes. Closing the bus's BCM
+        socket ends a task still running.
         """
         check_lease_timing(period_s, lease_s)
         if self._bus is None:
             raise OSError(errno.ENOTCONN, "CAN transport is not open")
         can_id, payload = encode_frame(self._heartbeat_message(), dst_id)
-        return self._bus.send_periodic(self._can_message(can_id, payload), period_s, duration=lease_s)
+        return self._bus.send_periodic(
+            self._can_message(can_id, payload), period_s, duration=lease_s, store_task=False)
 
     def EStop(self, enable: bool) -> int:
         msg = JerryCANMsg()

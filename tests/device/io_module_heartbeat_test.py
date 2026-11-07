@@ -32,10 +32,11 @@ class FakeSocket:
 class FakeTask:
     """The parts of python-can's ``CyclicSendTask`` that the lease uses."""
 
-    def __init__(self, messages, period, duration):
+    def __init__(self, messages, period, duration, store_task):
         self.messages = [messages]
         self.period = period
         self.duration = duration
+        self.store_task = store_task
         self.bcm_socket = FakeSocket()
         self.starts = 0
         self.stops = 0
@@ -58,8 +59,8 @@ class FakeBus:
     def send(self, message):
         self.sent.append(message)
 
-    def send_periodic(self, msgs, period, duration=None):
-        task = FakeTask(msgs, period, duration)
+    def send_periodic(self, msgs, period, duration=None, store_task=True):
+        task = FakeTask(msgs, period, duration, store_task)
         self.tasks.append(task)
         return task
 
@@ -245,6 +246,51 @@ def test_the_transport_refuses_a_task_that_would_not_run_out(backend, period_s, 
         backend.start_heartbeat_task(8, period_s, lease_s)
 
     assert backend._bus.tasks == []
+
+
+def test_the_lease_owns_its_task_and_the_bus_does_not_keep_it(backend):
+    HeartbeatLease(backend, 8).start()
+
+    (task,) = backend._bus.tasks
+    assert task.store_task is False
+
+
+@pytest.mark.parametrize("stopped_first", [False, True], ids=("lease_still_active", "lease_stop_failed"))
+def test_a_task_the_adapter_cannot_delete_does_not_hold_up_the_close(stopped_first):
+    # python-can's own bus: a task it keeps it stops again in shutdown, whose error would leave the raw socket open.
+    can = pytest.importorskip("can")
+
+    class UnpluggedTask:
+        bcm_socket = FakeSocket()
+
+        def stop(self):
+            raise can.CanOperationError("Failed to send the bcm message")
+
+    class Bus(can.BusABC):
+        def __init__(self):
+            super().__init__(channel="can0")
+            self.raw_socket_closed = False
+
+        def send(self, msg, timeout=None):
+            pass
+
+        def _send_periodic_internal(self, msgs, period, duration=None, autostart=True, modifier_callback=None):
+            return UnpluggedTask()
+
+        def shutdown(self):
+            super().shutdown()  # what SocketcanBus does, before it closes its sockets
+            self.raw_socket_closed = True
+
+    backend = SocketCanJerryCAN(CanTransportConfiguration(kind="socketcan", fd=True))
+    bus = backend._bus = Bus()
+    lease = HeartbeatLease(backend, 8)
+    lease.start()
+    if stopped_first:
+        lease.stop()
+
+    assert backend.Close() == 0
+
+    assert bus.raw_socket_closed
 
 
 def test_a_period_as_long_as_the_lease_is_allowed(backend):

@@ -60,6 +60,11 @@ FAILURES = {
         "Module 8 refused a power output with -EIO: its watchdog did not start. Outputs stay off "
         "until the board is reset.",
     ),
+    "in ESTOP": (
+        dict(estop_latched=True),
+        "IO module in ESTOP",
+        "Module 8 is in ESTOP. Power outputs stay off until the ESTOP is released.",
+    ),
     "outputs may be off": (
         dict(detail="outputs may be off: 2.50 s between the board's heartbeat answers"),
         "IO module outputs may be off",
