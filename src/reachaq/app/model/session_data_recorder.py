@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import inspect
 import json
 import logging
 import math
@@ -82,6 +83,57 @@ _NIDAQ_DEFLATE_THREADS = 8
 # published file holds samples only up to it. The board clock chain reads the
 # spool's post-roll and gets this second of it.
 _NIDAQ_TAIL_SECONDS = 1.0
+# The IO module's GPIO_READ columns, in the order the same ring stores them.
+# state is the module's read of every pin (bit n is GPIO index n); kind_code is
+# the board's timestamp kind by _BOARD_TIMESTAMP_KINDS position, -1 for a frame
+# with no timing trailer. Missing board times and ids are -1, as for pressure.
+_IO_DIGITAL_FIELDS = (
+    ("perf_time", np.float64),
+    ("wall_time", np.float64),
+    ("board_address", np.int16),
+    ("state", np.int64),
+    ("kind_code", np.int8),
+    ("coalesced", np.int8),
+    ("event_perf_time", np.float64),
+    ("board_aligned_perf_time", np.float64),
+    ("board_boot_id", np.int64),
+    ("board_sequence", np.int64),
+    ("board_time_us", np.int64),
+)
+
+# The board's timestamp kinds by wire number (JerryCANTimestampKind), spelled as
+# the Source names them. A GPIO_READ is "observed" when an input changed and
+# "sampled" for the periodic read.
+_BOARD_TIMESTAMP_KINDS = (
+    "tx_queue", "observed", "command_received", "physical_start", "completed", "sampled",
+)
+
+_IO_DIGITAL_CSV_HEADER = (
+    "perf_time",
+    "offset_seconds",
+    "wall_time",
+    "board_address",
+    "state",
+    "changed",
+    "board_timestamp_kind",
+    "coalesced",
+    "board_boot_id",
+    "board_sequence",
+    "board_time_us",
+    "board_aligned_perf_time",
+    "board_ni_seconds",
+    "event_perf_time",
+    "event_timestamp_method",
+    "frame_id",
+    "recorded_frame_index",
+    "frame_relation",
+    "frame_start_perf_time",
+    "frame_start_offset_seconds",
+    "frame_start_wall_time",
+    "event_to_frame_start_seconds",
+    "alignment_method",
+    "alignment_confidence",
+)
 
 
 class _PressureRing:
@@ -99,16 +151,21 @@ class _PressureRing:
 
     Every field the board supplies is numeric, so nothing is lost by storing
     columns rather than tuples.
+
+    ``fields`` names the columns. The IO module's digital reads use the same
+    buffer with their own, for the same reason: they arrive far faster than
+    the device ring can hold.
     """
 
     INITIAL_CAPACITY = 8192
 
-    def __init__(self, capacity: int):
+    def __init__(self, capacity: int, fields=_PRESSURE_FIELDS):
+        self._fields = tuple(fields)
         self._capacity = max(1, int(capacity))
         self._held = min(self._capacity, self.INITIAL_CAPACITY)
         self._columns = {
             name: np.zeros(self._held, dtype=dtype)
-            for name, dtype in _PRESSURE_FIELDS
+            for name, dtype in self._fields
         }
         self._next = 0
         self._written = 0
@@ -134,7 +191,7 @@ class _PressureRing:
 
     def _grow(self) -> None:
         self._held = min(self._capacity, self._held * 2)
-        for (name, dtype) in _PRESSURE_FIELDS:
+        for (name, dtype) in self._fields:
             grown = np.zeros(self._held, dtype=dtype)
             grown[:self._columns[name].size] = self._columns[name]
             self._columns[name] = grown
@@ -149,7 +206,7 @@ class _PressureRing:
             else:
                 self._next = 0
         position = self._next
-        for (name, _), value in zip(_PRESSURE_FIELDS, values):
+        for (name, _), value in zip(self._fields, values):
             self._columns[name][position] = value
         self._next = position + 1
         self._written += 1
@@ -160,7 +217,7 @@ class _PressureRing:
         if held == 0:
             return {
                 name: np.zeros(0, dtype=dtype)
-                for name, dtype in _PRESSURE_FIELDS
+                for name, dtype in self._fields
             }
         if self._written <= self._held:
             return {
@@ -236,6 +293,13 @@ def _delivery_calibration_fields(calibration) -> dict:
         "deliveryFloorMinSeconds": None if floor_min is None else float(floor_min),
         "deliveryFloorMaxSeconds": None if floor_max is None else float(floor_max),
     }
+def _finite_or(value, fallback):
+    """`value` as a float when it is a finite number, else `fallback`."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return value if math.isfinite(value) else fallback
 
 
 def _persistence_reason(source) -> str:
@@ -288,10 +352,18 @@ class SessionDataRecorder:
         hardware_model=None,
         event_manager=None,
         nidaq_tone_edge_callback=None,
-        device_event_capacity: int = 100_000,
+        # An IO module adds its commands, results and clock-sync exchanges to
+        # this ring: at that traffic 100,000 rows last about 3.6 hours and
+        # 200,000 about seven.
+        device_event_capacity: int = 200_000,
         # Five hours of both FSR sensors at the board's ~83 Hz each, so a
         # long session keeps every sample it acquired.
         pressure_sample_capacity: int = 3_000_000,
+        # An IO module reads its pins ten times a second, and reports every
+        # input edge besides, up to 2,000 a second. The periodic read alone
+        # takes 83 hours to fill this; edges at their cap, 25 minutes. After
+        # that the oldest reads go and the loss is reported as retention.
+        io_digital_capacity: int = 3_000_000,
         structured_event_capacity: int = 100_000,
     ):
         self._nidaq_monitor = nidaq_monitor
@@ -311,6 +383,10 @@ class SessionDataRecorder:
         self._board_gap_marks = {}
         self._pressure = _PressureRing(pressure_sample_capacity)
         self._pressure_samples_since_start = 0
+        self._io_digital = _PressureRing(io_digital_capacity, fields=_IO_DIGITAL_FIELDS)
+        self._io_digital_samples_since_start = 0
+        # The IO modules' channel names as plain data, from the hardware model at arm.
+        self._io_channel_map = None
         self._laser_rows = []
         self._event_queue = Queue(maxsize=max(1, int(structured_event_capacity)))
         self._structured_event_overruns = 0
@@ -388,6 +464,8 @@ class SessionDataRecorder:
             self._stop_event_rows = ()
             self._structured_event_overruns = 0
             self._event_capture_enabled = True
+        # Asked of the hardware model with the recorder's lock free.
+        io_channel_map = self._io_channel_map_record()
         with self._lock:
             if self._armed:
                 raise RuntimeError("session recorder is already armed")
@@ -405,6 +483,13 @@ class SessionDataRecorder:
             self._project = project
             self._device_events_since_start = 0
             self._pressure_samples_since_start = 0
+            # Cleared here, not at commit_start where pressure's is: the reads
+            # between the two are cut from the file with the rest of the
+            # window, but the last of them is the state the first read after
+            # the start is compared with.
+            self._io_digital.clear()
+            self._io_digital_samples_since_start = 0
+            self._io_channel_map = io_channel_map
             self._laser_rows = []
             self._log_rows = []
             self._nidaq_chunks = []
@@ -539,6 +624,7 @@ class SessionDataRecorder:
         with self._lock:
             self._pending_stop_end_perf = float(end_perf)
         self._stop_nidaq_thread()
+        io_channel_map = self._io_channel_map_record()
         with self._locked_then_log() as failures:
             if not self._armed or self._project is None or self._start_perf is None:
                 self._pending_stop_end_perf = None
@@ -564,6 +650,11 @@ class SessionDataRecorder:
             pressure_overruns = max(
                 0,
                 self._pressure_samples_since_start - self._pressure.capacity,
+            )
+            io_digital_columns = self._io_digital.snapshot()
+            io_digital_overruns = max(
+                0,
+                self._io_digital_samples_since_start - self._io_digital.capacity,
             )
             laser_rows = tuple(self._laser_rows)
             log_rows = tuple(self._log_rows)
@@ -597,6 +688,11 @@ class SessionDataRecorder:
                 "device_rows": device_rows,
                 "pressure_columns": pressure_columns,
                 "pressure_overruns": pressure_overruns,
+                "io_digital_columns": io_digital_columns,
+                "io_digital_overruns": io_digital_overruns,
+                # What the model says now, else what it said at arm: the
+                # connection may be gone by the time the session stops.
+                "io_channel_map": io_channel_map or self._io_channel_map,
                 "event_rows": event_rows,
                 "structured_event_overruns": self._structured_event_overruns,
                 "laser_rows": laser_rows,
@@ -747,6 +843,7 @@ class SessionDataRecorder:
         with self._lock:
             self._device_rows.clear()
             self._pressure.clear()
+            self._io_digital.clear()
 
     def add_log(self, perf_time: float, wall_time: float, message: str) -> None:
         with self._lock:
@@ -1119,6 +1216,8 @@ class SessionDataRecorder:
         self._device_events_since_start = 0
         self._board_gap_marks = {}
         self._pressure_samples_since_start = 0
+        self._io_digital_samples_since_start = 0
+        self._io_channel_map = None
         self._laser_rows = []
         self._log_rows = []
         self._nidaq_chunks = []
@@ -1195,28 +1294,15 @@ class SessionDataRecorder:
         perf_time: float,
         wall_time: float,
     ) -> None:
-        source_index = getattr(data, "index", None)
-        source_timestamp_ns = getattr(data, "timestamp_ns", None)
-        host_receive_perf = (
-            source_index / 1e9
-            if isinstance(source_index, int) and source_index > 0
-            else float(perf_time)
-        )
-        host_receive_wall = (
-            source_timestamp_ns / 1e9
-            if isinstance(source_timestamp_ns, int) and source_timestamp_ns > 0
-            else float(wall_time)
-        )
-        event_perf = getattr(data, "event_perf_time", None)
-        try:
-            event_perf = float(event_perf)
-        except (TypeError, ValueError):
-            event_perf = host_receive_perf
-        if not math.isfinite(event_perf):
-            event_perf = host_receive_perf
-        # Preserve a wall-clock value on the same host/performance-clock model
-        # used for the event. Raw receive clocks are stored separately below.
-        event_wall = host_receive_wall + event_perf - host_receive_perf
+        # The IO module's streams leave before any row work. Pressure leaves in
+        # _append_device_event, after the payload has been JSON-encoded; at an
+        # IO module's rate that encoding is most of the cost.
+        name = getattr(kind, "name", None)
+        if name == "IO_DIGITAL_STATE":
+            return self._record_io_digital(data, perf_time, wall_time)
+        if name == "IO_ANALOG_BLOCK":
+            return self._record_io_analog(data, perf_time, wall_time)
+        event_perf, event_wall = self._event_times(data, perf_time, wall_time)
         context = None
         if (
             getattr(kind, "name", None) == "STIMULUS_INPUTS"
@@ -1241,6 +1327,102 @@ class SessionDataRecorder:
             context,
             None,
         )
+
+    @staticmethod
+    def _event_times(data, perf_time, wall_time):
+        """(perf, wall) of the event a decoded message reports.
+
+        The board-aligned time the Source carries, else when the host received
+        it: the Source's own stamps from the CAN reader, else the handler's.
+        """
+        source_index = getattr(data, "index", None)
+        source_timestamp_ns = getattr(data, "timestamp_ns", None)
+        host_receive_perf = (
+            source_index / 1e9
+            if isinstance(source_index, int) and source_index > 0
+            else float(perf_time)
+        )
+        host_receive_wall = (
+            source_timestamp_ns / 1e9
+            if isinstance(source_timestamp_ns, int) and source_timestamp_ns > 0
+            else float(wall_time)
+        )
+        event_perf = getattr(data, "event_perf_time", None)
+        try:
+            event_perf = float(event_perf)
+        except (TypeError, ValueError):
+            event_perf = host_receive_perf
+        if not math.isfinite(event_perf):
+            event_perf = host_receive_perf
+        # Preserve a wall-clock value on the same host/performance-clock model
+        # used for the event. Raw receive clocks are stored separately by
+        # _append_device_event.
+        return event_perf, host_receive_wall + event_perf - host_receive_perf
+
+    def _record_io_digital(self, data, perf_time, wall_time) -> None:
+        """Append one GPIO_READ of an IO module to the digital ring.
+
+        Called on the CAN decode thread, so like _record_pressure it takes only
+        the recorder's lock and does no formatting: every value goes in numeric
+        and is rendered once, at finalization. The ring is the module's alone;
+        commands, results and pulse status are rare and stay in the device ring.
+        """
+        event_perf, event_wall = self._event_times(data, perf_time, wall_time)
+        boot_id = getattr(data, "board_boot_id", None)
+        self._note_board_gap_total(boot_id, getattr(data, "board_sequence_status", None))
+        kind = getattr(data, "board_timestamp_kind", None)
+        with self._lock:
+            self._io_digital.append((
+                event_perf,
+                event_wall,
+                int(getattr(data, "board_address", 0) or 0),
+                int(getattr(data, "state", 0) or 0),
+                _BOARD_TIMESTAMP_KINDS.index(kind) if kind in _BOARD_TIMESTAMP_KINDS else -1,
+                int(bool(getattr(data, "coalesced", False))),
+                event_perf,
+                _finite_or(getattr(data, "board_aligned_perf_time", None), -1.0),
+                int(_finite_or(boot_id, -1)),
+                int(_finite_or(getattr(data, "board_sequence", None), -1)),
+                int(_finite_or(getattr(data, "board_time_us", None), -1)),
+            ))
+            if (
+                self._start_perf is not None
+                and event_perf >= self._start_perf
+            ):
+                self._io_digital_samples_since_start += 1
+
+    def _record_io_analog(self, data, perf_time, wall_time) -> None:
+        """Keep an ANALOG_BLOCK out of the device ring.
+
+        The blocks come 500 a second and are not recorded yet: they get a spool
+        of their own, and until it exists they are dropped here rather than
+        left to fill the device ring. What the sequence tracker saw is still
+        counted, since a loss shows on whichever frame arrives next.
+        """
+        self._note_board_gap_total(
+            getattr(data, "board_boot_id", None),
+            getattr(data, "board_sequence_status", None),
+        )
+
+    def _io_channel_map_record(self) -> Optional[dict]:
+        """The IO modules' channel map as plain data, or None when there are none.
+
+        Looked up without calling the model's __getattr__: an Events-based model
+        answers a missing instance attribute with EventsException (or a fresh
+        slot), never AttributeError. A model that cannot answer costs the
+        session its map and nothing else.
+        """
+        model = self._hardware_model
+        if model is None or inspect.getattr_static(model, "io_channel_map", None) is None:
+            return None
+        try:
+            channel_map = model.io_channel_map
+            return None if channel_map is None else channel_map.as_record()
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "The IO module channel map could not be read; "
+                "the session is recorded without it")
+            return None
 
     def _record_pressure(
         self, perf_time, wall_time, data, event_perf, board_aligned_perf,
@@ -1858,6 +2040,9 @@ class SessionDataRecorder:
         latency_events_failure: str = "",
         camera_exposure_seconds=None,
         delivery_calibration=None,
+        io_digital_columns=None,
+        io_digital_overruns=0,
+        io_channel_map=None,
     ):
         session_dir = Path(project.get_session_path().location)
         streams_dir = session_dir / "streams"
@@ -1905,6 +2090,16 @@ class SessionDataRecorder:
         )
         pressure_columns = SessionDataRecorder._trim_pressure(
             pressure_columns, start_perf, end_perf,
+        )
+        io_digital = SessionDataRecorder._trim_io_digital(
+            io_digital_columns, start_perf, end_perf,
+        )
+        # A session with an IO module has the file even when nothing was read
+        # in it, so an empty stream is told from a missing one. One without has
+        # no such file.
+        io_digital_written = io_channel_map is not None or (
+            io_digital_columns is not None
+            and len(io_digital_columns["perf_time"]) > 0
         )
         nidaq_perf = SessionDataRecorder._nidaq_perf_values(
             nidaq_chunks, start_perf, end_perf,
@@ -2280,6 +2475,24 @@ class SessionDataRecorder:
                     )
             ),
         )
+        if io_digital_written:
+            atomic_publish_file(
+                streams_dir / "io_digital.csv",
+                # The rows are made anew on each call and never held as a
+                # tuple: the ring can hold millions of them.
+                lambda staged: SessionDataRecorder._write_csv(
+                    staged,
+                    _IO_DIGITAL_CSV_HEADER,
+                    SessionDataRecorder._io_digital_rows(
+                        io_digital,
+                        start_perf=start_perf,
+                        start_wall=start_wall,
+                        frame_timeline=recorded_frame_timeline,
+                    ),
+                ),
+                session_dir=session_dir,
+                generation_id=metadata_generation_id,
+            )
         SessionDataRecorder._annotate_tracking_event_files(
             streams_dir / "tracking",
             session_dir=session_dir,
@@ -2430,6 +2643,16 @@ class SessionDataRecorder:
             logging.getLogger(__name__).warning(
                 "pressure ring rolled; the newest samples were kept "
                 "and %s older one(s) were dropped", pressure_overruns)
+        if io_digital_overruns:
+            retention.append({
+                "source": "io_digital",
+                "stream": "io_digital.csv",
+                "dropped": int(io_digital_overruns),
+                "reason": "session outlived the IO module digital ring",
+            })
+            logging.getLogger(__name__).warning(
+                "IO module digital ring rolled; the newest reads were kept "
+                "and %s older one(s) were dropped", io_digital_overruns)
         if structured_event_overruns:
             incomplete_reasons.append(
                 "structured application event queue overran by "
@@ -2559,6 +2782,15 @@ class SessionDataRecorder:
                 ),
             },
         }
+        if io_digital_written:
+            alignment["streams"]["io_digital"] = SessionDataRecorder._alignment_entry(
+                "io_digital.csv",
+                io_digital["perf_time"],
+                start_perf,
+                "IO module GPIO_READ event on time.perf_counter",
+            )
+        if io_channel_map is not None:
+            alignment["ioModule"] = {"channelMap": dict(io_channel_map)}
         atomic_write_json(
             streams_dir / "alignment.json",
             alignment,
@@ -2845,6 +3077,99 @@ class SessionDataRecorder:
         first = int(np.searchsorted(perf, start_perf, side="left"))
         last = int(np.searchsorted(perf, end_perf, side="right"))
         return {name: column[first:last] for name, column in columns.items()}
+
+    @staticmethod
+    def _trim_io_digital(columns, start_perf, end_perf):
+        """The IO modules' digital reads inside the recorded boundary, in time order, with `changed`.
+
+        `changed` is a read's state xor the previous state of the same module in
+        the same boot, or -1 where there is none: a boot's first retained read,
+        or a frame with no boot id. It is worked out over every retained read,
+        in arrival order, before the window is cut, so the first read inside
+        the window is compared with the last state before it.
+
+        The window is a mask and the rows are sorted on perf_time, where
+        pressure's is a search of an array already in order: each module's
+        clock places its reads a little differently, so arrival order is not
+        quite time order.
+        """
+        if not columns or len(columns["perf_time"]) == 0:
+            kept = {name: np.zeros(0, dtype=dtype) for name, dtype in _IO_DIGITAL_FIELDS}
+            kept["changed"] = np.zeros(0, dtype=np.int64)
+            return kept
+        perf = np.asarray(columns["perf_time"], dtype=np.float64)
+        state = np.asarray(columns["state"], dtype=np.int64)
+        address = np.asarray(columns["board_address"], dtype=np.int64)
+        boot = np.asarray(columns["board_boot_id"], dtype=np.int64)
+        changed = np.full(perf.shape, -1, dtype=np.int64)
+        known = np.flatnonzero(boot >= 0)
+        key = address[known] * (1 << 33) + boot[known]
+        # Stable, so each module-and-boot run is still in arrival order.
+        by_key = np.argsort(key, kind="stable")
+        order, key = known[by_key], key[by_key]
+        same = key[1:] == key[:-1]
+        later, earlier = order[1:][same], order[:-1][same]
+        changed[later] = state[later] ^ state[earlier]
+        inside = np.flatnonzero((perf >= start_perf) & (perf <= end_perf))
+        inside = inside[np.argsort(perf[inside], kind="stable")]
+        kept = {name: np.asarray(columns[name])[inside] for name, _ in _IO_DIGITAL_FIELDS}
+        kept["changed"] = changed[inside]
+        return kept
+
+    @staticmethod
+    def _io_digital_rows(columns, *, start_perf, start_wall, frame_timeline):
+        """io_digital.csv's rows, one at a time.
+
+        Only an observed read, one made because an input changed, is placed
+        against a recorded frame. The periodic read restates a level that has
+        not necessarily changed, and is not an event.
+        """
+        observed = _BOARD_TIMESTAMP_KINDS.index("observed")
+        no_frame = (None,) * 9
+        for (
+            perf, wall, address, state, kind, coalesced, event_perf, board_perf,
+            boot_id, sequence, board_us, changed,
+        ) in zip(
+            *(columns[name].tolist() for name, _ in _IO_DIGITAL_FIELDS),
+            columns["changed"].tolist(),
+        ):
+            # The ring does not keep the Source's method. The device layer gives
+            # a read a board-aligned time exactly when it timed it by the
+            # board's clock, so that is how the two are told apart here.
+            board_timed = board_perf >= 0
+            method = "board_clock_affine" if board_timed else "host_receive_perf_time"
+            confidence = "board_timestamp" if board_timed else "host_timestamp"
+            frame = no_frame
+            if kind == observed:
+                frame = SessionDataRecorder._csv_frame_alignment_fields(
+                    SessionDataRecorder._event_alignment_record(
+                        event_perf,
+                        start_wall + event_perf - start_perf,
+                        start_perf=start_perf,
+                        start_wall=start_wall,
+                        frame_timeline=frame_timeline,
+                        method=method,
+                        confidence=confidence,
+                    )
+                )
+            yield (
+                perf,
+                perf - start_perf,
+                wall,
+                address,
+                state,
+                None if changed < 0 else changed,
+                _BOARD_TIMESTAMP_KINDS[kind] if 0 <= kind < len(_BOARD_TIMESTAMP_KINDS) else None,
+                coalesced,
+                None if boot_id < 0 else boot_id,
+                None if sequence < 0 else sequence,
+                None if board_us < 0 else board_us,
+                board_perf if board_timed else None,
+                None,  # board_ni_seconds: the clock chain's, once it is applied to events
+                event_perf,
+                method,
+                *frame,
+            )
 
     @staticmethod
     def _pressure_nidaq_indices(perf, chunks, *, ni_fit=None):

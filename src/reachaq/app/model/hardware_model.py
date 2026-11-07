@@ -36,6 +36,7 @@ from reachaq.device.compound_movement_file import CompoundMovements
 from reachaq.device.motor_configuration_file import MotorConfigurationFile
 from reachaq.device.motor_steps import MotorSteps
 from reachaq.device.io_module_control import IoModuleControl
+from reachaq.device.io_module_protocol import IoChannelMap
 from reachaq.behavior import PelletDeviceProtocol
 from reachaq.app.model.firmware_compatibility import (FirmwareCompatibility, FirmwareCompatibilityPolicy,
                                                             IoModuleCompatibilityPolicy)
@@ -2056,6 +2057,12 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         """What each IO module seen on this connection last reported, by address."""
         with self._io_module_lock:
             return dict(self._io_module_states)
+
+    @property
+    def io_channel_map(self) -> Optional[IoChannelMap]:
+        """The names this connection's IO modules give their channels, or None when it has no modules."""
+        bank = self._io_module_bank()
+        return None if bank is None else bank.channel_map
 
     @property
     def io_module_faults(self) -> Tuple[IoModuleFault, ...]:

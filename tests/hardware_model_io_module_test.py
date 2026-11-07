@@ -445,6 +445,19 @@ def test_io_module_states_are_by_address_and_a_copy(hardware):
     assert hardware.io_module_states[9].board_address == 9
 
 
+def test_the_channel_map_is_the_one_the_bank_names_outputs_by(hardware):
+    assert hardware.io_channel_map is hardware._can_device.io_modules.channel_map
+    assert hardware.io_channel_map.name == "nucleo-h1"
+
+
+def test_without_a_bank_there_is_no_channel_map(hardware_model):
+    assert hardware_model.io_channel_map is None  # not connected
+
+    hardware_model._can_device = _Device(kind="pcan_basic")  # a transport the modules cannot use
+
+    assert hardware_model.io_channel_map is None
+
+
 def test_a_last_report_from_a_closed_connection_is_not_taken_for_this_one(hardware):
     # supervisor.stop posts a last state, and the queue can deliver it after the next connection
     # has begun. That connection has not seen the module: it must not look as if it had.
