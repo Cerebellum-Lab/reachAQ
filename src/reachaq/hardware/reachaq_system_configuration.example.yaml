@@ -127,6 +127,15 @@ hardware: !HardwareConfiguration
   # Default true: after the CAN connection is lost during a move, the recovery homes the pellet
   # stage by itself. false keeps it stopped until Refresh Hardware.
   # rehomeAfterCanFailure: false
+  # IO module (board type 2) on the CAN bus; SocketCAN only. Enabled, it is required for Record.
+  ioModuleEnabled: false
+  # The longest one command may leave a power output on.
+  ioModulePowerMaxOnSeconds: 10.0
+  # 1.0 on the NUCLEO, 0.5952 on the PCB.
+  ioModuleAnalogDividerRatio: 1.0
+  # Each analog input's mode, volts or fsr; empty means all volts. The switches cannot
+  # be read over CAN, so this is the only record of them, and nothing can check it.
+  ioModuleAnalogModes: []
 inference: !InferenceConfiguration
   poseModelLocation: /opt/reachaq/models/reach_pose_model
   isEnabled: true

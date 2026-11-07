@@ -41,6 +41,10 @@ def is_io_module_address(address: int) -> bool:
     return (int(address) >> 2) & 0x3 == IO_MODULE_BOARD_TYPE
 
 
+class IoModuleUnavailable(RuntimeError):
+    """An IO module cannot be commanded now. The message says why."""
+
+
 class IoModule:
     """What the host knows of one IO module from the frames it has sent.
 
@@ -203,6 +207,40 @@ class IoModuleBank:
                 board.control.all_power_off(reason)
             except Exception:  # the other modules must not depend on this one
                 logger.exception("IO module %d: could not turn its outputs off (%s)", board.address, reason)
+
+    def estop_all(self, reason: str) -> None:
+        """Stop every module's power outputs, and refuse non-zero duties until ``release_estop_all``.
+        The frame is a broadcast, but the latch and the lease are each module's, so each is told.
+        With none seen one frame still goes, for a module on the bus not yet heard from."""
+        boards = self.boards()
+        if not boards:
+            self._broadcast_estop(True)
+        for board in boards:
+            try:
+                board.control.estop(reason)
+            except Exception:  # the other modules must not depend on this one
+                logger.exception("IO module %d: could not ESTOP it (%s)", board.address, reason)
+
+    def release_estop_all(self) -> None:
+        """Tell every module it may accept a non-zero duty again. This turns nothing on."""
+        boards = self.boards()
+        if not boards:
+            self._broadcast_estop(False)
+        for board in boards:
+            try:
+                board.control.release_estop()
+            except Exception:  # the other modules must not depend on this one
+                logger.exception("IO module %d: could not release its ESTOP", board.address)
+
+    def _broadcast_estop(self, enable: bool) -> None:
+        """One ESTOP frame, for no module in particular. It has no ACK, so this is all anyone will know."""
+        try:
+            rc = self.jc.EStop(enable)
+        except Exception:  # the transport returns -errno, but python-can raises its own
+            logger.exception("ESTOP(%d) was not sent", enable)
+            return
+        if rc != 0:
+            logger.error("ESTOP(%d) was not sent (error %d)", enable, rc)
 
     def translate(self, message: JerryCANMsg) -> Optional[Source]:
         """Read one frame from an IO module. Returns its Source, or None when it is consumed or ignored."""

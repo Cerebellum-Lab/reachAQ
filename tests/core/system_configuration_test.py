@@ -273,3 +273,59 @@ def test_a_delivery_calibration_refuses_what_no_gate_can_use(overrides, field):
 def test_a_delivery_calibration_number_written_as_text_is_read_as_a_number():
     # YAML 1.1 reads 35e-6 (a float without a dot) as text; it is still the number meant.
     assert _calibration(offset_seconds="35e-6").offset_seconds == pytest.approx(35e-6)
+def test_config_round_trips_and_old_files_default_off():
+    configuration = SystemConfiguration(
+        hardware=HardwareConfiguration(
+            io_module_enabled=True,
+            io_module_power_max_on_seconds=4.5,
+            io_module_analog_divider_ratio=0.5952,
+            io_module_analog_modes=("volts", "fsr"),
+        )
+    )
+
+    text = configuration.dump_yaml()
+    loaded = SystemConfiguration.load_yaml(io.StringIO(text)).hardware
+
+    assert "ioModuleEnabled: true" in text
+    assert "ioModulePowerMaxOnSeconds: 4.5" in text
+    assert "ioModuleAnalogDividerRatio: 0.5952" in text
+    assert loaded == configuration.hardware
+    assert loaded.io_module_analog_modes == ("volts", "fsr")
+
+    old = f"""
+!SystemConfiguration
+version: {SystemConfiguration.version}
+hardware: !HardwareConfiguration
+  pelletIdentifier: CAN
+"""
+    loaded = SystemConfiguration.load_yaml(io.StringIO(old)).hardware
+
+    assert loaded.io_module_enabled is False
+    assert loaded.io_module_power_max_on_seconds == 10.0
+    assert loaded.io_module_analog_divider_ratio == 1.0
+    assert loaded.io_module_analog_modes == ()
+
+
+def test_the_analog_modes_load_as_a_tuple():
+    text = f"""
+!SystemConfiguration
+version: {SystemConfiguration.version}
+hardware: !HardwareConfiguration
+  ioModuleAnalogModes: [volts, fsr]
+"""
+    assert SystemConfiguration.load_yaml(io.StringIO(text)).hardware.io_module_analog_modes == ("volts", "fsr")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"io_module_analog_modes": ("volts", "amps")},
+        {"io_module_power_max_on_seconds": 0},
+        {"io_module_power_max_on_seconds": float("nan")},
+        {"io_module_analog_divider_ratio": 0},
+        {"io_module_analog_divider_ratio": -1.0},
+    ),
+)
+def test_the_io_module_settings_refuse_what_cannot_work(kwargs):
+    with pytest.raises(ValueError, match=next(iter(kwargs))):
+        HardwareConfiguration(**kwargs)

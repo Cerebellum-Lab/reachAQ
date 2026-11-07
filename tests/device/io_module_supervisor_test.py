@@ -1337,6 +1337,82 @@ def test_stop_all_runs_on_every_board_and_one_failing_does_not_stop_the_rest(cap
     assert "IO module 8" in caplog.text
 
 
+def test_estop_all_latches_every_board_and_one_failing_does_not_stop_the_rest(caplog):
+    rig = Rig()
+    other = rig.bank.board(9)
+    other.control.lease = FakeLease(rig.clock)
+    other.control.lease.active = True
+    rig.control.estop = mock.Mock(side_effect=ZeroDivisionError("a bug"))
+
+    with caplog.at_level(logging.ERROR):
+        rig.bank.estop_all("test")
+
+    rig.control.estop.assert_called_once_with("test")
+    assert other.control.estop_latched
+    assert not other.control.lease.active
+    assert "IO module 8" in caplog.text
+
+
+def test_estop_all_with_no_board_seen_sends_one_frame():
+    jc = FakeJc()
+
+    IoModuleBank(jc).estop_all("test")
+
+    assert jc.estops == [True]
+
+
+def test_estop_all_with_no_board_seen_says_if_the_frame_did_not_go(caplog):
+    jc = mock.Mock()
+    jc.EStop.side_effect = OSError("no buffer space")
+    with caplog.at_level(logging.ERROR):
+        IoModuleBank(jc).estop_all("test")
+    assert "ESTOP" in caplog.text
+
+    caplog.clear()
+    jc.EStop.side_effect = None
+    jc.EStop.return_value = -105
+    with caplog.at_level(logging.ERROR):
+        IoModuleBank(jc).estop_all("test")
+    assert "ESTOP" in caplog.text
+
+
+def test_release_estop_all_releases_every_board():
+    rig = Rig()
+    other = rig.bank.board(9)
+    rig.control.estop("test")
+    other.control.estop("test")
+    for thread in threading.enumerate():
+        if thread.name.startswith("IoModuleEstop"):
+            thread.join(2)
+    rig.jc.estops.clear()
+
+    rig.bank.release_estop_all()
+
+    assert not rig.control.estop_latched and not other.control.estop_latched
+    assert rig.jc.estops == [False, False]
+
+
+def test_release_estop_all_with_no_board_seen_sends_one_frame():
+    jc = FakeJc()
+
+    IoModuleBank(jc).release_estop_all()
+
+    assert jc.estops == [False]
+
+
+def test_release_estop_all_goes_on_past_a_board_that_fails(caplog):
+    rig = Rig()
+    other = rig.bank.board(9)
+    other.control.estop("test")
+    rig.control.release_estop = mock.Mock(side_effect=ZeroDivisionError("a bug"))
+
+    with caplog.at_level(logging.ERROR):
+        rig.bank.release_estop_all()
+
+    assert not other.control.estop_latched
+    assert "IO module 8" in caplog.text
+
+
 # --- CanDevice ----------------------------------------------------------------------------------
 
 def _device(api=None, **kwargs):
@@ -1513,6 +1589,69 @@ def test_disconnect_turns_the_outputs_off_on_the_real_thread():
     assert not thread.is_alive()
     assert not board.control.lease.active
     assert sorted(frame[1] for frame in jc.pwm if frame[2] == 0) == [0, 1, 2, 3]
+
+
+def test_io_supervisor_running_is_true_from_connect_to_disconnect():
+    device = _device()
+    assert device.io_supervisor_running is False
+
+    device.connect()
+    assert device.io_supervisor_running is True
+
+    supervisor = device._io_supervisor
+    device.disconnect()
+    assert device.io_supervisor_running is False
+    assert supervisor.running is False
+
+
+def test_io_supervisor_running_is_false_once_it_is_stopping():
+    device = _device()
+    device.connect()
+    supervisor = device._io_supervisor
+    assert supervisor.running
+
+    supervisor.stop("test")
+
+    assert device.io_supervisor_running is False
+    device.disconnect()
+
+
+def test_io_supervisor_running_is_false_from_the_moment_it_is_told_to_stop():
+    # A request taken while it stops could wait for a thread about to end.
+    device = _device()
+    device.connect()
+    supervisor = device._io_supervisor
+    seen = []
+    stop_all = device.io_modules.stop_all
+    device.io_modules.stop_all = lambda reason: (
+        seen.append((supervisor._thread.is_alive(), supervisor.running)), stop_all(reason))
+
+    device.disconnect()
+
+    assert seen == [(True, False)]
+
+
+def test_io_supervisor_running_is_false_if_its_thread_has_ended():
+    device = _device()
+    device.connect()
+    supervisor = device._io_supervisor
+    thread = supervisor._thread
+    supervisor._thread = mock.Mock(is_alive=lambda: False)
+    try:
+        assert device.io_supervisor_running is False
+    finally:
+        supervisor._thread = thread
+        device.disconnect()
+
+
+def test_a_device_with_no_modules_has_no_supervisor_running():
+    device = CanDevice(can_transport=CanTransportConfiguration(kind="socketcan"))
+
+    device.connect()
+    try:
+        assert device.io_supervisor_running is False
+    finally:
+        device.disconnect()
 
 
 # --- ESTOP, resets and the echo gap, as the ticks see them ----------------------------------------

@@ -139,6 +139,12 @@ class IoModuleSupervisor:
         self._stopping = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
+    @property
+    def running(self) -> bool:
+        """Its thread is up and has not been told to stop, so what waits on a tick will get one."""
+        thread = self._thread
+        return thread is not None and thread.is_alive() and not self._stopping.is_set()
+
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="IoModuleSupervisor", daemon=True)
         self._thread.start()

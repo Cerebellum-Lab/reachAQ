@@ -1540,6 +1540,9 @@ class AppModel(ObservableObject):
 
         self._rpc_service: Optional[RpcService] = None
 
+        # Which IO module faults the operator has been told of, as (address, kind). Each is told once
+        # as it begins, under _acquisition.lock.
+        self._io_module_faults_told = frozenset()
         self._hardware.property_changed += self._on_hardware_property_changed
         self.property_changed += self._track_own_property_changed
         self._hardware.command_failed += self._on_hardware_command_failed
@@ -2438,6 +2441,7 @@ class AppModel(ObservableObject):
         ):
             return False
         self._cancel_protocol_operation(token, "recording stopped")
+        self._turn_io_module_outputs_off("session ended")
         stopped = self._behavior.algorithm.end_capture_session(reason=reason)
         if not stopped:
             self._set_session_recording_status(
@@ -2475,6 +2479,14 @@ class AppModel(ObservableObject):
 
     def stop_recording(self) -> bool:
         return self._stop_recording(RecordingEndingReason.MANUAL_STOP)
+
+    def _turn_io_module_outputs_off(self, reason: str) -> None:
+        """Every IO module power output off as a session ends. Its TTL outputs keep their state.
+        Nothing here may get in the way of what is ending the session."""
+        try:
+            self._hardware.io_all_power_off(reason)
+        except Exception:
+            logger.exception("Could not turn the IO modules' outputs off (%s)", reason)
 
     def abort_recording(
         self,
@@ -2523,6 +2535,7 @@ class AppModel(ObservableObject):
             return False
         self._aborted_session_ids.add(self._aborting_project.short_id)
         self._cancel_protocol_operation(token, "recording aborted")
+        self._turn_io_module_outputs_off("session aborted")
         self._intertrial_analysis.cancel_session()
         self._live_tracking.clear()
         self._trial_window_start = None
@@ -4796,6 +4809,7 @@ class AppModel(ObservableObject):
                 or any(camera.is_recording_enabled for camera in synchronized_reach)
             ),
         )
+        io_module_enabled = configuration.hardware.io_module_enabled
         intent = (
             (
                 SubsystemId.LIVE_INFERENCE,
@@ -4807,6 +4821,7 @@ class AppModel(ObservableObject):
                 self._hardware.requires_connection,
                 self._hardware.requires_connection,
             ),
+            (SubsystemId.CAN_IO_MODULE, io_module_enabled, io_module_enabled),
             (
                 SubsystemId.NIDAQ_STREAM,
                 configuration.hardware.nidaq_enabled
@@ -4858,6 +4873,13 @@ class AppModel(ObservableObject):
             reason="no completed pellet trial pending",
             required_for_recording=False,
         )
+        if io_module_enabled:
+            # The status has just been rewritten, and the modules already reporting may not say
+            # anything for a long time: the supervisor posts a state only when it changes. What it
+            # read before is read as new, so a fault still standing is told again.
+            with self._acquisition.lock:
+                self._io_module_faults_told = frozenset()
+            self._refresh_io_module_status()
 
     @property
     def configured_nidaq_device_names(self) -> Tuple[str, ...]:
@@ -11053,6 +11075,15 @@ class AppModel(ObservableObject):
                 else "CAN/pellet controller stopped"
             ),
         )
+        self._set_subsystem_status(
+            SubsystemId.CAN_IO_MODULE,
+            (
+                SubsystemState.STOPPED
+                if self._hardware.io_module_enabled
+                else SubsystemState.DISABLED
+            ),
+            reason="CAN connection stopped",
+        )
 
         for camera in self._cameras:
             watchdog_mon_unregister(f"camera.{camera.name}")
@@ -13019,6 +13050,8 @@ class AppModel(ObservableObject):
                 self.recording_blockers,
                 None,
             )
+        elif name == hard.IO_MODULE_STATE_PROPERTY:
+            self._refresh_io_module_status()
         elif animal is not None and name in {hard.SET_X, hard.SET_Y, hard.SET_Z}:
             # Protocol actions temporarily move the motors without redefining
             # the animal's manually configured base position.
@@ -13117,6 +13150,61 @@ class AppModel(ObservableObject):
                 SubsystemState.STOPPED,
                 reason="CAN/pellet controller stopped",
             )
+
+    def _refresh_io_module_status(self) -> None:
+        """Set the IO modules' status from what they last reported, and tell the operator of each new fault.
+
+        This is all a failure does. A recording goes on: nothing that reads a subsystem's status
+        during one stops it, and Record reads recording_blockers only as it is taken. Read and set
+        under the acquisition lock, so that two threads cannot leave the older reading behind, and
+        announced after it, as _set_laser_status_after_close is.
+        """
+        hardware = self._hardware
+        acquisition = self._acquisition
+        with acquisition.lock:
+            if (
+                not hardware.io_module_enabled
+                or not (acquisition.started or acquisition.starting)
+                or acquisition.stopping
+            ):
+                return
+            faults = hardware.io_module_faults
+            state, reason, error = self._io_module_status(faults)
+            to_tell = tuple(
+                fault for fault in faults
+                if (fault.address, fault.kind) not in self._io_module_faults_told
+            )
+            self._io_module_faults_told = frozenset((fault.address, fault.kind) for fault in faults)
+            status = acquisition.subsystems.get(SubsystemId.CAN_IO_MODULE)
+            changed = (status.state, status.reason, status.error) != (state, reason, error)
+            if changed:
+                previous = acquisition.subsystems.statuses
+                acquisition.subsystems.transition(
+                    SubsystemId.CAN_IO_MODULE, state, reason=reason, error=error,
+                )
+                current = acquisition.subsystems.statuses
+        if changed:
+            self.property_changed(self.Props.SUBSYSTEM_STATUSES, current, previous)
+            self._refresh_protocol_readiness(publish=False)
+            self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
+        for fault in to_tell:
+            self.on_error(fault.title, fault.message)
+
+    def _io_module_status(self, faults) -> Tuple[SubsystemState, str, str]:
+        """The state, reason and error the IO modules come to together: the worst module's, with
+        the text naming it. Capabilities not known yet are no verdict, so neither ready nor failed."""
+        hardware = self._hardware
+        refusal = hardware.io_module_transport_refusal
+        if refusal:
+            return SubsystemState.FAILED, "", refusal
+        if not hardware.io_module_states:
+            return SubsystemState.BLOCKED, "IO module not on the bus", ""
+        if faults:
+            return SubsystemState.FAILED, "", " ".join(fault.message for fault in faults)
+        waiting = hardware.io_modules_awaiting_capabilities
+        if waiting:
+            return SubsystemState.STARTING, f"Module {waiting[0]}: waiting for its capabilities", ""
+        return SubsystemState.READY, "IO module qualified and reporting", ""
 
     def _on_inference_property_changed(self, name: str, value, _):
         if name == InferenceModel.LIVE_POSE_STATS and value is not None:
@@ -13605,6 +13693,10 @@ class AppModel(ObservableObject):
             min_ack_timeout=loaded_hardware.min_ack_timeout,
             board_status_timeout=loaded_hardware.board_status_timeout,
             rehome_after_can_failure=loaded_hardware.rehome_after_can_failure,
+            io_module_enabled=loaded_hardware.io_module_enabled,
+            io_module_power_max_on_seconds=loaded_hardware.io_module_power_max_on_seconds,
+            io_module_analog_divider_ratio=loaded_hardware.io_module_analog_divider_ratio,
+            io_module_analog_modes=loaded_hardware.io_module_analog_modes,
         )
 
         cameras = []

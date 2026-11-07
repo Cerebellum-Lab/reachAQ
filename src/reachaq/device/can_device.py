@@ -529,6 +529,12 @@ class CanDevice(Device):
         """The IO modules on the bus, or None when they are not enabled or not possible."""
         return getattr(self._interface, "io_modules", None)
 
+    @property
+    def io_supervisor_running(self) -> bool:
+        """Whether the thread that serves the IO modules is up. Without it a non-zero duty waits for ever."""
+        supervisor = self._io_supervisor
+        return supervisor is not None and supervisor.running
+
     def _enable_io_modules(self, max_on_cap_s: float) -> None:
         interface = self._interface
         if (isinstance(interface, CanInterface)

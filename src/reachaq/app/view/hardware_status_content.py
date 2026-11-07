@@ -326,6 +326,8 @@ class HardwareStatusContent(ContentWidget):
             rows = [("adapter", self._single_line(scan_info), state)]
         rows.append(("runtime", self._can_binding(), "enabled" if is_enabled else "disabled"))
         rows.append(self._subsystem_status_row(SubsystemId.CAN_PELLET, "health"))
+        if hardware.io_module_enabled:
+            rows.append(self._subsystem_status_row(SubsystemId.CAN_IO_MODULE, "io module"))
         self._set_info(
             "can",
             self._format_device_rows(rows, self._scan_notes(scan_info)),
@@ -808,6 +810,7 @@ class HardwareStatusContent(ContentWidget):
             "firmware_compatibility",
             HardwareModel.PELLET_BOOT_CHAIN_PROPERTY,
             HardwareModel.PELLET_READY_PROPERTY,
+            "io_module_enabled",
         }:
             self._refresh_status()
         elif property_name == "pos_xyz":

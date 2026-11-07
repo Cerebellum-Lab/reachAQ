@@ -72,6 +72,7 @@ class _AppModelStub(ObservableObject):
             connected=False,
             pellet_version="",
             pellet_status_timeout_engaged=False,
+            io_module_enabled=False,
         )
         self.loaded_configuration = SimpleNamespace(
             hardware=HardwareConfiguration(
@@ -246,6 +247,51 @@ def test_rfid_runtime_and_last_scan_update_hardware_status(qapp):
         assert "reader connected" in panel.details_text
         assert "Mouse 17" in panel.details_text
         assert "#e8f5ec" in panel.header.styleSheet()
+    finally:
+        content.deleteLater()
+
+
+def test_io_module_row_appears_only_when_enabled(qapp):
+    app_model = _AppModelStub()
+    app_model.subsystem_statuses[SubsystemId.CAN_IO_MODULE.value] = SubsystemStatus(
+        SubsystemId.CAN_IO_MODULE.value,
+        SubsystemState.FAILED,
+        error="Module 8 has sent nothing for over a second.",
+    )
+    content = HardwareStatusContent(app_model)
+    try:
+        assert "io module" not in content._category_panels["can"].details_text
+
+        app_model.hardware.io_module_enabled = True
+        app_model.hardware.property_changed("io_module_enabled", True, False)
+        qapp.processEvents()
+
+        can_info = content._category_panels["can"].details_text
+        assert "io module" in can_info
+        assert "Module 8 has sent nothing for over a second." in can_info
+        assert "| failed" in can_info
+    finally:
+        content.deleteLater()
+
+
+def test_io_module_row_follows_the_status(qapp):
+    app_model = _AppModelStub()
+    app_model.hardware.io_module_enabled = True
+    content = HardwareStatusContent(app_model)
+    try:
+        assert "status unavailable" in content._category_panels["can"].details_text
+
+        app_model.subsystem_statuses[SubsystemId.CAN_IO_MODULE.value] = SubsystemStatus(
+            SubsystemId.CAN_IO_MODULE.value,
+            SubsystemState.BLOCKED,
+            reason="IO module not on the bus",
+        )
+        app_model.property_changed("subsystem_statuses", app_model.subsystem_statuses, None)
+        qapp.processEvents()
+
+        can_info = content._category_panels["can"].details_text
+        assert "IO module not on the bus" in can_info
+        assert "| blocked" in can_info
     finally:
         content.deleteLater()
 

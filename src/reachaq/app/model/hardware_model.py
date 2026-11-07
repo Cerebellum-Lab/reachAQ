@@ -25,6 +25,7 @@ from reachaq.core.message import SystemDataArgsKwargs
 from reachaq.device import (CanTransportConfiguration, CanTransportKind, DeviceConnectionProtocol, HAVE_CAN_DEVICE,
                                 DeviceConnection, CanDevice, CanFailure, CanFailureKind, CommandRefusedError,
                                 StepperConfig, ServoConfig, Device, ColorLed, Target, EmulationInterface,
+                                IoModule, IoModuleBank, IoModuleState, IoModuleUnavailable,
                                 capture_can_diagnostics)
 from reachaq.device.device_interface import (BOARD_STIM_LINE_OUTPUTS, CAPABILITY_STEPPER_MOTION_SAFETY,
                                              PelletBootChain, stepper_travel_refusal)
@@ -34,8 +35,10 @@ from reachaq.device.can_device import (DISCONNECT_STOP_REASON, default_cover_pel
 from reachaq.device.compound_movement_file import CompoundMovements
 from reachaq.device.motor_configuration_file import MotorConfigurationFile
 from reachaq.device.motor_steps import MotorSteps
+from reachaq.device.io_module_control import IoModuleControl
 from reachaq.behavior import PelletDeviceProtocol
-from reachaq.app.model.firmware_compatibility import FirmwareCompatibilityPolicy
+from reachaq.app.model.firmware_compatibility import (FirmwareCompatibility, FirmwareCompatibilityPolicy,
+                                                            IoModuleCompatibilityPolicy)
 
 logger = get_verbose_logger(__name__)
 
@@ -61,6 +64,63 @@ def _pellet_sequences(movements=None) -> Dict[str, MotorSteps]:
 _nans_offset3dTuple = Offset3DTuple.get_nan()
 
 _AXIS_NAMES = {Motor.PELLET_X_MOTOR: "X", Motor.PELLET_Y_MOTOR: "Y", Motor.PELLET_Z_MOTOR: "Z"}
+#: What ``IoModuleState.detail`` says when a module's outputs may have gone off with nobody told.
+_OUTPUTS_MAY_BE_OFF = "outputs may be off"
+#: And when silence cost it its heartbeat. ``silent`` says that for as long as it is silent.
+_MODULE_SILENT = "module silent"
+
+
+@dataclasses.dataclass(frozen=True)
+class IoModuleFault:
+    """One thing wrong with one IO module, in the words the operator reads."""
+    address: int
+    kind: str
+    title: str
+    message: str
+
+
+def _io_module_faults(state: IoModuleState, verdict: Optional[FirmwareCompatibility]) -> List[IoModuleFault]:
+    """What is wrong with one module, worst first. ``verdict`` is the policy's on its capabilities,
+    or None while they are not known, which is no fault."""
+    address = state.board_address
+    faults = []
+    if state.board_fault:
+        faults.append(IoModuleFault(
+            address, "board_fault", "IO module board fault",
+            f"Module {address} refused a power output with -EIO: its watchdog did not start. "
+            "Outputs stay off until the board is reset.",
+        ))
+    if _OUTPUTS_MAY_BE_OFF in state.detail:
+        faults.append(IoModuleFault(
+            address, "outputs_may_be_off", "IO module outputs may be off",
+            f"Module {address} missed its heartbeat ({state.detail}). Every power output is treated "
+            "as off and will not be turned back on automatically.",
+        ))
+    elif state.detail and not (state.silent and state.detail == _MODULE_SILENT):
+        # Whatever else stopped its lease. It stays until a caller goes on or the board resets.
+        faults.append(IoModuleFault(
+            address, "failed", "IO module failed",
+            f"Module {address}: {state.detail}. Its heartbeat is stopped, and no output is turned "
+            "back on automatically.",
+        ))
+    if state.silent:
+        faults.append(IoModuleFault(
+            address, "silent", "IO module silent",
+            f"Module {address} has sent nothing for over a second. Its power outputs go off by themselves.",
+        ))
+    if state.analog_state == "stopped":
+        faults.append(IoModuleFault(
+            address, "analog_stopped", "IO module analog stopped",
+            f"Module {address}: analog stream stopped ({state.analog_stop_reason or 'unknown'}). The session keeps "
+            "recording without analog data. It restarts only after the board is reset by hand.",
+        ))
+    if verdict is not None and not verdict.commands_allowed:
+        faults.append(IoModuleFault(
+            address, "not_qualified", "IO module not qualified",
+            f"Module {address}: {verdict.reason}. Inputs are recorded; outputs are refused.",
+        ))
+    return faults
+
 
 #: The reason the Hardware Control STOP button gives; the alert says the operator pressed it.
 OPERATOR_STOP_REASON = "operator STOP"
@@ -154,6 +214,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     CAN_ENABLED = "can_enabled"
     PELLET_CONTROLLER_ENABLED = "pellet_controller_enabled"
     NIDAQ_ENABLED = "nidaq_enabled"
+    IO_MODULE_ENABLED = "io_module_enabled"
+    IO_MODULE_STATE_PROPERTY = "io_module_state"
 
     PENDING_COMMAND_PROPERTY = "pending_command"
     CAN_CONNECTION_STATE_PROPERTY = "can_connection_state"
@@ -254,6 +316,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._can_enabled = True
         self._pellet_controller_enabled = True
         self._nidaq_enabled = False
+        self._io_module_enabled = False
+        self._io_module_power_max_on_seconds = HardwareConfiguration.io_module_power_max_on_seconds
 
         self._pending_tokens: Dict[UUID, Tuple[SystemCommandKind, float]] = {}
         # token -> its limit, for the pending commands that wait out delays or tones.
@@ -321,6 +385,16 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._can_is_emulation = False
         self._firmware_policy = FirmwareCompatibilityPolicy.load()
         self._firmware_compatibility = self._firmware_policy.evaluate("")
+        # Loaded when a module first says what it is: a pellet-only rig never reads it.
+        self._io_module_policy: Optional[IoModuleCompatibilityPolicy] = None
+        # Written by the message handler and by whoever closes the connection, so that a report read
+        # as the connection closes cannot be left behind by it. Nothing that can wait is done under it.
+        self._io_module_lock = threading.Lock()
+        self._io_module_states: Dict[int, IoModuleState] = {}
+        # The policy's word on each module, with none while its capabilities are not known.
+        self._io_module_verdicts: Dict[int, FirmwareCompatibility] = {}
+        # An ESTOP in force, for a module not yet seen when it came: see io_outputs.
+        self._io_estop_latched = False
         self._color_led: Optional[ColorLed] = None
 
         self._device_ack_timeout_engaged = False
@@ -820,6 +894,10 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         return self._nidaq_enabled
 
     @property
+    def io_module_enabled(self) -> bool:
+        return self._io_module_enabled
+
+    @property
     def requires_connection(self) -> bool:
         return self._can_enabled and self._pellet_controller_enabled
 
@@ -1182,6 +1260,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             config.pellet_controller_enabled,
         )
         self._set_boolean_config(self.NIDAQ_ENABLED, "_nidaq_enabled", config.nidaq_enabled)
+        # Both reach the CAN device when it is made, at the next connect.
+        self._set_boolean_config(self.IO_MODULE_ENABLED, "_io_module_enabled", config.io_module_enabled)
+        self._io_module_power_max_on_seconds = config.io_module_power_max_on_seconds
         self.set_device_ack_timeout(config.min_ack_timeout)
         self.set_board_status_timeout(config.board_status_timeout)
         self._rehome_after_can_failure = bool(config.rehome_after_can_failure)
@@ -1309,6 +1390,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             operation_callback=self._on_internal_device_operation,
             estop_callback=self._on_device_estop,
             hold_until_release=True,
+            io_module_enabled=self._io_module_enabled,
+            io_module_max_on_cap_s=self._io_module_power_max_on_seconds,
         )
         log_hardware_initialization(
             logger,
@@ -1330,6 +1413,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             name="can-device",
             failure_callback=self._on_can_failure,
         )
+        can_device.set_reader_watchdog(lambda: device_conn.watchdog_reader_perf_c)
         self._can_is_emulation = isinstance(
             can_device.device_interface, EmulationInterface,
         )
@@ -1643,6 +1727,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         if can_dev is not None:
             can_dev.property_changed -= self._can_device_property_changed
             self._can_device = None
+        self._forget_io_modules()
         prev, self._pellet_version = self._pellet_version, ""
         self._on_property_changed(self.PELLET_VERSION_PROPERTY, "", prev)
         self._set_pellet_boot_chain(None)
@@ -1690,6 +1775,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
     def _run_safety_shutdown(self, reason: str) -> None:
         logger.critical("Starting CAN safety shutdown: %s", reason)
+        # Before anything that can wait: closing the transport needs the lifecycle lock.
+        self.io_all_power_off(f"CAN safety shutdown: {reason}")
         self._emit_device_event(
             "state",
             "safety_shutdown_start",
@@ -1928,6 +2015,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             if received is not None:
                 received.set()
             return
+        if kind == SystemStatusMessageKind.IO_MODULE_STATE:
+            self._on_io_module_state(data)
+            return
         if kind != SystemStatusMessageKind.BOARD_CAPABILITIES:
             return
         self._board_wire_schema_version = int(data.wire_schema_version)
@@ -1955,6 +2045,166 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             current.to_record(),
             previous.to_record(),
         )
+
+    @property
+    def io_module_states(self) -> Dict[int, IoModuleState]:
+        """What each IO module seen on this connection last reported, by address."""
+        with self._io_module_lock:
+            return dict(self._io_module_states)
+
+    @property
+    def io_module_faults(self) -> Tuple[IoModuleFault, ...]:
+        """What is wrong with the IO modules now, by address, and worst first for each."""
+        with self._io_module_lock:
+            states, verdicts = dict(self._io_module_states), dict(self._io_module_verdicts)
+        return tuple(
+            fault
+            for address, state in sorted(states.items())
+            for fault in _io_module_faults(state, verdicts.get(address))
+        )
+
+    @property
+    def io_modules_awaiting_capabilities(self) -> Tuple[int, ...]:
+        """The modules seen whose capabilities are not known yet, so nothing is decided of them."""
+        return tuple(
+            address for address, state in sorted(self.io_module_states.items())
+            if state.capabilities is None
+        )
+
+    @property
+    def io_module_transport_refusal(self) -> str:
+        """Why this transport cannot reach an IO module, or empty when it can."""
+        can_device = self._can_device
+        try:
+            transport = (
+                CanTransportConfiguration.from_environment()
+                if can_device is None
+                else can_device.can_transport_configuration
+            )
+        except Exception:
+            logger.exception("Could not determine the CAN transport for the IO modules")
+            return ""  # connecting will say so too
+        return "" if transport.kind is CanTransportKind.SOCKETCAN else "IO module requires SocketCAN"
+
+    def io_outputs(self, address: int = 8) -> IoModuleControl:
+        """The commands to one IO module, when they can be carried out.
+
+        Raises ``IoModuleUnavailable`` when they cannot: a request for an output is served by the
+        supervisor, so with no supervisor running on an open bus its Future would never resolve. A
+        module first seen after an ``io_estop`` starts latched, and is sent the ESTOP again: it
+        may have missed it, or have reset since.
+        """
+        if not self._io_module_enabled:
+            raise IoModuleUnavailable("IO modules are disabled in the configuration")
+        can_device = self._can_device
+        if can_device is None or not can_device.connected:
+            raise IoModuleUnavailable("the CAN device is not connected")
+        if can_device.io_modules is None:
+            raise IoModuleUnavailable(self.io_module_transport_refusal or "this CAN connection has no IO modules")
+        if not can_device.io_supervisor_running:
+            raise IoModuleUnavailable("the IO module supervisor is not running")
+        board = self._seen_io_module(address)
+        if board is None:
+            raise IoModuleUnavailable(f"IO module {address} has not been seen on the bus")
+        control = board.control
+        if self._io_estop_latched and not control.estop_latched:
+            control.estop("first seen after an ESTOP")
+        return control
+
+    def io_all_power_off(self, reason: str) -> None:
+        """Every power output of every IO module off, and every lease stopped. TTL outputs keep their
+        state. It does not wait for the ACKs. It never raises: its callers are on their way out."""
+        try:
+            bank = self._io_module_bank()
+            if bank is not None:
+                bank.stop_all(reason)
+        except Exception:
+            logger.exception("Could not turn the IO modules' outputs off (%s)", reason)
+
+    def io_estop(self, reason: str) -> None:
+        """Stop every IO module's power outputs, and refuse non-zero duties until ``io_release_estop``,
+        on modules not seen yet and connections not made yet too. TTL outputs are not touched: a
+        line held high stays high (firmware README). It never raises."""
+        self._io_estop_latched = True
+        try:
+            bank = self._io_module_bank()
+            if bank is None:
+                logger.warning("IO module ESTOP (%s) with no CAN connection to send it on", reason)
+            else:
+                bank.estop_all(reason)
+        except Exception:
+            logger.exception("Could not send the IO module ESTOP (%s)", reason)
+
+    def io_release_estop(self) -> None:
+        """Let every IO module accept a non-zero duty again. This turns nothing on: the outputs stay
+        off until a caller asks. A module whose frame could not go stays latched, and so does this."""
+        bank = self._io_module_bank()
+        if bank is not None:
+            bank.release_estop_all()
+        self._io_estop_latched = bank is not None and any(board.control.estop_latched for board in bank.boards())
+
+    def _io_module_bank(self) -> Optional[IoModuleBank]:
+        can_device = self._can_device
+        return None if can_device is None else can_device.io_modules
+
+    def _seen_io_module(self, address: int) -> Optional[IoModule]:
+        """The module at ``address`` on this connection, if it has been heard from. Not ``bank.board``,
+        which makes one."""
+        bank = self._io_module_bank()
+        if bank is None:
+            return None
+        return next((board for board in bank.boards() if board.address == address), None)
+
+    def _on_io_module_state(self, state: IoModuleState) -> None:
+        """Qualify a module on what it says of itself, and publish its state.
+
+        It has a policy of its own, and nothing here reads or writes the pellet's. Capabilities not
+        known yet (a new boot clears them) are no verdict: commands stay refused, and what an
+        earlier boot was allowed says nothing of this one.
+        """
+        address = state.board_address
+        verdict = self._judge_io_module(state)
+        with self._io_module_lock:
+            board = self._seen_io_module(address)
+            if board is None:
+                # A stopping supervisor's last report, read after its connection has closed.
+                logger.debug("Ignoring the state of IO module %s: not seen on this connection", address)
+                return
+            if verdict is None:
+                self._io_module_verdicts.pop(address, None)
+            else:
+                self._io_module_verdicts[address] = verdict
+            previous = self._io_module_states.get(address)
+            self._io_module_states[address] = state
+        if verdict is None:
+            board.control.set_commands_allowed(False, "its capabilities are not known yet")
+        else:
+            board.control.set_commands_allowed(verdict.commands_allowed, verdict.reason)
+        self._on_property_changed(self.IO_MODULE_STATE_PROPERTY, state, previous)
+
+    def _judge_io_module(self, state: IoModuleState) -> Optional[FirmwareCompatibility]:
+        if state.capabilities is None:
+            return None
+        if self._io_module_policy is None:
+            try:
+                self._io_module_policy = IoModuleCompatibilityPolicy.load()
+            except Exception as error:
+                logger.exception("Could not read the IO module firmware policy")
+                return FirmwareCompatibility(
+                    version="",
+                    supported=False,
+                    board_type="io_module",
+                    reason=f"The IO module firmware policy could not be read ({error})",
+                )
+        return self._io_module_policy.evaluate(state.board_address, state.capabilities, state.wire_schema_version)
+
+    def _forget_io_modules(self) -> None:
+        """Their connection is closed, and what they said went with it. An ESTOP in force does not."""
+        with self._io_module_lock:
+            previous, self._io_module_states = self._io_module_states, {}
+            self._io_module_verdicts = {}
+        if previous:
+            self.property_changed(self.IO_MODULE_STATE_PROPERTY, None, None)
 
     def set_can_latency_observer(self, observer) -> None:
         """Route CAN command latency stages to the session's latency record."""
@@ -1999,6 +2249,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         return tok
 
     def _on_can_failure(self, failure: CanFailure) -> None:
+        # First: the diagnostics below run a subprocess, and an output must not wait for them.
+        self.io_all_power_off(f"CAN failure: {failure.error}")
         if (
             failure.kind in {
                 CanFailureKind.TRANSPORT,
