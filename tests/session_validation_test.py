@@ -1583,6 +1583,7 @@ def _io_session(tmp_path, *, blocks=_IO_CLEAN_BLOCKS, reads=_IO_CLEAN_READS, end
                 "board_sequence": np.arange(len(blocks), dtype=np.int64),
                 "host_perf_time": np.array([b[2] for b in blocks], dtype=np.float64),
                 "event_perf_time": np.array([b[2] for b in blocks], dtype=np.float64),
+                "captured_event_perf_time": np.array([b[2] for b in blocks], dtype=np.float64),
                 "board_ni_seconds": np.full(len(blocks), np.nan),
             }
             group.create_dataset("samples", data=np.zeros((len(blocks), 16), dtype=np.uint16))
@@ -1799,6 +1800,19 @@ def test_validator_fails_an_analog_file_whose_datasets_disagree(tmp_path):
 
     assert result.status.value == "fail", result.message
     assert "board_boot_id" in result.message
+
+
+def test_validator_fails_an_analog_file_without_the_captured_event_time(tmp_path):
+    # Without it the moved time is the only one the file has, and the raw evidence is gone.
+    import h5py
+    root = _io_session(tmp_path)
+    with h5py.File(root / "streams/io_analog.h5", "a") as store:
+        del store["board_8/instance_0/captured_event_perf_time"]
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "captured_event_perf_time" in result.message
 
 
 def test_validator_fails_a_digital_file_without_the_columns_it_reads(tmp_path):

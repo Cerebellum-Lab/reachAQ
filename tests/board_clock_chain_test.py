@@ -949,6 +949,28 @@ def test_mapper_refuses_a_board_row_past_the_last_barcode_though_claps_cover_it(
     assert mapper.ni_seconds(PELLET_BOOT, _us(to_timekeeper.x_max)) is None
 
 
+def test_mapper_refuses_a_board_row_before_the_first_barcode_though_claps_cover_it():
+    # Tick 1 plays before the NI-DAQ recorded anything, so its barcode is not on the line and its clap is
+    # pre-roll. The board's claps start 0.2 s before the first barcode the timekeeper's link rests on:
+    # a row in between has clap evidence, and reaches NI time only by carrying the timekeeper's link
+    # back past its first barcode edge, which is extrapolation as the other end is.
+    rows, channels, indices = clock_rig(
+        io_eras=[(IO_BOOT, IO_CLOCK, 1, 38, -0.5)],
+        pellet_eras=[(PELLET_BOOT, PELLET_CLOCK, -20.0, 100.0)],
+        ni_seconds=40.0, rate=MAPPER_RATE,
+    )
+    record = _chain(rows, channels, indices, rate=MAPPER_RATE)
+    mapper = chain.event_mapper(record, NI_TO_HOST)
+    (board,) = record["boards"]
+    to_timekeeper = clocks.fit_from_record(board["toTimekeeper"])
+    first_edge = float(to_timekeeper.inverse(record["timekeeper"]["toNi"]["x_min"]))
+    assert first_edge > to_timekeeper.x_min + 0.1
+
+    assert mapper.ni_seconds(PELLET_BOOT, _us(first_edge) + 2) is not None
+    assert mapper.ni_seconds(PELLET_BOOT, _us(first_edge) - 2) is None
+    assert mapper.ni_seconds(PELLET_BOOT, _us(to_timekeeper.x_min) + 2) is None
+
+
 def test_mapper_refuses_an_unknown_boot():
     mapper = chain.event_mapper(_mapper_record(), NI_TO_HOST)
 

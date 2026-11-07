@@ -469,6 +469,7 @@ def test_io_digital_rows_are_converted_to_python_a_chunk_at_a_time():
 
     rows = list(SessionDataRecorder._io_digital_rows(
         columns, start_perf=START_PERF, start_wall=START_WALL, frame_timeline={"status": "unavailable"},
+        chain_frame_confidence="writer_timestamp",
     ))
 
     assert [row[4] for row in rows] == list(range(count))  # the state: every row once, in order
@@ -555,7 +556,7 @@ def test_pellet_only_session_writes_no_io_files(tmp_path):
     pressure_header, pressure_rows = _csv_rows(streams / "pressure.csv")
     # Every column in the place it has always had, and the chain's one after them, blank with no chain.
     assert device_header == [*DEVICE_HEADER, "board_ni_seconds"]
-    assert pressure_header == [*PRESSURE_HEADER, "board_ni_seconds"]
+    assert pressure_header == [*PRESSURE_HEADER, "board_ni_seconds", "board_boot_id"]
     assert [row["kind"] for row in device_rows] == ["TONE_STATUS"]
     assert len(pressure_rows) == 1
     assert device_rows[0]["board_ni_seconds"] == "" and pressure_rows[0]["board_ni_seconds"] == ""
@@ -1773,9 +1774,96 @@ def test_device_row_moves_to_chain_tier_and_keeps_raw_columns(tmp_path):
     assert expected != min(frame_id for frame_id, perf in frame_perf.items() if perf >= aligned)
     assert float(row["event_to_frame_start_seconds"]) == pytest.approx(frame_perf[expected] - event_perf, abs=1e-6)
     assert row["alignment_method"].startswith("board_clock_chain_via_")
-    assert row["alignment_confidence"] == "nidaq_chain"
+    # The event is on the NI timeline, but the frames it is placed against are the writer's.
+    assert row["alignment_confidence"] == "writer_timestamp"
     # The file is still in perf_time order.
     assert _is_sorted([float(item["perf_time"]) for item in device_rows])
+
+
+def _as_ni_verified(monkeypatch):
+    """The recorder's frame timeline and camera alignment as an NI-verified session has them: the
+    method and the confidence the tone path reads, over the capture the test has."""
+    loaded = SessionDataRecorder._load_recorded_frame_timeline
+    matched = SessionDataRecorder._match_camera_nidaq_edge
+    monkeypatch.setattr(
+        SessionDataRecorder, "_load_recorded_frame_timeline",
+        staticmethod(lambda *args, **kwargs: {
+            **loaded(*args, **kwargs), "method": "nidaq_camera_exposure_timeline_verified_by_writer"}))
+    monkeypatch.setattr(
+        SessionDataRecorder, "_match_camera_nidaq_edge",
+        staticmethod(lambda *args, **kwargs: {**matched(*args, **kwargs), "confidence": "hardware_edge"}))
+
+
+def test_chain_rows_on_an_ni_verified_frame_timeline_carry_the_cameras_confidence(tmp_path, monkeypatch):
+    _as_ni_verified(monkeypatch)
+    rows, channels, _ = synthetic_rig()
+    true_ni, io_ni = io_to_ni(pellet_to_io(PELLET_SECOND)), io_to_ni(IO_SECOND)
+    aligned = 1000.0 + true_ni + 0.003
+    event = _timed_row("PELLET_SENT", PELLET_BOOT, 7000, int(PELLET_SECOND * 1e6), aligned + 0.002, aligned=aligned)
+    io_perf = 1000.0 + io_ni + 0.003
+    digital = _PressureRing(4, fields=_IO_DIGITAL_FIELDS)
+    digital.append((io_perf, io_perf + 1000.0, 8, 1, _BOARD_TIMESTAMP_KINDS.index("observed"), 0, io_perf, io_perf,
+                    IO_BOOT, 1, int(IO_SECOND * 1e6)))
+    digital.append((io_perf + 0.5, io_perf + 1000.5, 8, 1, _BOARD_TIMESTAMP_KINDS.index("observed"), 0, io_perf + 0.5,
+                    io_perf + 0.5, 0xBAD, 1, 1_000))
+
+    _, session_dir = _chain_session(
+        tmp_path, 73, (*rows, event), channels, frames=_frames_around(1000.0 + true_ni, each_side=50),
+        io_digital_columns=digital.snapshot(), io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record())
+
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    row = next(item for item in device_rows if item["kind"] == "PELLET_SENT")
+    assert row["event_timing_confidence"] == "nidaq_chain"
+    assert row["alignment_method"].startswith("board_clock_chain_via_nidaq_camera_exposure_timeline")
+    assert row["alignment_confidence"] == "hardware_edge"
+    # A row the chain does not cover is labeled as it always was.
+    left = next(item for item in device_rows if item["event_timing_confidence"] != "nidaq_chain" and item["frame_id"])
+    assert left["alignment_confidence"] == left["event_timing_confidence"]
+    _, digital_rows = _csv_rows(session_dir / "streams" / "io_digital.csv")
+    assert [row["event_timestamp_method"] for row in digital_rows] == ["board_clock_chain", "board_clock_affine"]
+    assert digital_rows[0]["alignment_confidence"] == "hardware_edge"
+    assert digital_rows[1]["alignment_confidence"] == "board_timestamp"
+
+
+@pytest.mark.parametrize("timeline, alignment, expected", [
+    ({"method": "nidaq_camera_exposure_timeline_verified_by_writer"}, {"confidence": "hardware_edge"}, "hardware_edge"),
+    ({"method": "nidaq_camera_exposure_timeline_verified_by_writer"}, {"confidence": "ambiguous_hardware_edge"},
+     "ambiguous_hardware_edge"),
+    ({"method": "nidaq_camera_exposure_timeline_verified_by_writer"}, {}, "writer_timestamp"),
+    ({"method": "finalized_recorded_camera_writer_timeline"}, {"confidence": "hardware_edge"}, "writer_timestamp"),
+    ({}, None, "writer_timestamp"),
+], ids=["verified", "verified_but_ambiguous", "verified_with_no_alignment", "writer_timeline", "no_timeline"])
+def test_a_frame_association_is_as_confident_as_the_timeline_it_is_placed_on(timeline, alignment, expected):
+    assert SessionDataRecorder._frame_association_confidence(timeline, alignment) == expected
+
+
+def test_a_chain_row_moved_before_the_first_frame_or_after_the_last_names_that_frame_and_says_so(tmp_path):
+    rows, channels, _ = synthetic_rig()
+    center = 1000.0 + io_to_ni(pellet_to_io(PELLET_SECOND))
+
+    def pellet_row(offset_seconds, sequence):
+        board_s = PELLET_SECOND + offset_seconds
+        host = 1000.0 + io_to_ni(pellet_to_io(board_s)) + 0.003
+        return _timed_row("PELLET_SENT", PELLET_BOOT, sequence, int(board_s * 1e6), host + 0.002, aligned=host)
+
+    # The ledger is 100 frames 1 ms apart around the event at PELLET_SECOND; these are 0.1 s on either side.
+    early, inside, late = pellet_row(-0.1, 7000), pellet_row(0.0, 7001), pellet_row(0.1, 7002)
+
+    _, session_dir = _chain_session(
+        tmp_path, 84, (*rows, early, inside, late), channels, frames=_frames_around(center))
+
+    _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    first, middle, last = (
+        next(item for item in device_rows if item["kind"] == "PELLET_SENT" and item["board_sequence"] == str(sequence))
+        for sequence in (7000, 7001, 7002))
+    for row in (first, middle, last):
+        assert row["event_timestamp_method"] == "board_clock_chain"
+    assert (first["frame_id"], first["frame_relation"]) == ("100", "first_recorded_frame_at_or_after_event")
+    assert float(first["event_to_frame_start_seconds"]) > 0.04    # the first frame is well after the event
+    assert middle["frame_relation"] == "first_recorded_frame_at_or_after_event"
+    assert 100 < int(middle["frame_id"]) < 199
+    assert (last["frame_id"], last["frame_relation"]) == ("199", "last_recorded_frame_before_event")
+    assert float(last["event_to_frame_start_seconds"]) < -0.04    # the last frame is well before it
 
 
 def test_the_alignment_says_what_the_tier_did(tmp_path):
@@ -1878,6 +1966,8 @@ def test_pressure_and_io_streams_get_ni_seconds(tmp_path):
     io_event = float(ni_to_host.map(io_mapped))
 
     _, pressure_rows = _csv_rows(streams / "pressure.csv")
+    # The boot the board time is of, so the chain time can be worked out again from the file; blank where none.
+    assert [row["board_boot_id"] for row in pressure_rows] == [str(PELLET_BOOT), ""]
     assert float(pressure_rows[0]["board_ni_seconds"]) == pytest.approx(pellet_mapped, abs=1e-9)
     assert float(pressure_rows[0]["event_perf_time"]) == pytest.approx(float(ni_to_host.map(pellet_mapped)), abs=1e-9)
     assert float(pressure_rows[0]["event_offset_seconds"]) == pytest.approx(
@@ -1894,7 +1984,7 @@ def test_pressure_and_io_streams_get_ni_seconds(tmp_path):
     assert float(edge["board_ni_seconds"]) == pytest.approx(io_mapped, abs=1e-9)
     assert float(edge["event_perf_time"]) == pytest.approx(io_event, abs=1e-9)
     assert edge["event_timestamp_method"] == "board_clock_chain"
-    assert edge["alignment_confidence"] == "nidaq_chain"
+    assert edge["alignment_confidence"] == "writer_timestamp"
     assert float(edge["perf_time"]) == io_perf
     assert float(edge["board_aligned_perf_time"]) == io_perf
     assert float(edge["event_to_frame_start_seconds"]) >= 0
@@ -1909,6 +1999,9 @@ def test_pressure_and_io_streams_get_ni_seconds(tmp_path):
         assert group["host_perf_time"][0] == pytest.approx(io_perf + RECEIVE_LAG)
         assert np.isnan(group["board_ni_seconds"][1])
         assert group["event_perf_time"][1] == pytest.approx(io_perf + 0.5, abs=1e-9)
+        # The time as captured, TIME_SYNC's, stays beside the moved one: it is not otherwise kept.
+        assert group["captured_event_perf_time"][:].tolist() == [io_perf, io_perf + 0.5]
+        assert group["captured_event_perf_time"].dtype == np.float64
 
 
 def test_the_session_window_is_the_captured_times_not_the_chains(tmp_path):
@@ -1923,10 +2016,10 @@ def test_the_session_window_is_the_captured_times_not_the_chains(tmp_path):
     spool.append(_io_block(start, boot=IO_BOOT, sequence=int(IO_SECOND * 1e6) // 2_000), start + RECEIVE_LAG)
     project = _project(tmp_path, 76)
 
-    SessionDataRecorder._write_session(
+    result = SessionDataRecorder._write_session(
         project, start, start + 1000.0, CHAIN_END, (*rows, event), (), (), _chain_chunks(channels),
         io_digital_columns=digital.snapshot(), io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record(),
-        io_analog_snapshot=spool.close())
+        io_analog_snapshot=spool.close(), source_manifest=IO_SOURCES)
 
     session_dir = Path(project.get_session_path().location)
     _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
@@ -1936,6 +2029,11 @@ def test_the_session_window_is_the_captured_times_not_the_chains(tmp_path):
     assert float(digital_rows[0]["event_perf_time"]) < start
     with _analog_h5(session_dir) as published:
         assert published["board_8/instance_0/event_perf_time"][0] < start
+        assert published["board_8/instance_0/captured_event_perf_time"][0] == start
+    # The source's extents are the captured times too: the block is at the start, not before it.
+    analog = _sources(result)["io_module.analog"]
+    assert analog["firstOffsetSeconds"] == pytest.approx(0.0, abs=1e-9)
+    assert analog["lastOffsetSeconds"] == pytest.approx(0.0, abs=1e-9)
 
 
 def test_v2_3_0_pellet_rows_with_no_trailer_are_untouched(tmp_path):
@@ -2027,6 +2125,78 @@ def test_a_mapper_that_raises_costs_the_session_only_the_tier(tmp_path, monkeypa
     assert result["boardClockChain"]["status"] == "fitted"
     _, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
     assert not any(row["board_ni_seconds"] for row in device_rows)
+
+
+@pytest.mark.parametrize("method", ("ni_seconds_array", "perf_times"))
+def test_a_mapper_that_raises_when_it_maps_costs_the_session_only_the_tier(tmp_path, monkeypatch, caplog, method):
+    # event_mapper built it; it is what it does to a row that fails. Nothing moves, in any stream.
+    def explode(*_args):
+        raise ArithmeticError(f"synthetic {method} failure")
+
+    monkeypatch.setattr(recorder_module.board_clock_chain.BoardEventMapper, method, explode)
+    rows, channels, _ = synthetic_rig()
+    io_perf = 1000.0 + io_to_ni(IO_SECOND) + 0.003
+    pressure = _PressureRing(4)
+    pressure.append((1020.0, 2020.0, 0, 2048, 1020.0, 1020.0, 1, int(PELLET_SECOND * 1e6), PELLET_BOOT))
+    digital = _PressureRing(4, fields=_IO_DIGITAL_FIELDS)
+    digital.append((io_perf, io_perf + 1000.0, 8, 1, 1, 0, io_perf, io_perf, IO_BOOT, 1, int(IO_SECOND * 1e6)))
+    spool = IoAnalogSpool(tmp_path / "capture.h5")
+    spool.append(_io_block(io_perf, boot=IO_BOOT, sequence=int(IO_SECOND * 1e6) // 2_000), io_perf + RECEIVE_LAG)
+
+    with caplog.at_level("ERROR"):
+        result, session_dir = _chain_session(
+            tmp_path, 82, rows, channels, frames=_frames_around(io_perf), pressure_columns=pressure.snapshot(),
+            io_digital_columns=digital.snapshot(), io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record(),
+            io_analog_snapshot=spool.close())
+
+    applied = _alignment(session_dir)["boardClockChain"]["applied"]
+    assert applied["applied"] is False
+    assert f"board clock chain not applied: ArithmeticError: synthetic {method} failure" in applied["reason"]
+    assert (applied["rows"], applied["skippedNoLink"], applied["skippedOutsideSpan"]) == (0, 0, 0)
+    assert result["boardClockChain"]["applied"] == applied
+    assert "could not be applied" in caplog.text
+    streams = session_dir / "streams"
+    _, device_rows = _csv_rows(streams / "device.csv")
+    assert device_rows and not any(row["board_ni_seconds"] for row in device_rows)
+    assert not any(row["event_timestamp_method"] == "board_clock_chain" for row in device_rows)
+    _, pressure_rows = _csv_rows(streams / "pressure.csv")
+    assert pressure_rows[0]["board_ni_seconds"] == "" and float(pressure_rows[0]["event_perf_time"]) == 1020.0
+    _, digital_rows = _csv_rows(streams / "io_digital.csv")
+    assert digital_rows[0]["board_ni_seconds"] == ""
+    assert float(digital_rows[0]["event_perf_time"]) == pytest.approx(io_perf)
+    with _analog_h5(session_dir) as published:
+        assert np.isnan(published["board_8/instance_0/board_ni_seconds"][:]).all()
+        assert published["board_8/instance_0/event_perf_time"][0] == pytest.approx(io_perf)
+    assert _alignment(session_dir)["sessionComplete"] is True
+
+
+def test_a_mapper_that_raises_for_the_analog_file_only_leaves_the_analog_rows_at_their_tier(
+        tmp_path, monkeypatch, caplog):
+    # The device rows were moved; the analog slabs are mapped later, with the same mapper.
+    real = SessionDataRecorder._with_chain_times
+
+    def only_the_analog_slabs_fail(columns, mapper):
+        if mapper is not None and "samples" in columns:
+            raise ArithmeticError("synthetic analog failure")
+        return real(columns, mapper)
+
+    monkeypatch.setattr(SessionDataRecorder, "_with_chain_times", staticmethod(only_the_analog_slabs_fail))
+    rows, channels, _ = synthetic_rig()
+    io_perf = 1000.0 + io_to_ni(IO_SECOND) + 0.003
+    spool = IoAnalogSpool(tmp_path / "capture.h5")
+    spool.append(_io_block(io_perf, boot=IO_BOOT, sequence=int(IO_SECOND * 1e6) // 2_000), io_perf + RECEIVE_LAG)
+
+    with caplog.at_level("ERROR"):
+        result, session_dir = _chain_session(
+            tmp_path, 83, rows, channels, io_channel_map=NUCLEO_H1_CHANNEL_MAP.as_record(),
+            io_analog_snapshot=spool.close())
+
+    assert result["boardClockChain"]["applied"]["applied"] is True
+    with _analog_h5(session_dir) as published:
+        assert published["board_8/instance_0/samples"].shape[0] == 1
+        assert np.isnan(published["board_8/instance_0/board_ni_seconds"][:]).all()
+        assert published["board_8/instance_0/event_perf_time"][0] == pytest.approx(io_perf)
+    assert "synthetic analog failure" in caplog.text
 
 
 def test_the_pressure_ring_keeps_the_board_boot():

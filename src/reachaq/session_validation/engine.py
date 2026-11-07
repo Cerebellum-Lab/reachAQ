@@ -1418,7 +1418,7 @@ _IO_ANALOG_END_SLACK_SECONDS = 1.0
 _IO_STOP_ALIGNMENT_SECONDS = 0.1
 _IO_ANALOG_DATASETS = (
     "samples", "board_time_us", "board_boot_id", "board_sequence",
-    "host_perf_time", "event_perf_time", "board_ni_seconds",
+    "host_perf_time", "event_perf_time", "board_ni_seconds", "captured_event_perf_time",
 )
 
 

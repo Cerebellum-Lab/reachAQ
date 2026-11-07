@@ -106,7 +106,7 @@ def test_pressure_buffer_starts_small_and_grows_only_as_needed():
     assert ring.allocated == _PressureRing.INITIAL_CAPACITY
 
     for index in range(_PressureRing.INITIAL_CAPACITY + 1):
-        ring.append((float(index), 0.0, 0, index, float(index), -1.0, -1, -1))
+        ring.append((float(index), 0.0, 0, index, float(index), -1.0, -1, -1, -1))
 
     assert ring.allocated == _PressureRing.INITIAL_CAPACITY * 2
     assert ring.capacity == 3_000_000
@@ -120,7 +120,7 @@ def test_pressure_buffer_starts_small_and_grows_only_as_needed():
 def test_pressure_buffer_never_grows_past_its_cap():
     ring = _PressureRing(4)
     for index in range(10):
-        ring.append((float(index), 0.0, 0, index, float(index), -1.0, -1, -1))
+        ring.append((float(index), 0.0, 0, index, float(index), -1.0, -1, -1, -1))
     assert ring.allocated == 4
     assert list(ring.snapshot()["counts"]) == [6, 7, 8, 9]
 
@@ -128,7 +128,7 @@ def test_pressure_buffer_never_grows_past_its_cap():
 def test_pressure_ring_keeps_the_newest_samples_when_it_wraps():
     ring = _PressureRing(3)
     for index in range(5):
-        ring.append((float(index), 0.0, 0, index, float(index), -1.0, -1, -1))
+        ring.append((float(index), 0.0, 0, index, float(index), -1.0, -1, -1, -1))
 
     columns = ring.snapshot()
     assert list(columns["counts"]) == [2, 3, 4]
@@ -160,11 +160,12 @@ def test_pressure_nidaq_index_places_each_sample_in_its_ni_sample():
 
 
 def _columns(samples):
+    """Column dict of samples (perf, wall, instance, counts, event, aligned, sequence, board_us[, boot])."""
     names = ("perf_time", "wall_time", "instance", "counts",
              "event_perf_time", "board_aligned_perf_time",
-             "board_sequence", "board_time_us")
+             "board_sequence", "board_time_us", "board_boot_id")
     return {
-        name: np.array([sample[position] for sample in samples])
+        name: np.array([sample[position] if position < len(sample) else -1 for sample in samples])
         for position, name in enumerate(names)
     }
 
@@ -199,8 +200,8 @@ def _write_session_with_pressure(tmp_path, pressure_columns):
 def test_pressure_csv_carries_the_master_clock_and_the_nidaq_index(tmp_path):
     columns = _columns([
         (9.9, 99.9, 0, 100, 9.9, -1.0, -1, -1),      # before the boundary
-        (10.0, 100.0, 0, 2048, 10.0, 10.0, 7, 900),
-        (11.0, 101.0, 1, 4095, 11.0, 11.0, 8, 901),
+        (10.0, 100.0, 0, 2048, 10.0, 10.0, 7, 900, -1),
+        (11.0, 101.0, 1, 4095, 11.0, 11.0, 8, 901, 0x1234),
         (12.1, 102.1, 0, 300, 12.1, -1.0, -1, -1),   # after the boundary
     ])
 
@@ -218,6 +219,8 @@ def test_pressure_csv_carries_the_master_clock_and_the_nidaq_index(tmp_path):
     # Each sample names the NI-DAQ sample it landed within.
     assert rows[0]["nidaq_sample_index"] == "1"
     assert rows[1]["nidaq_sample_index"] == "2"
+    # And the board boot its board time is of, blank for a sample with none.
+    assert [row["board_boot_id"] for row in rows] == ["", "4660"]
 
 
 def test_a_pressure_sample_after_the_last_nidaq_sample_has_no_index(tmp_path):

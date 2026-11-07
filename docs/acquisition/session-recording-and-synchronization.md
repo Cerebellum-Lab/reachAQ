@@ -375,7 +375,12 @@ relative times, event-to-frame delay, relation, alignment method, and confidence
 Device/CAN association uses `event_perf_time` and carries its confidence. A row
 labeled `host_timestamp` or `board_timestamp` is not hardware timing unless a
 separately wired NI confirmation exists; one labeled `nidaq_chain` is on the NI
-timeline, through the clock chain.
+timeline, through the clock chain. That label stays in `event_timing_confidence`,
+but the association's `alignment_confidence` on such a row is the frame side's, as
+for tone confirmations: `writer_timestamp` while the frames it is looked up in are
+the writer's ledger, and the camera alignment's confidence (`hardware_edge`) when
+that timeline is NI-verified. An event on the NI timeline placed in a timeline
+that is not is only as sure of its frame as that timeline.
 
 Pellet-board tone events are stored here. Electrical tone confirmations wired to
 NI-DAQ are separate signals in `nidaq.h5`; `alignment.json` correlates the two.
@@ -444,6 +449,11 @@ Its datasets, one row per block, are:
 - `host_perf_time`, when the host received the block, and `event_perf_time`, the
   clock chain's time of its first scan where the chain covers it, else the
   board-aligned time when the board's clock timed it, else the receive time;
+- `captured_event_perf_time`: the board-aligned time of the block's first scan when
+  the board's clock timed it, else the receive time, as captured before the chain
+  moves `event_perf_time`. A block is kept by it, the source's first and last
+  offsets are its, and where the chain moved a block it is the only copy of the
+  board-aligned (TIME_SYNC) time;
 - `board_ni_seconds`: the NI time of the block's first scan on the clock chain, and
   NaN where the chain does not cover it.
 
@@ -451,9 +461,8 @@ The group's attributes are `channel_count`, `scan_count`, `scan_period_us`,
 `channel_names` (by position, from `alignment.json` `ioModule`), `divider_ratio`,
 `modes` and `volts_formula = "count / 4095 * 3.3 / divider_ratio"`. The ratio and
 the modes (`volts` or `fsr`, per input) come from the hardware configuration; the
-NUCLEO board has no divider, so its ratio is 1. A block is kept when its event time
-as captured, before the chain moves it, is inside the canonical boundary, both ends
-included.
+NUCLEO board has no divider, so its ratio is 1. A block is kept when its
+`captured_event_perf_time` is inside the canonical boundary, both ends included.
 
 The CAN decode thread only queues each block. A writer thread of its own writes
 the queue to a capture file under the session's `.staging` directory every half
@@ -1309,7 +1318,9 @@ a session holds, and their order, go by the captured `perf_time`, so a row moved
 just outside the boundary stays. `device.csv`, `io_digital.csv`, `pressure.csv` and
 `io_analog.h5` all work this way. `pressure.csv` has `event_perf_time` and
 `board_ni_seconds` and no method column: a filled `board_ni_seconds` says the sample
-is on the chain. Its `nidaq_sample_index` still names the NI sample of `perf_time`.
+is on the chain. Its last column, `board_boot_id` (blank where the board gave none),
+names the boot the sample's `board_time_us` is of, so the chain time can be worked
+out again from the file and `alignment.json`. Its `nidaq_sample_index` still names the NI sample of `perf_time`.
 
 The chain never extrapolates. A row keeps its tier unless all of these hold:
 
@@ -1373,8 +1384,10 @@ cannot be written as JSON (the writer rejects NaN and infinity and sorts keys),
 the single `boardClockChain` record is replaced by an `unavailable` record whose
 reason is `board clock chain failed: <exception>`; the exception is logged and
 the session is written as usual. If the chain's record cannot be turned into event
-times, no row moves and `applied.reason` is `board clock chain not applied:
-<exception>`. Only synthetic captures have exercised the chain so far; end-to-end
+times, or the mapper fails while the rows are moved, no row moves and
+`applied.reason` is `board clock chain not applied: <exception>`; a failure on
+the `io_analog.h5` blocks alone leaves those blocks at their tier, with a blank
+`board_ni_seconds`, and is logged. Only synthetic captures have exercised the chain so far; end-to-end
 validation needs an IO module on the bus.
 
 `events.board_time` fails a row on the chain's tier unless `board_ni_seconds` is

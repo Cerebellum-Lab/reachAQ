@@ -118,6 +118,10 @@ _BOARD_TIMESTAMP_KINDS = (
 # io_analog.h5 is cut from the spool in slabs of this many blocks, so a long
 # session is never held in memory whole.
 _IO_ANALOG_COPY_ROWS = 65536
+# What io_analog.h5 holds beyond the capture's columns: the chain's NI seconds and, because the
+# chain moves event_perf_time, the event time as captured (TIME_SYNC's, or the receive time),
+# which is the file's only copy of it.
+_IO_ANALOG_ADDED_COLUMNS = (("board_ni_seconds", np.float64), ("captured_event_perf_time", np.float64))
 # io_digital.csv is written from the ring this many rows at a time: every column of
 # the whole ring as Python lists at once is about 1 GB at its cap.
 _IO_DIGITAL_ROW_CHUNK = 65536
@@ -2346,6 +2350,9 @@ class SessionDataRecorder:
                 camera_alignment=camera_nidaq_alignment,
             )
         )
+        chain_frame_confidence = SessionDataRecorder._frame_association_confidence(
+            recorded_frame_timeline, camera_nidaq_alignment,
+        )
         tone_confirmation = SessionDataRecorder._correlate_tone_confirmations(
             device_rows,
             nidaq_chunks,
@@ -2363,17 +2370,27 @@ class SessionDataRecorder:
         chain_mapper, chain_refusal = SessionDataRecorder._chain_event_mapper(
             board_clock_chain_record, ni_fit,
         )
-        device_rows, device_ni_seconds = SessionDataRecorder._apply_chain_tier(
-            device_rows, chain_mapper,
-        )
-        board_clock_chain_record = {
-            **board_clock_chain_record,
-            "applied": SessionDataRecorder._chain_tier_summary(
-                device_rows, device_ni_seconds, chain_mapper, chain_refusal,
-            ),
-        }
-        pressure_columns = SessionDataRecorder._with_chain_times(pressure_columns, chain_mapper)
-        io_digital = SessionDataRecorder._with_chain_times(io_digital, chain_mapper)
+        # Each stream is moved into a copy first, so that a mapper that fails part way leaves no
+        # stream moved and the others not: finalization never fails on the chain, and the rows
+        # keep their tier. The record then says the chain was not applied, and why.
+        try:
+            moved_device_rows, device_ni_seconds = SessionDataRecorder._apply_chain_tier(
+                device_rows, chain_mapper,
+            )
+            moved_pressure = SessionDataRecorder._with_chain_times(pressure_columns, chain_mapper)
+            moved_io_digital = SessionDataRecorder._with_chain_times(io_digital, chain_mapper)
+            chain_applied = SessionDataRecorder._chain_tier_summary(
+                moved_device_rows, device_ni_seconds, chain_mapper, chain_refusal,
+            )
+        except Exception as error:
+            logging.getLogger(__name__).exception("The board clock chain could not be applied to the rows")
+            chain_mapper, chain_refusal = None, SessionDataRecorder._chain_not_applied_reason(error)
+            moved_device_rows, device_ni_seconds = device_rows, [None] * len(device_rows)
+            moved_pressure = SessionDataRecorder._with_chain_times(pressure_columns, None)
+            moved_io_digital = SessionDataRecorder._with_chain_times(io_digital, None)
+            chain_applied = board_clock_chain.not_applied(chain_refusal)
+        device_rows, pressure_columns, io_digital = moved_device_rows, moved_pressure, moved_io_digital
+        board_clock_chain_record = {**board_clock_chain_record, "applied": chain_applied}
         trial_records = tuple(
             dict(record)
             for record in trial_records
@@ -2485,7 +2502,9 @@ class SessionDataRecorder:
                             start_wall=start_wall,
                             frame_timeline=recorded_frame_timeline,
                             method=event_timestamp_method,
-                            confidence=event_timing_confidence,
+                            confidence=SessionDataRecorder._association_confidence(
+                                event_timing_confidence, chain_frame_confidence,
+                            ),
                         )
                     ),
                     board_ni_seconds,
@@ -2669,7 +2688,7 @@ class SessionDataRecorder:
              "counts", "volts", "event_perf_time",
              "event_offset_seconds", "board_aligned_perf_time",
              "board_sequence", "board_time_us", "nidaq_sample_index",
-             "board_ni_seconds"),
+             "board_ni_seconds", "board_boot_id"),
             (
                 (
                     float(perf),
@@ -2688,9 +2707,10 @@ class SessionDataRecorder:
                     None if board_us < 0 else int(board_us),
                     None if nidaq_index < 0 else int(nidaq_index),
                     None if math.isnan(ni_seconds) else float(ni_seconds),
+                    None if boot_id < 0 else int(boot_id),
                 )
                 for perf, wall, instance, counts, event_perf, board_perf,
-                    sequence, board_us, nidaq_index, ni_seconds in zip(
+                    sequence, board_us, nidaq_index, ni_seconds, boot_id in zip(
                         pressure_columns["perf_time"],
                         pressure_columns["wall_time"],
                         pressure_columns["instance"],
@@ -2701,6 +2721,7 @@ class SessionDataRecorder:
                         pressure_columns["board_time_us"],
                         pressure_nidaq_index,
                         pressure_columns["board_ni_seconds"],
+                        pressure_columns["board_boot_id"],
                     )
             ),
         )
@@ -2717,6 +2738,7 @@ class SessionDataRecorder:
                         start_perf=start_perf,
                         start_wall=start_wall,
                         frame_timeline=recorded_frame_timeline,
+                        chain_frame_confidence=chain_frame_confidence,
                     ),
                 ),
                 session_dir=session_dir,
@@ -3232,11 +3254,11 @@ class SessionDataRecorder:
             with h5py.File(path, "r") as stream:
                 for board in stream.values():
                     for group in board.values():
-                        rows = int(group["event_perf_time"].shape[0])
+                        rows = int(group["captured_event_perf_time"].shape[0])
                         count += rows
                         for start in range(0, rows, _IO_ANALOG_COPY_ROWS):
                             end = min(rows, start + _IO_ANALOG_COPY_ROWS)
-                            event = group["event_perf_time"][start:end]
+                            event = group["captured_event_perf_time"][start:end]
                             low, high = float(event.min()), float(event.max())
                             first = low if first is None else min(first, low)
                             last = high if last is None else max(last, high)
@@ -3548,7 +3570,7 @@ class SessionDataRecorder:
             yield from zip(*(columns[name][begin:end].tolist() for name in names))
 
     @staticmethod
-    def _io_digital_rows(columns, *, start_perf, start_wall, frame_timeline):
+    def _io_digital_rows(columns, *, start_perf, start_wall, frame_timeline, chain_frame_confidence):
         """io_digital.csv's rows, one at a time.
 
         Only an observed read, one made because an input changed, is placed
@@ -3585,7 +3607,9 @@ class SessionDataRecorder:
                         start_wall=start_wall,
                         frame_timeline=frame_timeline,
                         method=method,
-                        confidence=confidence,
+                        confidence=SessionDataRecorder._association_confidence(
+                            confidence, chain_frame_confidence,
+                        ),
                     )
                 )
             yield (
@@ -3983,7 +4007,11 @@ class SessionDataRecorder:
             return mapper, "" if mapper is not None else board_clock_chain.mapper_refusal(record, ni_fit)
         except Exception as error:  # finalization must never fail on this evidence
             logging.getLogger(__name__).exception("The board clock chain could not be applied")
-            return None, f"board clock chain not applied: {type(error).__name__}: {error}"
+            return None, SessionDataRecorder._chain_not_applied_reason(error)
+
+    @staticmethod
+    def _chain_not_applied_reason(error) -> str:
+        return f"board clock chain not applied: {type(error).__name__}: {error}"
 
     @staticmethod
     def _apply_chain_tier(device_rows, mapper) -> Tuple[tuple, list]:
@@ -5201,6 +5229,31 @@ class SessionDataRecorder:
         return before
 
     @staticmethod
+    def _frame_association_confidence(frame_timeline, camera_alignment) -> str:
+        """How far an event placed on ``frame_timeline`` can be trusted to be at its frame.
+
+        The camera alignment's confidence (hardware_edge, as a rule) where the timeline is the NI
+        camera-exposure one that the writer's ledger verified; the writer's own timestamps are what
+        any other timeline stands on, so writer_timestamp. This is the rule the tone confirmations
+        use, and a row on the clock chain: its event time is on the NI timeline, but the frames it
+        is looked up in are not unless this says so.
+        """
+        hardware_verified = (
+            frame_timeline.get("method") == "nidaq_camera_exposure_timeline_verified_by_writer"
+        )
+        if hardware_verified and camera_alignment:
+            return camera_alignment.get("confidence", "hardware_edge")
+        return "writer_timestamp"
+
+    @staticmethod
+    def _association_confidence(event_confidence, frame_confidence) -> str:
+        """The confidence a row's frame association carries: the event's own, except on the clock
+        chain, where it is the frame side's (see _frame_association_confidence)."""
+        if event_confidence == board_clock_chain.EVENT_TIMING_CONFIDENCE:
+            return frame_confidence
+        return event_confidence
+
+    @staticmethod
     def _csv_frame_alignment_fields(event_alignment):
         frame = event_alignment["frameAssociation"]
         return (
@@ -5342,10 +5395,6 @@ class SessionDataRecorder:
             "exposure_counter_transition"
         )
         if frame_timeline and frame_timeline.get("status") == "ready":
-            hardware_verified = (
-                frame_timeline.get("method")
-                == "nidaq_camera_exposure_timeline_verified_by_writer"
-            )
             for event in matched:
                 aligned = SessionDataRecorder._event_alignment_record(
                     event["physicalEventPerfTime"],
@@ -5354,10 +5403,8 @@ class SessionDataRecorder:
                     start_wall=start_wall,
                     frame_timeline=frame_timeline,
                     method="nidaq_same_task_tone_edge",
-                    confidence=(
-                        camera_alignment.get("confidence", "hardware_edge")
-                        if hardware_verified and camera_alignment
-                        else "writer_timestamp"
+                    confidence=SessionDataRecorder._frame_association_confidence(
+                        frame_timeline, camera_alignment,
                     ),
                 )
                 event["frameAssociation"] = aligned["frameAssociation"]
@@ -5629,7 +5676,8 @@ class SessionDataRecorder:
 
     @staticmethod
     def _validate_io_analog_h5(path: Path) -> None:
-        columns = (*(column for column, _ in CAPTURE_COLUMNS), "board_ni_seconds")
+        columns = (
+            *(column for column, _ in CAPTURE_COLUMNS), *(column for column, _ in _IO_ANALOG_ADDED_COLUMNS))
 
         def check(group_name, item):
             if isinstance(item, h5py.Group) and "samples" in item:
@@ -5667,7 +5715,8 @@ class SessionDataRecorder:
 
         `mapper`, the board clock chain's event mapper, fills `board_ni_seconds` with the
         NI-DAQ time of each block it covers and moves that block's `event_perf_time` to
-        it. The rest are NaN and keep their time.
+        it. The rest are NaN and keep their time. `captured_event_perf_time` is the time
+        as captured, whatever the chain does, so the board-aligned time is not lost.
 
         With no snapshot, or a spool that never wrote a capture, the file has no groups.
         """
@@ -5706,7 +5755,7 @@ class SessionDataRecorder:
         target.create_dataset(
             "samples", shape=(0, width), maxshape=(None, width), dtype=np.uint16,
             chunks=(_IO_ANALOG_CHUNK_ROWS, width))
-        for name, dtype in (*CAPTURE_COLUMNS, ("board_ni_seconds", np.float64)):
+        for name, dtype in (*CAPTURE_COLUMNS, *_IO_ANALOG_ADDED_COLUMNS):
             target.create_dataset(
                 name, shape=(0,), maxshape=(None,), dtype=dtype, chunks=(_IO_ANALOG_CHUNK_ROWS,))
         total = source["event_perf_time"].shape[0]
@@ -5721,7 +5770,13 @@ class SessionDataRecorder:
             slabs = {"samples": source["samples"][first:last][keep]}
             for name, _ in CAPTURE_COLUMNS:
                 slabs[name] = source[name][first:last][keep]
-            slabs = SessionDataRecorder._with_chain_times(slabs, mapper)
+            slabs["captured_event_perf_time"] = slabs["event_perf_time"]
+            try:
+                slabs = SessionDataRecorder._with_chain_times(slabs, mapper)
+            except Exception:  # the file is written either way: these blocks keep their tier
+                logging.getLogger(__name__).exception(
+                    "The board clock chain could not be applied to the analog blocks of %s", target.name)
+                slabs = SessionDataRecorder._with_chain_times(slabs, None)
             for name, values in slabs.items():
                 target[name].resize(end, axis=0)
                 target[name][start:end] = values
