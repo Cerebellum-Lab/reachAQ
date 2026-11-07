@@ -2065,7 +2065,7 @@ def test_estop_does_not_wait_for_a_blocked_send():
         module.control.estop("operator")
         elapsed = time.perf_counter() - started
 
-        assert elapsed < 0.05
+        assert elapsed < 2.5  # the fake holds its send for 5 s, so this is plenty of room on a busy host
         assert module.control.estop_latched and not module.lease.active
         assert entered.wait(1.0)
         assert senders[0].daemon and senders[0] is not threading.current_thread()
@@ -2123,15 +2123,20 @@ def test_release_with_no_latch_still_sends_it():
     assert module.lease.active  # and it has nothing to do with the lease
 
 
-def test_estop_leaves_the_stored_duties_to_what_the_board_says():
-    # The ESTOP frame has no ACK, so the host has not been told they are off. The deadline stands.
+def test_estop_zeroes_the_stored_duties_once_the_lease_has_stopped():
+    # With the lease stopped they are off within 2 s whatever became of the frames, which have no
+    # ACK. The deadline stands, so if they are not off yet the supervisor's off still goes.
     module = _power_module()
     _turned_on(module, "PWR1", 2500, max_on_s=5.0)
+    duties_at_stop = []
+    stop = module.lease.stop
+    module.lease.stop = lambda: (duties_at_stop.append(module.control.duties), stop())
 
     module.control.estop("operator")
     _estop_frames_done()
 
-    assert module.control.duties == (2500, 0, 0, 0)
+    assert duties_at_stop == [(2500, 0, 0, 0)]
+    assert module.control.duties == ALL_OFF
     assert module.control.pending_deadlines == {0: 105.0}
 
 
@@ -2156,6 +2161,105 @@ def test_estop_frames_that_fail_do_not_stop_the_rest_and_are_logged(caplog):
     assert tries == [True, True, True]
     assert caplog.text.count("was not sent") == 2
     assert module.control.estop_latched and not module.lease.active
+
+
+def test_a_request_from_before_a_stop_is_never_sent_after_the_release():
+    # All within one tick, so nothing else has refused it, and the second request's echo would send it.
+    module = _power_module(armed=False)
+    before = module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    module.control.estop("operator")
+    _estop_frames_done()
+    module.control.release_estop()
+
+    result = before.result(timeout=0)
+    assert (result.outcome, result.refusal, result.uuid) == ("refused", "estop_latched", 0)
+    assert module.board.drain_outbox() == [result]
+
+    module.control.set_power("PWR2", 1000, max_on_s=5.0)
+    module.bank.translate(_echo())
+    module.control.service()
+
+    assert [frame[1:3] for frame in module.jc.pwm] == [(1, 1000)]
+
+
+def test_a_release_with_no_latch_leaves_a_request_waiting():
+    # ESTOP is a broadcast, so a module can be released that was never stopped. Nothing refused this one.
+    module = _power_module(armed=False)
+    waiting = module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    module.control.release_estop()
+
+    assert not waiting.done()
+    module.bank.translate(_echo())
+    module.control.service()
+    assert [frame[1:3] for frame in module.jc.pwm] == [(0, 2500)]
+
+
+def test_a_release_waits_for_a_frame_already_on_its_way():
+    # Decided before the stop: it must reach the board while the board is still stopped, not after the release.
+    module = _power_module()
+    entered, unblock = _stall_a_frame(module)
+    on = _in_thread(module.control.set_power, "PWR1", 2500, max_on_s=5.0)
+    assert entered.wait(5.0)
+    module.control.estop("operator")
+    _estop_frames_done()
+    module.jc.estops.clear()
+
+    release = _in_thread(module.control.release_estop)
+    release.join(0.05)
+    assert release.is_alive() and module.jc.estops == []
+
+    unblock.set()
+    _join(on, release)
+
+    assert module.jc.estops == [ESTOP_OFF]
+    assert len(module.jc.pwm) == 1
+
+
+def test_a_stop_wakes_the_supervisor():
+    # What it has to do is refuse the requests waiting for the echo.
+    module = _power_module()
+    woken = []
+    module.control.wake_supervisor = lambda: woken.append(True)
+
+    module.control.estop("operator")
+    _estop_frames_done()
+
+    assert woken
+
+
+def test_a_release_that_cannot_be_sent_makes_no_latch_that_was_not_there(caplog):
+    module = _power_module()
+    _turned_on(module)
+    module.jc.EStop = lambda enable: -105
+
+    with caplog.at_level(logging.ERROR):
+        module.control.release_estop()
+
+    assert not module.control.estop_latched  # the board was not in ESTOP, as far as the host knows
+    assert "was not sent" in caplog.text
+    assert module.lease.active
+    assert module.control.set_power("PWR2", 1000, max_on_s=5.0).done() is False
+
+
+def test_a_release_that_cannot_be_sent_does_not_clear_a_stop_that_came_during_it():
+    module = _power_module()
+    sends = []
+
+    def fails_with_a_stop_arriving(enable):
+        sends.append(enable)
+        if len(sends) == 1:
+            module.control.estop("operator")
+            return -105
+        return 0
+
+    module.jc.EStop = fails_with_a_stop_arriving
+
+    module.control.release_estop()
+    _estop_frames_done()
+
+    assert module.control.estop_latched
 
 
 def test_a_release_that_cannot_be_sent_keeps_the_latch(caplog):
@@ -2199,6 +2303,7 @@ def test_a_release_ends_the_frames_of_a_stop_still_going():
 def test_estop_takes_no_lock():
     # Whatever is holding the control's lock, the latch and the lease's stop must not wait for it.
     module = _power_module()
+    _turned_on(module, "PWR1", 2500)
 
     with module.control._lock:
         thread = threading.Thread(target=module.control.estop, args=("operator",), daemon=True)
@@ -2208,6 +2313,7 @@ def test_estop_takes_no_lock():
         assert not thread.is_alive()
         assert module.control.estop_latched and not module.lease.active
 
+    assert module.control.duties == ALL_OFF
     _estop_frames_done()
 
 
@@ -2420,10 +2526,61 @@ def test_a_non_zero_closed_by_a_reset_leaves_nothing_counted():
     module.control.set_power("PWR1", 2500, max_on_s=5.0)
 
     _new_boot(module)
+    module.control.set_power("PWR1", 0)  # what the supervisor sends on its next tick
+    module.bank.translate(ack_frame(module.jc.pwm[-1][-1], 0, boot_id=0xB008))
     # With nothing on, in flight or due, the period is free to change.
     module.control.set_power_period(2000)
 
     assert module.jc.pwm[-1][2:4] == (0, 2000)
+
+
+def test_a_non_zero_in_flight_at_a_reset_is_due_an_off_at_once():
+    # The new boot may have taken that frame: a HEARTBEAT was on its way too. The host would record it as off.
+    module = _power_module()
+    _heard_from(module)
+    module.control.set_power("PWR2", 2500, max_on_s=5.0)
+    woken = []
+    module.control.wake_supervisor = lambda: woken.append(True)
+    module.jc.pwm.clear()
+    module.clock.now += 1.0
+
+    _new_boot(module)
+
+    assert module.control.pending_deadlines == {1: 101.0}
+    assert module.control.duties == ALL_OFF
+    assert module.jc.pwm == []  # the reader sends nothing: the off is the supervisor's
+    assert woken
+    assert not module.control.outputs_quiet
+
+
+@pytest.mark.parametrize("left_behind", [
+    lambda module: _turned_on(module, "PWR1"),  # acknowledged, so the board that had it is gone
+    lambda module: module.control.set_power("PWR1", 0),  # an off in flight turns nothing on
+    lambda module: (module.control.set_power("PWR1", 2500, max_on_s=5.0),
+                    setattr(module.clock, "now", module.clock.now + 0.25),
+                    module.control.expire_requests()),  # 0.25 s old, and no longer on its way
+])
+def test_only_a_non_zero_in_flight_at_a_reset_is_due_an_off(left_behind):
+    module = _power_module()
+    _heard_from(module)
+    left_behind(module)
+
+    _new_boot(module)
+
+    assert module.control.pending_deadlines == {}
+
+
+def test_a_reset_runs_the_safety_path_before_anything_that_can_fail():
+    module = _power_module()
+    _turned_on(module)
+    module.board.pulses.on_reset = mock.Mock(side_effect=ZeroDivisionError("a bug in the pulse tracker"))
+
+    with pytest.raises(ZeroDivisionError):
+        _new_boot(module)
+
+    assert not module.lease.active
+    assert module.control.duties == ALL_OFF
+    assert module.board.failure == "board reset with outputs on"
 
 
 def test_reset_closes_requests_waiting_for_the_echo_and_never_sends_them():

@@ -1845,6 +1845,7 @@ def test_a_storm_that_ended_on_outputs_on_goes_on_saying_so():
     _new_boot(rig, 0xC002)
     rig.step()
     assert rig.state.detail == "module reset 2 times in 10 s"
+    rig.read(ack_frame(rig.offs[-1][-1], 0, boot_id=0xC002))  # the off its reset left it due
 
     rig.run(12.0)
 
@@ -1854,6 +1855,102 @@ def test_a_storm_that_ended_on_outputs_on_goes_on_saying_so():
     rig.step()
 
     assert rig.state.detail == ""
+
+
+def test_a_storm_that_began_with_outputs_on_goes_on_saying_so():
+    # A crash loop that starts with an output on is the normal case, and its later boots find nothing on.
+    rig = Rig()
+    rig.turn_on(max_on_s=5.0)
+
+    _new_boot(rig, 0xC001)
+    assert rig.board.failure == "board reset with outputs on"
+    rig.clock.now += 1.0
+    _new_boot(rig, 0xC002)
+    rig.step()
+    assert rig.state.detail == "module reset 2 times in 10 s"
+
+    rig.run(11.0)
+
+    assert rig.state.detail == "board reset with outputs on"
+    assert rig.state.duties == (0, 0, 0, 0) and len(rig.ons) == 1
+
+    rig.run(30.0)
+    assert rig.state.detail == "board reset with outputs on"  # until a caller goes on
+
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    rig.step()
+    assert rig.state.detail == ""
+
+
+def test_a_boot_with_outputs_on_in_the_middle_of_a_storm_is_not_forgotten_by_the_next():
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    _new_boot(rig, 0xC001)
+    _new_boot(rig, 0xC002)
+    rig.armed()
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    assert rig.read(ack_frame(rig.jc.pwm[-1][-1], 0, boot_id=0xC002)).outcome == "ok"
+    rig.read(sampled_gpio_read_frame(0, board_us=50, boot_id=0xC003))
+    rig.read(sampled_gpio_read_frame(0, board_us=50, boot_id=0xC004))
+    rig.step()
+    assert rig.state.detail == "module reset 4 times in 10 s"
+
+    rig.run(11.0)
+
+    assert rig.state.detail == "board reset with outputs on"
+
+
+def test_a_lone_boot_long_after_a_storm_starts_afresh():
+    # Ten seconds on it is not part of the storm, and it is a fresh board with nothing on.
+    rig = Rig()
+    rig.turn_on(max_on_s=5.0)
+    _new_boot(rig, 0xC001)
+    _new_boot(rig, 0xC002)
+    rig.run(11.0)
+    assert rig.state.detail == "board reset with outputs on"
+
+    _new_boot(rig, 0xC003)
+    rig.step()
+
+    assert rig.state.detail == ""
+
+
+def test_a_non_zero_in_flight_at_a_reset_gets_an_off_on_the_next_tick_and_no_on():
+    rig = Rig()
+    rig.armed()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    rig.control.set_power("PWR2", 2500, max_on_s=5.0)  # no ACK comes
+    rig.control.set_power("PWR3", 1000, max_on_s=5.0)
+    assert rig.read(ack_frame(rig.jc.pwm[-1][-1], 0)).outcome == "ok"  # acknowledged: nothing to do for this one
+
+    _new_boot(rig)
+    assert rig.offs == []
+
+    rig.step()
+
+    assert [frame[1] for frame in rig.offs] == [1]
+    assert len(rig.ons) == 2
+    assert rig.read(ack_frame(rig.offs[-1][-1], 0, boot_id=0xB008)).outcome == "ok"
+    assert rig.control.pending_deadlines == {}
+
+    rig.run(8.0)
+
+    assert len(rig.offs) == 1 and len(rig.ons) == 2  # nothing more, and nothing turned back on
+    assert rig.state.detail == "board reset with outputs on"
+    assert not rig.lease.active and rig.lease.starts == 0
+
+
+def test_a_non_zero_in_flight_at_a_reset_goes_on_being_sent_its_off_like_any_deadline():
+    rig = Rig()
+    rig.armed()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    _new_boot(rig)
+    rig.run(1.0)
+
+    assert len(rig.offs) == 3 and len(rig.ons) == 1  # no ACK came, so it has given up, and said so
+    assert "PWR1" in rig.state.detail
 
 
 def test_the_end_of_a_storm_leaves_another_failure_alone():

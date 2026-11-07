@@ -249,8 +249,8 @@ class IoModuleControl:
     in flight on that output, and a command that took no effect gives back what it replaced.
 
     The stored duties say what the board has confirmed, not what was asked for, so they change
-    only on an ACK of 0, a refusal that says every output went off, a new boot, or a gap in its
-    heartbeat answers. Safe to call from any thread. ACKs arrive on the CAN reader's and ``service``
+    only on an ACK of 0, a refusal that says every output went off, a new boot, a gap in its
+    heartbeat answers, or a stop, which ends the lease they need. Safe to call from any thread. ACKs arrive on the CAN reader's and ``service``
     runs on the supervisor's. Frames and the lease are driven outside ``self._lock``, so the reader
     never waits for a socket. ``PWM_SET`` frames reach the socket in the order they were decided, so
     a blocked socket holds up every later one of this module and the supervisor with them: the lease
@@ -287,7 +287,8 @@ class IoModuleControl:
         self._estop_latched = False
         #: When each of the last new boots was seen, as far back as ``RESET_WINDOW_S``.
         self._recent_boots: Deque[float] = collections.deque()
-        #: The failure a reset storm has set, and what to leave behind when the storm is over.
+        #: The failure a reset storm has set, and what to leave behind when the storm is over: that
+        #: outputs were lost, if any boot since the last one on its own found them live.
         self._storm_failure = ""
         self._failure_after_storm = ""
         self._reset_logged_at: Optional[float] = None
@@ -337,31 +338,52 @@ class IoModuleControl:
 
         The frame is not acknowledged and can be lost, and the board then goes on as it was (README),
         so the lease stops as well: the outputs are off 2 s after the last HEARTBEAT whatever became
-        of the frames. Each step is free of the next: the latch takes no lock, and the frames go on a
-        short thread of their own, so a blocked socket cannot hold up the caller or the other two.
+        of the frames, which is why the stored duties read 0 from then on. Their deadlines stay, in
+        case an output is not off yet. Each step is free of the next: nothing here takes a lock, and the
+        frames go on a short thread of their own, so a blocked socket cannot hold up the caller or the
+        others. The supervisor then refuses what is waiting for the echo, without waiting for its tick.
 
         ESTOP is a broadcast. Every IO module on the bus gets it, and the pellet ignores it.
         """
         self._estop_latched = True
         self.lease.stop()
+        self._duties = [0] * len(self._duties)  # one assignment, so it needs no lock
         self._start_estop_frames()
         logger.warning("IO module %d: ESTOP (%s). Its heartbeat is stopped, and none comes back until a "
                        "caller asks for an output after a release", self.board.address, reason)
+        self.wake_supervisor()
 
     def release_estop(self) -> None:
         """Tell the board it may accept a non-zero duty again, once. This turns nothing on and starts
-        no lease: the outputs stay off until a caller asks. The latch stays if the frame cannot go.
+        no lease: the outputs stay off until a caller asks. A latch stays if the frame cannot go, and a
+        module that had none does not get one: ESTOP is a broadcast, so this is also called for those.
 
-        The latch goes first, which ends the frames of a stop still going: a late one would undo this.
+        What is still waiting for the echo was asked for before the stop, and no tick may have come
+        since to refuse it, so it ends here: it must not go out after this. A frame already on its way
+        goes first, while the board still refuses it. The latch goes before the frame, which ends the
+        frames of a stop still going: a late one would undo this.
         """
-        self._estop_latched = False
-        if not self._send_estop(False):
-            self._estop_latched = True
+        waiting = []
+        with self._send_lock:
+            was_latched = self._estop_latched
+            if was_latched:
+                with self._lock:
+                    waiting = list(self._awaiting_echo)
+                    self._awaiting_echo.clear()
+            self._estop_latched = False
+            if not self._send_estop(False) and was_latched:
+                self._estop_latched = True
+        for order in waiting:
+            self._refuse(order.command, order.channel, order.request, IoRefusal.ESTOP_LATCHED, future=order.future)
 
     def on_board_reset(self, boot_id: int) -> None:
         """The board has reset (to ``boot_id``). It boots with every output off and has forgotten
         everything else, ESTOP included (README, Fault safety), so what the host holds of the old
-        boot is dropped. Nothing is turned back on and no ``PWM_SET`` goes: the caller decides.
+        boot is dropped. Nothing is turned back on: the caller decides.
+
+        The one thing that stays is an output with a non-zero still in flight. The new boot may take
+        that frame, with a HEARTBEAT on its way too, and the host would record as off an output that is
+        on. So its deadline is now: the supervisor's next tick sends the off, which costs nothing.
 
         The lease stops before the failure is set, since a tick clears a failure while one runs.
         Called on the CAN reader's thread, which the ESTOP frames must not hold up either.
@@ -371,7 +393,8 @@ class IoModuleControl:
         with self._lock:
             outputs_were_on = any(self._duties) or bool(self._deadlines)
             self._duties = [0] * len(self._duties)
-            self._deadlines.clear()
+            self._deadlines = {pwm_channel: _Deadline(now)
+                               for pwm_channel, in_flight in enumerate(self._nonzero_in_flight) if in_flight}
             self._period_us = None
             self._board_fault = False
             self.board.forget_echo()
@@ -386,6 +409,7 @@ class IoModuleControl:
         self._log_reset(boot_id, outputs_were_on, boots, now)
         if self._estop_latched:
             self._start_estop_frames()
+        self.wake_supervisor()
 
     def end_reset_storm(self) -> None:
         """Clear a reset storm's failure once ``RESET_WINDOW_S`` has passed with no new boot, leaving
@@ -606,15 +630,14 @@ class IoModuleControl:
         return len(recent)
 
     def _set_reset_failure(self, outputs_were_on: bool, boots: int) -> None:
-        """What a new boot leaves in ``IoModuleState.detail``. A fresh board has no other failure.
-        Under ``self._lock``, as ``end_reset_storm`` is."""
-        failure = "board reset with outputs on" if outputs_were_on else ""
-        self._storm_failure = ""
-        if boots >= 2:
-            self._storm_failure = f"module reset {boots} times in {RESET_WINDOW_S:.0f} s"
-            self._failure_after_storm = failure
-            failure = self._storm_failure
-        self.board.failure = failure
+        """What a new boot leaves in ``IoModuleState.detail``. A fresh board has no other failure, but
+        outputs lost in a storm stay lost when it ends: the boot they were lost on is often its first,
+        and those after it find nothing on. Under ``self._lock``, as ``end_reset_storm`` is."""
+        in_storm = boots >= 2
+        lost = outputs_were_on or (in_storm and self._failure_after_storm)
+        self._failure_after_storm = "board reset with outputs on" if lost else ""
+        self._storm_failure = f"module reset {boots} times in {RESET_WINDOW_S:.0f} s" if in_storm else ""
+        self.board.failure = self._storm_failure or self._failure_after_storm
 
     def _log_reset(self, boot_id: int, outputs_were_on: bool, boots: int, now: float) -> None:
         """Say that the board reset, with what that cost. A module can reset over and over (README,

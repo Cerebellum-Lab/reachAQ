@@ -137,8 +137,8 @@ class IoModule:
         the last boot, so the supervisor asks it again. No output is turned back on: the caller decides."""
         self.capabilities = None
         self.wire_schema_version = None
+        self.control.on_board_reset(boot_id)  # first: nothing that fails below may cost the outputs this
         self.outbox.extend(self.pulses.on_reset(boot_id))
-        self.control.on_board_reset(boot_id)
         self.analog.on_new_boot(boot_id)
 
     def note_echo(self, board_us: int) -> None:
@@ -311,5 +311,4 @@ class IoModuleBank:
         response = message.capabilities_response
         board.capabilities = int(response.capabilities)
         board.wire_schema_version = int(response.wire_schema_version)
-        board.boot_id = int(response.boot_id)
         return None

@@ -8,6 +8,7 @@ nothing.
 
 import logging
 import struct
+from unittest import mock
 
 import pytest
 from io_module_fakes import io_frame
@@ -178,17 +179,32 @@ def test_io_ack_is_not_a_pellet_ack(uuid):
 
 def test_io_capabilities_never_use_the_pellet_kind():
     interface = _interface()
-    # No trailer, so the boot id can only have come from the payload.
     capabilities = io_frame(JerryCANCmdType.CAPABILITIES_RESPONSE, struct.pack("<BII", 1, 0x37, 0xC0DE))
     pellet = io_frame(JerryCANCmdType.CAPABILITIES_RESPONSE, struct.pack("<BII", 1, 0x07, 0xBEEF), address=PELLET)
 
     assert interface._translate(capabilities) is None
     board = interface.io_modules.board(IO_MODULE)
-    assert (board.capabilities, board.wire_schema_version, board.boot_id) == (0x37, 1, 0xC0DE)
+    assert (board.capabilities, board.wire_schema_version) == (0x37, 1)
 
     translated = interface._translate(pellet)
     assert isinstance(translated, BoardCapabilities)
     assert (translated.target, translated.capabilities) == (Target.PELLET_DEVICE, 0x07)
+
+
+def test_a_boot_id_comes_only_from_a_frames_trailer():
+    # A new boot is what note_frame finds there. Written from anywhere else, it would never be noticed.
+    interface = _interface()
+    board = interface.io_modules.board(IO_MODULE)
+    payload = struct.pack("<BII", 1, 0x37, 0xC0DE)
+
+    interface._translate(io_frame(JerryCANCmdType.CAPABILITIES_RESPONSE, payload))  # no trailer
+    assert board.boot_id is None
+
+    board.on_new_boot = mock.Mock()
+    interface._translate(io_frame(JerryCANCmdType.CAPABILITIES_RESPONSE, payload, kind=JerryCANTimestampKind.TX_QUEUE))
+    assert board.boot_id == 0xB007
+    interface._translate(_periodic_gpio_read())
+    board.on_new_boot.assert_not_called()
 
 
 @pytest.mark.parametrize("message_type", [
