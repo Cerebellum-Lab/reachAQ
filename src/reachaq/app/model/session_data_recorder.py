@@ -442,8 +442,10 @@ class SessionDataRecorder:
         self._io_analog_spool: Optional[IoAnalogSpool] = None
         # The session's analog stops, oldest first, as dicts (see _record_io_analog_stop).
         self._io_analog_stops = []
-        # What the IO modules' states have said is wrong since arm, oldest first (see _note_io_module_fault).
+        # What the IO modules' states have said is wrong since arm, oldest first (see _note_io_module_fault),
+        # and what the last of those said for each module.
         self._io_module_faults = []
+        self._io_module_last_wrong = {}
         self._io_analog_divider_ratio = 1.0
         self._io_analog_modes = ()
         self._laser_rows = []
@@ -573,6 +575,7 @@ class SessionDataRecorder:
             self._camera_exposure_seconds = dict(camera_exposure_seconds or {})
             self._io_analog_stops = []
             self._io_module_faults = []
+            self._io_module_last_wrong = {}
             self._io_analog_divider_ratio = io_analog_divider_ratio
             self._io_analog_modes = io_analog_modes
             # Only a session with IO modules has the spool, so a pellet-only one starts no thread.
@@ -1330,6 +1333,7 @@ class SessionDataRecorder:
         self._io_analog_spool = None
         self._io_analog_stops = []
         self._io_module_faults = []
+        self._io_module_last_wrong = {}
         self._io_analog_divider_ratio = 1.0
         self._io_analog_modes = ()
         self._laser_rows = []
@@ -1559,25 +1563,25 @@ class SessionDataRecorder:
             self._io_analog_stops.append(stop)
 
     def _note_io_module_fault(self, data, event_perf) -> None:
-        """Add what an IO_MODULE_STATE says is wrong to the session's faults, as (module, what, time).
+        """Note what an IO_MODULE_STATE says is wrong with its module now, as (module, what, time).
 
-        A state is posted when it changes, so a fault is here whether or not it then recovers: data was
-        lost meanwhile. Whether its time is in the session is settled at finalization, since the start is
-        committed after the first frames it is timed by (see _io_module_fault_failure). A healthy state
-        takes no lock.
+        `what` is a tuple, empty for a healthy module, since a later state clears what an earlier one said
+        and what stands at the start counts. What the notes mean for the session is settled at finalization,
+        since the start is committed after the first frames it is timed by (see _io_module_fault_failure). A
+        state is posted on any change, the duties included, so a note is added only when what is wrong
+        with that module differs from its last.
         """
         detail = str(getattr(data, "detail", "") or "")
         silent = bool(getattr(data, "silent", False))
-        if not detail and not silent:
-            return
+        wrong = (detail,) if detail else ()
+        if silent and detail != _IO_MODULE_SILENT:
+            wrong += (_IO_MODULE_SILENT,)
         address = int(getattr(data, "board_address", 0) or 0)
         with self._lock:
-            if not self._armed:
+            if not self._armed or wrong == self._io_module_last_wrong.get(address, ()):
                 return
-            if detail:
-                self._io_module_faults.append((address, detail, event_perf))
-            if silent and detail != _IO_MODULE_SILENT:
-                self._io_module_faults.append((address, _IO_MODULE_SILENT, event_perf))
+            self._io_module_last_wrong[address] = wrong
+            self._io_module_faults.append((address, wrong, event_perf))
 
     def _io_analog_monitor_resumptions(self) -> dict:
         """What the IO modules' analog monitors say of their stops: (module, boot, board time of the frame
@@ -3398,15 +3402,22 @@ class SessionDataRecorder:
         }
 
     @staticmethod
-    def _io_module_fault_failure(faults, *, start_perf, end_perf) -> str:
+    def _io_module_fault_failure(notes, *, start_perf, end_perf) -> str:
         """The IO modules' faults as the failure of the io_module.digital source, or empty if none is
-        this session's. Each is named once per board and detail, at the first time it was seen in the
-        recorded window. One from outside the window is not this session's, as a stop is not.
+        this session's. Each is named once per board and detail. What a board's last note before the start
+        says stands at the start, so it is named first, at +0.000 s, whether or not it then recovers: one
+        cleared before the start has an empty last note. Then what is first seen in the recorded window, at
+        that time. A note past the end is not this session's.
         """
-        first_seen = {}
-        for address, detail, perf in faults:
+        standing = {}
+        for address, wrong, perf in notes:
+            if perf < start_perf:
+                standing[address] = wrong
+        first_seen = {(address, detail): 0.0 for address, wrong in standing.items() for detail in wrong}
+        for address, wrong, perf in notes:
             if start_perf <= perf <= end_perf:
-                first_seen.setdefault((address, detail), perf - start_perf)
+                for detail in wrong:
+                    first_seen.setdefault((address, detail), perf - start_perf)
         return "; ".join(
             f"board {address} failed at {offset:+.3f} s: {detail}"
             for (address, detail), offset in first_seen.items()

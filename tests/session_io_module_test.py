@@ -1392,6 +1392,102 @@ def test_a_fault_cleared_before_the_start_does_not_count(tmp_path):
     assert _sources(result)["io_module.digital"]["failure"] is None
 
 
+def test_a_module_silent_since_before_the_start_is_incomplete_with_no_state_in_the_session(tmp_path):
+    # A state is posted on a change, so a silence that lasts has none to time it inside the session.
+    result, session_dir = _record_with_states(tmp_path, before_start=((9.0, dict(silent=True, detail="module silent")),))
+
+    digital = _sources(result)["io_module.digital"]
+    assert digital["persistenceStatus"] == "failed"
+    assert digital["failure"] == "board 8 failed at +0.000 s: module silent"
+    assert result["sessionComplete"] is False
+    assert result["incompleteReasons"] == (f"io_module.digital incomplete: {digital['failure']}",)
+    assert _alignment(session_dir)["incompleteReasons"] == list(result["incompleteReasons"])
+
+
+def test_a_fault_standing_at_the_start_that_recovers_in_the_session_counts_at_the_start(tmp_path):
+    result, _ = _record_with_states(
+        tmp_path, (10.4, dict()), before_start=((9.0, dict(detail="board reset with outputs on")),))
+
+    assert _sources(result)["io_module.digital"]["failure"] == (
+        "board 8 failed at +0.000 s: board reset with outputs on")
+    assert result["sessionComplete"] is False
+
+
+def test_a_fault_that_changed_its_detail_before_the_start_is_named_by_the_one_standing_at_the_start(tmp_path):
+    result, _ = _record_with_states(tmp_path, before_start=(
+        (9.0, dict(detail="module reset 2 times in 10 s")),
+        (9.5, dict(detail="module reset 3 times in 10 s")),
+    ))
+
+    assert _sources(result)["io_module.digital"]["failure"] == (
+        "board 8 failed at +0.000 s: module reset 3 times in 10 s")
+
+
+def test_what_stands_at_the_start_is_named_first_and_each_board_has_its_own(tmp_path):
+    result, _ = _record_with_states(
+        tmp_path,
+        (10.2, dict()),
+        (10.3, dict(silent=True)),  # it comes back: named once, at the start
+        (10.4, dict(address=9, detail="board reset with outputs on")),
+        before_start=(
+            (9.0, dict(silent=True)),
+            (9.1, dict(address=9, silent=True)),
+            (9.2, dict(address=9)),  # cleared, on this board only
+        ),
+    )
+
+    assert _sources(result)["io_module.digital"]["failure"] == (
+        "board 8 failed at +0.000 s: module silent; "
+        "board 9 failed at +0.400 s: board reset with outputs on")
+
+
+def test_a_fault_standing_past_the_start_with_only_other_changes_since_is_timed_at_the_start(tmp_path):
+    # Not at the duty change: the fault was there all along.
+    result, _ = _record_with_states(
+        tmp_path,
+        (10.6, dict(silent=True, duties=(2500, 0, 0, 0))),
+        before_start=((9.0, dict(silent=True)),),
+    )
+
+    assert _sources(result)["io_module.digital"]["failure"] == "board 8 failed at +0.000 s: module silent"
+
+
+def test_duty_changes_add_no_note(tmp_path):
+    recorder = _recorder(**_io_hardware())
+    try:
+        recorder.arm(_project(tmp_path, 97), source_manifest=IO_SOURCES)
+        _post_state(recorder, 9.0, duties=(2500, 0, 0, 0), heartbeat_active=True)
+        _post_state(recorder, 9.1, duties=(0, 0, 0, 0), heartbeat_active=True)
+        assert recorder._io_module_faults == []
+
+        _post_state(recorder, 9.2, silent=True)
+        _post_state(recorder, 9.3, silent=True, duties=(2500, 0, 0, 0))
+        _post_state(recorder, 9.4, silent=True, duties=(0, 0, 0, 0))
+        assert recorder._io_module_faults == [(8, ("module silent",), 9.2)]
+
+        _post_state(recorder, 9.5)
+        _post_state(recorder, 9.6, duties=(2500, 0, 0, 0))
+        assert recorder._io_module_faults == [(8, ("module silent",), 9.2), (8, (), 9.5)]
+        recorder.abort()
+    finally:
+        recorder.close()
+
+
+def test_a_new_session_notes_a_fault_the_last_one_ended_with(tmp_path):
+    recorder = _recorder(**_io_hardware())
+    try:
+        for session in (98, 99):
+            recorder.arm(_project(tmp_path, session), source_manifest=IO_SOURCES)
+            recorder.commit_start(START_PERF, START_WALL)
+            _stream(recorder, range(1, 4))
+            _post_digital(recorder, _digital(1, 10.2), 10.2)
+            _post_state(recorder, 10.5, silent=True)
+            result = recorder.stop(11.0)
+            assert _sources(result)["io_module.digital"]["failure"] == "board 8 failed at +0.500 s: module silent"
+    finally:
+        recorder.close()
+
+
 def test_a_fault_past_the_end_does_not_count(tmp_path):
     result, _ = _record_with_states(tmp_path, (11.5, dict(silent=True)))
 
