@@ -258,13 +258,22 @@ class IoModuleSupervisor:
         control.wake_supervisor = self.wake
         self._stop_lease_if_gate_failed(board, watch)
         self._enforce_deadlines(board, watch, now)
+        posted = self._post_failure(board, watch)
         control.end_reset_storm()
         if control.lease.active and not control.reset_storm:
-            board.failure = ""  # whatever failed stopped the lease: a caller has decided to go on
+            control.clear_failure(posted)  # whatever failed stopped the lease: a caller has decided to go on
         # After the gates: a request waiting for the echo is refused if its lease has just stopped.
         control.service()
         self._keep_lease(board, watch, now)
         self._ask_board(board, watch, now)
+
+    def _post_failure(self, board: IoModule, watch: _Watch) -> str:
+        """Post a failure no state has carried yet, before anything in the tick can clear it, and say what
+        the last state posted carried. The reader can set one and a caller, woken by the same frame, start
+        a lease on it between two ticks: a failure cleared unposted is lost to the operator and the session."""
+        if board.failure and (watch.last_state is None or watch.last_state.detail != board.failure):
+            self._report((board,))
+        return "" if watch.last_state is None else watch.last_state.detail
 
     def _stop_lease_if_gate_failed(self, board: IoModule, watch: _Watch) -> None:
         lease = board.control.lease

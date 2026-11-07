@@ -2311,6 +2311,143 @@ def test_the_end_of_a_storm_leaves_another_failure_alone():
     assert rig.state.detail == "its heartbeat could not be renewed"
 
 
+def _details(rig):
+    return [state.detail for state in rig.states]
+
+
+def test_a_lease_restarted_before_the_tick_still_posts_the_board_timing_out():
+    # The reader sets the failure, the caller woken by the same refusal starts a lease, and only then a tick comes.
+    rig = Rig()
+    rig.armed()
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    rig.ack(-116)
+    failure = rig.board.failure
+    assert failure.startswith("outputs may be off") and not rig.lease.active
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    assert rig.lease.active
+
+    rig.step()
+
+    assert _details(rig) == [failure, ""]
+    assert rig.board.failure == "" and rig.lease.active
+
+
+def test_a_lease_restarted_before_the_tick_still_posts_an_echo_gap():
+    rig = Rig()
+    rig.turn_on(max_on_s=10.0)
+    rig.read(_echo(1_000_000))
+    rig.read(_echo(4_000_000))
+    failure = rig.board.failure
+    assert failure.startswith("outputs may be off: 3.00 s")
+    rig.control.set_power("PWR2", 2500, max_on_s=5.0)
+    assert rig.lease.active
+
+    rig.step()
+
+    assert _details(rig) == [failure, ""]
+
+
+def test_a_retry_from_the_future_a_reset_ends_still_posts_the_reset():
+    # The reset ends its requests before its wake, on the reader's thread, so a caller can have a lease up before any tick.
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    rig.turn_on("PWR1", max_on_s=5.0)
+    in_flight = rig.control.set_power("PWR2", 2500, max_on_s=5.0)
+    retried = []
+    in_flight.add_done_callback(lambda _: retried.append(rig.control.set_power("PWR3", 2500, max_on_s=5.0)))
+
+    _new_boot(rig, 0xC001)
+
+    assert retried and rig.lease.active
+    assert rig.board.failure == "board reset with outputs on"
+
+    rig.step()
+
+    assert _details(rig) == ["board reset with outputs on", ""]
+    assert rig.board.failure == ""
+
+
+def test_what_a_storm_leaves_is_posted_before_a_running_lease_clears_it():
+    # The outputs were lost on its first boot. Its end leaves that in the detail, and the same tick must not take it away.
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    rig.turn_on("PWR1", max_on_s=5.0)
+    _new_boot(rig, 0xC001)
+    _new_boot(rig, 0xC002)
+    rig.step()
+    rig.control.set_power("PWR2", 2500, max_on_s=5.0)
+    assert rig.lease.active
+
+    rig.run(11.0)
+
+    details = _details(rig)
+    assert [detail for earlier, detail in zip([None, *details], details) if detail != earlier] == [
+        "module reset 2 times in 10 s", "board reset with outputs on", ""]
+
+
+def test_a_failure_set_while_the_last_is_posted_is_not_cleared_unposted():
+    rig = Rig()
+    rig.armed()
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    rig.ack(-116)
+    first = rig.board.failure
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    post = rig.posted.append
+
+    def post_and_the_reader_sets_another(source):
+        post(source)
+        if isinstance(source, IoModuleState) and source.detail == first:
+            rig.board.failure = "the reader set this"
+
+    rig.supervisor._post = post_and_the_reader_sets_another
+
+    rig.step()
+
+    assert _details(rig) == [first, "the reader set this"]
+    assert rig.board.failure == "the reader set this"
+
+    rig.step()
+
+    assert _details(rig) == [first, "the reader set this", ""]
+
+
+def test_a_tick_with_no_failure_posts_nothing_extra():
+    rig = Rig()
+    rig.turn_on(max_on_s=5.0)
+
+    rig.step()
+    assert len(rig.states) == 1
+
+    rig.step()
+    assert len(rig.states) == 1
+
+
+def test_a_failure_with_no_lease_to_clear_it_is_posted_once():
+    rig = Rig()
+    rig.armed()
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    rig.ack(-116)
+
+    rig.step()
+    rig.step()
+
+    assert _details(rig) == [rig.board.failure]
+
+
+def test_a_failure_already_posted_is_not_posted_again_before_it_is_cleared():
+    rig = Rig()
+    rig.armed()
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    rig.ack(-116)
+    failure = rig.board.failure
+    rig.step()
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    rig.step()
+
+    assert _details(rig) == [failure, ""]
+
+
 def test_an_echo_gap_is_failed_and_a_tick_does_not_clear_it():
     rig = Rig()
     rig.turn_on(max_on_s=10.0)

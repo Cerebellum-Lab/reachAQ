@@ -1623,7 +1623,7 @@ off by itself.
 
 A UI stall or a slow recorder appears nowhere above: neither is in the control path. A whole-process Python stall under about 5 s changes nothing on the board. A longer one switches the outputs off, and when Python resumes, the echo gap reports it.
 
-Three details behind the table:
+Four details behind the table:
 
 - The lease's last frame goes out 2.5 s after the last renewal, so the board
   reaches its 2 s timeout 4.5 s after it. The 5 s for a whole-process stall
@@ -1636,6 +1636,9 @@ Three details behind the table:
   the one before (`ON_TIME_TICK_S`). If the supervisor's ticks stay more than 0.5 s
   apart, the thread gates do not decide, and the bound falls back to the per-call
   deadlines of the first row.
+- A failure stays until a caller starts a new lease or the board resets. A tick posts
+  a state carrying it before it clears it, however soon the caller went on, so the
+  operator's row and the session's record both see it.
 
 ## Operator verification
 

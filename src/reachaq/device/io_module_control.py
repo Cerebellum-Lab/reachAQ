@@ -440,6 +440,13 @@ class IoModuleControl:
                 self.board.failure = self._failure_after_storm
             self._storm_failure = ""
 
+    def clear_failure(self, posted: str) -> None:
+        """A caller has gone on from the failure a state has carried, ``posted``. One set since is not that
+        one, and stays for the supervisor to post. Under the lock the reader sets a failure under."""
+        with self._lock:
+            if self.board.failure == posted:
+                self.board.failure = ""
+
     def judge_echo_gap(self, gap_us: int) -> None:
         """``gap_us`` of board time between two of the module's answers to the lease's HEARTBEATs.
 
@@ -455,7 +462,8 @@ class IoModuleControl:
             self._duties = [0] * len(self._duties)
         self.lease.stop()
         failure = f"outputs may be off: {gap_us / 1e6:.2f} s between the board's heartbeat answers"
-        self.board.failure = failure  # after the stop: a running lease clears a failure
+        with self._lock:
+            self.board.failure = failure  # after the stop: a running lease clears a failure
         logger.error("IO module %d: %s. Its heartbeat is stopped, and no output is turned back on",
                      self.board.address, failure)
 
@@ -993,4 +1001,5 @@ class IoModuleControl:
         if stop_lease:
             self.lease.stop()
         if result.refusal == IoRefusal.NO_HEARTBEAT:  # after the stop: a running lease clears a failure
-            self.board.failure = "outputs may be off: the board said its heartbeat had timed out"
+            with self._lock:
+                self.board.failure = "outputs may be off: the board said its heartbeat had timed out"
