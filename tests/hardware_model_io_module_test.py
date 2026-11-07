@@ -26,9 +26,11 @@ from reachaq.device import (  # noqa: E402
     CanFailure,
     CanFailureKind,
     CanTransportConfiguration,
+    DeviceApi,
     IoModuleBank,
     IoModuleState,
     IoModuleUnavailable,
+    Target,
 )
 from reachaq.device.io_module_supervisor import IoModuleSupervisor  # noqa: E402
 from reachaq.app.model import hardware_model as hardware_model_module  # noqa: E402
@@ -283,6 +285,74 @@ def test_a_policy_that_cannot_be_read_refuses_the_module(hardware, monkeypatch, 
     assert "firmware policy" in caplog.text
 
 
+def _policy_reads_logged(caplog):
+    return [record for record in caplog.records if "firmware policy" in record.getMessage()]
+
+
+def test_a_policy_that_cannot_be_read_is_logged_once_not_once_per_state(hardware, monkeypatch, caplog):
+    # A module's state changes with every duty, and the file does not get any more readable.
+    load = mock.Mock(side_effect=OSError("no such file"))
+    monkeypatch.setattr(hardware_model_module.IoModuleCompatibilityPolicy, "load", load)
+    control = hardware._can_device.board().control
+
+    with caplog.at_level(logging.ERROR):
+        for boot_id in (1, 2, 3):
+            _post(hardware, _state(boot_id=boot_id))
+
+    assert load.call_count == 1
+    assert len(_policy_reads_logged(caplog)) == 1
+    assert not control.commands_allowed
+    assert "no such file" in control.commands_reason
+
+
+def _connect_far_enough(hardware_model, monkeypatch, calls):
+    """A connect that builds the CAN device and stops at the connection. ``calls`` sees both."""
+    connection = calls.connection
+    connection.wait_connected.side_effect = TimeoutError("far enough")
+    monkeypatch.setattr(hardware_model_module, "CanDevice", calls.CanDevice)
+    monkeypatch.setattr(hardware_model_module, "DeviceConnection", lambda *_args, **_kwargs: connection)
+
+    with pytest.raises(TimeoutError):
+        hardware_model.connect(Queue())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_policy_is_read_at_connect_when_the_module_is_enabled_and_not_otherwise(
+        hardware_model, monkeypatch, enabled):
+    # On the connecting thread: a state read on the message thread must not wait on a file.
+    hardware_model.load_config(HardwareConfiguration(io_module_enabled=enabled))
+    calls = mock.MagicMock()
+    monkeypatch.setattr(hardware_model_module.IoModuleCompatibilityPolicy, "load", calls.load_policy)
+
+    _connect_far_enough(hardware_model, monkeypatch, calls)
+
+    names = [call[0] for call in calls.mock_calls]
+    if enabled:
+        assert names.index("load_policy") < names.index("CanDevice")
+        assert hardware_model._io_module_policy is calls.load_policy.return_value
+    else:
+        assert "load_policy" not in names
+        assert hardware_model._io_module_policy is None
+
+
+def test_a_policy_that_failed_at_connect_is_not_read_again_for_each_state(hardware_model, monkeypatch, caplog):
+    hardware_model.load_config(HardwareConfiguration(io_module_enabled=True))
+    load = mock.Mock(side_effect=OSError("no such file"))
+    monkeypatch.setattr(hardware_model_module.IoModuleCompatibilityPolicy, "load", load)
+
+    with caplog.at_level(logging.ERROR):
+        _connect_far_enough(hardware_model, monkeypatch, mock.MagicMock())
+        hardware_model._can_device = _Device(8)
+        for boot_id in (1, 2, 3):
+            _post(hardware_model, _state(boot_id=boot_id))
+
+    assert load.call_count == 1
+    assert len(_policy_reads_logged(caplog)) == 1
+    control = hardware_model._can_device.board().control
+    assert not control.commands_allowed
+    assert "no such file" in control.commands_reason
+
+
 def test_a_rig_with_no_module_never_reads_the_policy(hardware_model, monkeypatch):
     load = mock.Mock()
     monkeypatch.setattr(hardware_model_module.IoModuleCompatibilityPolicy, "load", load)
@@ -394,6 +464,35 @@ def test_closing_the_connection_forgets_the_modules(rig):
     assert rig.hardware.io_module_states == {}
     assert rig.status().state is SubsystemState.BLOCKED
     assert rig.status().reason == NOT_ON_THE_BUS
+
+
+def test_a_listener_that_raises_cannot_skip_the_readers_after_it(hardware, fake_system_msg_handler, caplog):
+    # The session recorder reads the same message after the model has. What a listener of the model's
+    # property does must not cost it that.
+    recorded = []
+    hardware.property_changed += mock.Mock(side_effect=ZeroDivisionError("a listener"))
+    fake_system_msg_handler.decoded_message_received += lambda *args: recorded.append(args[:2])
+
+    with caplog.at_level(logging.ERROR):
+        fake_system_msg_handler.decoded_message_received(STATE, _state(), 1.0, 1.0)
+
+    assert recorded == [(STATE, _state())]
+    assert "a listener" in caplog.text
+    assert hardware.io_module_states[8] == _state()
+
+
+def test_a_report_to_the_operator_that_raises_cannot_skip_the_recorder(rig, fake_system_msg_handler, caplog):
+    recorded = []
+    rig.app.on_error += mock.Mock(side_effect=ZeroDivisionError("an error listener"))
+    fake_system_msg_handler.decoded_message_received += lambda *args: recorded.append(args[:2])
+    failed = _state(board_fault=True)
+
+    with caplog.at_level(logging.ERROR):
+        rig.post(failed)
+
+    assert recorded == [(STATE, failed)]
+    assert "an error listener" in caplog.text
+    assert rig.status().state is SubsystemState.FAILED
 
 
 # --- The output API ------------------------------------------------------------------------------
@@ -584,6 +683,34 @@ def test_release_that_cannot_go_keeps_the_latch(hardware):
     _estop_frames_done()
 
 
+@pytest.mark.parametrize("modules", [None, "pcan_basic"])
+def test_release_with_no_bank_to_carry_it_stays_latched(hardware_model, modules):
+    hardware_model.load_config(HardwareConfiguration(io_module_enabled=True))
+    hardware_model.io_estop("operator")
+    if modules:
+        hardware_model._can_device = _Device(kind=modules)
+
+    hardware_model.io_release_estop()
+
+    device = hardware_model._can_device = _Device(8)
+    assert hardware_model.io_outputs().estop_latched
+    _estop_frames_done()
+    device.jc.EStop.assert_called_with(True)
+
+
+def test_release_with_no_module_seen_stays_latched_if_its_frame_cannot_go(hardware):
+    device = hardware._can_device = _Device()
+    hardware.io_estop("operator")
+    device.jc.EStop.return_value = -105
+
+    hardware.io_release_estop()
+
+    device.io_modules.board(8)
+    assert hardware.io_outputs().estop_latched
+    device.jc.EStop.return_value = 0
+    _estop_frames_done()
+
+
 # --- What turns the outputs off ------------------------------------------------------------------
 
 def test_can_failure_turns_outputs_off(hardware, monkeypatch):
@@ -605,11 +732,21 @@ def test_can_failure_turns_outputs_off(hardware, monkeypatch):
 
 
 def test_a_command_failure_turns_outputs_off_too(hardware):
-    device = hardware._can_device
+    # The failure the device layer reports as COMMAND is its command handler dying. The device builds
+    # it, so the test runs that code and gives the model what comes out.
+    reported = []
+    can_device = CanDevice(
+        api=DeviceApi(message_callback=lambda *_args: None), force_emulation=True,
+        required_targets=(Target.PELLET_DEVICE,),
+        failure_callback=lambda failure: (reported.append(failure), hardware._on_can_failure(failure)),
+    )
+    can_device._CanDevice__command_handler = mock.Mock(side_effect=RuntimeError("ack exhausted"))
 
-    hardware._on_can_failure(CanFailure(CanFailureKind.COMMAND, "motor command rejected"))
+    with pytest.raises(RuntimeError, match="ack exhausted"):
+        can_device._command_handler()
 
-    assert sorted(device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3)]
+    assert [(failure.kind, failure.error) for failure in reported] == [(CanFailureKind.COMMAND, "ack exhausted")]
+    assert sorted(hardware._can_device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3)]
 
 
 def test_can_failure_that_cannot_turn_outputs_off_still_recovers(hardware, monkeypatch):
@@ -647,12 +784,15 @@ def test_safety_shutdown_that_cannot_turn_outputs_off_still_shuts_down(hardware)
     hardware._reset_socketcan.assert_called_once()
 
 
-def _stop_recording(rig, monkeypatch):
-    """A Stop, as far as the outputs are concerned: what comes after them is not this test's."""
-    end_capture_session = mock.Mock(return_value=False)
+def _stop_recording(rig, monkeypatch, end_capture_session=None):
+    """A Stop, as far as the outputs are concerned: what comes after them is not this test's.
+    ``end_capture_session`` is the behavior algorithm's answer to being told to end the session: True,
+    as when it does, unless the test gives its own."""
+    end_capture_session = end_capture_session or mock.Mock(return_value=True)
     monkeypatch.setattr(rig.app._behavior.algorithm, "end_capture_session", end_capture_session)
     rig.app._set_session_recording_status(SessionRecordingStatus.RECORDING)
     rig.app._stop_recording(RecordingEndingReason.MANUAL_STOP)
+    rig.app._writer_close_timer.cancel()
     return end_capture_session
 
 
@@ -668,6 +808,33 @@ def test_session_end_turns_outputs_off(rig, monkeypatch):
     rig.device.jc.GPIOWrite.assert_not_called()
     rig.device.jc.GPIOPulse.assert_not_called()
     end_capture_session.assert_called_once()
+    assert rig.app._recording_session.status is SessionRecordingStatus.STOPPING
+    rig.app._set_session_recording_status(SessionRecordingStatus.READY)
+
+
+def test_session_end_turns_outputs_off_after_the_session_has_ended_not_before(rig, monkeypatch):
+    # end_capture_session can refuse, and the session then goes back to recording.
+    order = []
+    monkeypatch.setattr(rig.hardware, "io_all_power_off", lambda reason: order.append("off"))
+    end_capture_session = mock.Mock(side_effect=lambda **_kwargs: order.append("end") or True)
+
+    _stop_recording(rig, monkeypatch, end_capture_session)
+
+    assert order == ["end", "off"]
+    rig.app._set_session_recording_status(SessionRecordingStatus.READY)
+
+
+def test_a_session_that_will_not_end_keeps_its_outputs(rig, monkeypatch):
+    rig.post(_state())
+    spy = mock.Mock(wraps=rig.hardware.io_all_power_off)
+    monkeypatch.setattr(rig.hardware, "io_all_power_off", spy)
+
+    end_capture_session = _stop_recording(rig, monkeypatch, mock.Mock(return_value=False))
+
+    end_capture_session.assert_called_once()
+    assert rig.app._recording_session.status is SessionRecordingStatus.RECORDING
+    spy.assert_not_called()
+    assert rig.device.offs == []
     rig.app._set_session_recording_status(SessionRecordingStatus.READY)
 
 
@@ -678,6 +845,7 @@ def test_session_end_is_not_stopped_by_outputs_that_will_not_go_off(rig, monkeyp
         end_capture_session = _stop_recording(rig, monkeypatch)
 
     end_capture_session.assert_called_once()
+    assert rig.app._recording_session.status is SessionRecordingStatus.STOPPING
     assert "a bug" in caplog.text
     rig.app._set_session_recording_status(SessionRecordingStatus.READY)
 
@@ -736,6 +904,19 @@ def test_a_state_that_changes_nothing_of_the_status_publishes_nothing(rig):
     rig.post(_state(duties=(2500, 0, 0, 0), heartbeat_active=True))
 
     assert published == []
+
+
+def test_a_status_change_does_not_run_the_protocol_check(rig, monkeypatch):
+    # The check reads nothing of the IO module, and can wait on a lock held across file loads: on the
+    # thread that reads the messages, and the recorder depends on it.
+    rig.post(_state())
+    refresh = mock.Mock()
+    monkeypatch.setattr(rig.app, "_refresh_protocol_readiness", refresh)
+
+    rig.post(_state(board_fault=True))
+
+    assert rig.status().state is SubsystemState.FAILED
+    refresh.assert_not_called()
 
 
 def test_a_reset_storm_is_told_once_though_its_count_goes_up(rig):

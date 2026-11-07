@@ -2441,8 +2441,10 @@ class AppModel(ObservableObject):
         ):
             return False
         self._cancel_protocol_operation(token, "recording stopped")
-        self._turn_io_module_outputs_off("session ended")
         stopped = self._behavior.algorithm.end_capture_session(reason=reason)
+        if stopped:
+            # Not before: a refusal puts the session back to RECORDING (below), and its outputs stay as they were.
+            self._turn_io_module_outputs_off("session ended")
         if not stopped:
             self._set_session_recording_status(
                 SessionRecordingStatus.RECORDING,
@@ -13185,7 +13187,6 @@ class AppModel(ObservableObject):
                 current = acquisition.subsystems.statuses
         if changed:
             self.property_changed(self.Props.SUBSYSTEM_STATUSES, current, previous)
-            self._refresh_protocol_readiness(publish=False)
             self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
         for fault in to_tell:
             self.on_error(fault.title, fault.message)

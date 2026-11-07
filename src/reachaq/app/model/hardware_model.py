@@ -385,8 +385,10 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._can_is_emulation = False
         self._firmware_policy = FirmwareCompatibilityPolicy.load()
         self._firmware_compatibility = self._firmware_policy.evaluate("")
-        # Loaded when a module first says what it is: a pellet-only rig never reads it.
+        # Read at connect, when the module is enabled: a pellet-only rig never reads it. If it cannot be
+        # read, why is kept, so that it is logged once and not for each state a module posts.
         self._io_module_policy: Optional[IoModuleCompatibilityPolicy] = None
+        self._io_module_policy_error = ""
         # Written by the message handler and by whoever closes the connection, so that a report read
         # as the connection closes cannot be left behind by it. Nothing that can wait is done under it.
         self._io_module_lock = threading.Lock()
@@ -1382,6 +1384,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         # configured to generate messages as frequently as the real device.
         buffer_size = 10 if HAVE_CAN_DEVICE else 1
         #
+        if self._io_module_enabled and self._io_module_policy is None:
+            # Here, on the connecting thread: a state read on the message thread must not wait on a file.
+            self._load_io_module_policy()
         can_device = self._can_device = CanDevice(
             buffer_size=buffer_size,
             required_targets=(Target.PELLET_DEVICE,),
@@ -2137,11 +2142,13 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
     def io_release_estop(self) -> None:
         """Let every IO module accept a non-zero duty again. This turns nothing on: the outputs stay
-        off until a caller asks. A module whose frame could not go stays latched, and so does this."""
+        off until a caller asks. A module whose frame could not go stays latched, and so does this. With no
+        connection to carry the frame nothing is released: later connections' modules start latched."""
         bank = self._io_module_bank()
-        if bank is not None:
-            bank.release_estop_all()
-        self._io_estop_latched = bank is not None and any(board.control.estop_latched for board in bank.boards())
+        if bank is None:
+            logger.warning("IO module ESTOP release with no CAN connection to send it on: the ESTOP stays in force")
+            return
+        self._io_estop_latched = not bank.release_estop_all()
 
     def _io_module_bank(self) -> Optional[IoModuleBank]:
         can_device = self._can_device
@@ -2180,23 +2187,38 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             board.control.set_commands_allowed(False, "its capabilities are not known yet")
         else:
             board.control.set_commands_allowed(verdict.commands_allowed, verdict.reason)
-        self._on_property_changed(self.IO_MODULE_STATE_PROPERTY, state, previous)
+        try:
+            self._on_property_changed(self.IO_MODULE_STATE_PROPERTY, state, previous)
+        except Exception:
+            # A listener's error stays its own: the session recorder reads this message after the model has.
+            logger.exception("A listener of the state of IO module %s raised", address)
 
     def _judge_io_module(self, state: IoModuleState) -> Optional[FirmwareCompatibility]:
         if state.capabilities is None:
             return None
-        if self._io_module_policy is None:
-            try:
-                self._io_module_policy = IoModuleCompatibilityPolicy.load()
-            except Exception as error:
-                logger.exception("Could not read the IO module firmware policy")
-                return FirmwareCompatibility(
-                    version="",
-                    supported=False,
-                    board_type="io_module",
-                    reason=f"The IO module firmware policy could not be read ({error})",
-                )
-        return self._io_module_policy.evaluate(state.board_address, state.capabilities, state.wire_schema_version)
+        if self._io_module_policy is None and not self._io_module_policy_error:
+            self._load_io_module_policy()  # connect did not: this was not enabled then
+        policy = self._io_module_policy
+        if policy is None:
+            return FirmwareCompatibility(
+                version="",
+                supported=False,
+                board_type="io_module",
+                reason=f"The IO module firmware policy could not be read ({self._io_module_policy_error})",
+            )
+        return policy.evaluate(state.board_address, state.capabilities, state.wire_schema_version)
+
+    def _load_io_module_policy(self) -> None:
+        """Read the IO module firmware policy. One that cannot be read is logged here and kept as an
+        error, so that a module's states (one for each duty) do not read and log it each time. The next
+        connect tries again."""
+        try:
+            self._io_module_policy = IoModuleCompatibilityPolicy.load()
+            self._io_module_policy_error = ""
+        except Exception as error:
+            self._io_module_policy = None
+            self._io_module_policy_error = str(error) or error.__class__.__name__
+            logger.exception("Could not read the IO module firmware policy")
 
     def _forget_io_modules(self) -> None:
         """Their connection is closed, and what they said went with it. An ESTOP in force does not."""
