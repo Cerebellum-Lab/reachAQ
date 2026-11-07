@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 from .can_transport import CanTransportConfiguration, CanTransportKind
+from .io_module_protocol import check_lease_timing
 
 
 JERRYCAN_ACTUAL_PAYLOAD_SIZE = 64
@@ -1214,8 +1215,10 @@ class SocketCanJerryCAN:
         kernel owns the timing, so the frames keep their period while this process stalls,
         and stop when ``lease_s`` has run out, when the task is stopped, or when the socket
         is closed (which includes the process dying). The frame is the one ``Heartbeat``
-        sends. Raises ``OSError`` when the transport is not open.
+        sends. Raises ``ValueError`` for a task that would not run out, and ``OSError`` when
+        the transport is not open.
         """
+        check_lease_timing(period_s, lease_s)
         if self._bus is None:
             raise OSError(errno.ENOTCONN, "CAN transport is not open")
         can_id, payload = encode_frame(self._heartbeat_message(), dst_id)

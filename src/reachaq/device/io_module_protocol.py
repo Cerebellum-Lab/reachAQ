@@ -22,6 +22,8 @@ HEARTBEAT_PERIOD_S = 0.5
 HEARTBEAT_LEASE_S = 3.0
 #: How often the supervisor renews the lease.
 HEARTBEAT_RENEW_S = 1.0
+#: The address of a frame for every board. A HEARTBEAT to it would keep every module's outputs alive.
+BROADCAST_ADDRESS = 0x1F
 
 #: Board type, bits 2-3 of the 5-bit CAN address, of the IO modules (addresses 8-11). The
 #: pellet is 0.
@@ -39,6 +41,14 @@ TTL_PULSE_MAX_US = 5_000_000
 PWM_DUTY_MAX_PERMYRIAD = 10_000
 PWM_PERIOD_MIN_US = 10
 PWM_PERIOD_MAX_US = 6553
+
+
+def check_lease_timing(period_s: float, lease_s: float) -> None:
+    """Refuse a lease that would not run out as it should. python-can takes a falsy duration as "for
+    ever", and a kernel task that never ends is the one thing the lease exists to rule out."""
+    if not period_s or not lease_s or not 0 < period_s <= lease_s:
+        raise ValueError(f"a heartbeat lease needs 0 < period <= lease, not period {period_s} s and lease {lease_s} s")
+
 
 #: The firmware's errno numbers, from picolibc (Zephyr's libc), whose ``sys/errno.h`` follows
 #: newlib. They are not Linux's: ``ETIMEDOUT`` is 116 here and 110 on Linux. Never take one

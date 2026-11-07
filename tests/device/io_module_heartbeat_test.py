@@ -211,6 +211,49 @@ def test_heartbeat_lease_is_unicast_not_broadcast(backend, node):
     assert task.messages[0].arbitration_id >> 5 == HEARTBEAT_TYPE
 
 
+def test_a_broadcast_lease_is_refused(backend):
+    # Every module would take it, so one module's lease would keep another's outputs alive.
+    with pytest.raises(ValueError, match="unicast"):
+        HeartbeatLease(backend, 0x1F)
+
+
+BAD_TIMINGS = [
+    (0.5, 0),  # python-can takes a falsy duration as "for ever"
+    (0.5, 0.0),
+    (0.5, None),
+    (0, 3.0),
+    (None, 3.0),
+    (-0.5, 3.0),
+    (0.5, -3.0),
+    (4.0, 3.0),  # no frame before the lease is over
+    (float("nan"), 3.0),
+    (0.5, float("nan")),
+]
+
+
+@pytest.mark.parametrize("period_s,lease_s", BAD_TIMINGS)
+def test_a_lease_that_would_not_run_out_is_refused(backend, period_s, lease_s):
+    with pytest.raises(ValueError, match="period"):
+        HeartbeatLease(backend, 8, period_s=period_s, lease_s=lease_s)
+
+    assert backend._bus.tasks == []
+
+
+@pytest.mark.parametrize("period_s,lease_s", BAD_TIMINGS)
+def test_the_transport_refuses_a_task_that_would_not_run_out(backend, period_s, lease_s):
+    with pytest.raises(ValueError, match="period"):
+        backend.start_heartbeat_task(8, period_s, lease_s)
+
+    assert backend._bus.tasks == []
+
+
+def test_a_period_as_long_as_the_lease_is_allowed(backend):
+    HeartbeatLease(backend, 8, period_s=1.0, lease_s=1.0).start()
+
+    (task,) = backend._bus.tasks
+    assert (task.period, task.duration) == (1.0, 1.0)
+
+
 def test_the_task_sends_the_message_a_single_heartbeat_sends(backend):
     assert backend.Heartbeat(11) == 0
     HeartbeatLease(backend, 11).start()

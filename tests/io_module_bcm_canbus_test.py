@@ -72,19 +72,35 @@ class FrameListener:
             can_filters=[{"can_id": HEARTBEAT_ID, "can_mask": 0x7FF, "extended": False}],
         )
         self.frames = []
+        self.error = None
         self._stopping = threading.Event()
         self._thread = threading.Thread(target=self._read, name="heartbeat listener", daemon=True)
         self._thread.start()
 
     def _read(self):
-        while not self._stopping.is_set():
-            frame = self._bus.recv(timeout=0.05)
-            if frame is not None:
-                self.frames.append(frame)
+        try:
+            while not self._stopping.is_set():
+                frame = self._bus.recv(timeout=0.05)
+                if frame is not None:
+                    self.frames.append(frame)
+        except Exception as exc:
+            self.error = exc
 
     def stamps(self):
         """When the kernel looped each frame back, in seconds since the epoch."""
         return [frame.timestamp for frame in list(self.frames)]
+
+    def assert_still_hearing(self, jc):
+        """After a window that had to be quiet. A listener that has died hears nothing either, so the
+        quiet says something only if it is alive at the end and hears one more frame sent for it."""
+        assert self.error is None, f"the listener died in the window: {self.error!r}"
+        assert self._thread.is_alive(), "the listener thread ended in the window"
+        heard = len(self.frames)
+        assert jc.Heartbeat(NODE) == 0
+        deadline = time.monotonic() + 1.0
+        while len(self.frames) == heard:
+            assert time.monotonic() < deadline, "the listener did not hear a frame sent for it"
+            time.sleep(0.01)
 
     def close(self):
         self._stopping.set()
@@ -175,6 +191,7 @@ def test_abandoned_lease_stops_by_itself(jc, listener):
         lease.stop()
 
     after_renewal = [stamp - renewed_at for stamp in listener.stamps() if stamp >= renewed_at]
+    listener.assert_still_hearing(jc)
     _require_frames(after_renewal)
     assert after_renewal[-1] > HEARTBEAT_PERIOD_S, "the lease stopped at the renewal"
     assert after_renewal[-1] <= HEARTBEAT_LEASE_S + 0.1, (
@@ -192,6 +209,7 @@ def test_unrenewed_lease_sends_at_once_then_every_period_until_the_lease_ends(jc
         lease.stop()
 
     stamps = listener.stamps()
+    listener.assert_still_hearing(jc)
     _require_frames(stamps, 6)
     assert stamps[0] - started < 0.1
     assert 6 <= len(stamps) <= 7, [stamp - started for stamp in stamps]
@@ -212,6 +230,7 @@ def test_modify_data_alone_does_not_extend_the_lease(jc, listener):
         task.stop()
 
     stamps = [stamp - started for stamp in listener.stamps()]
+    listener.assert_still_hearing(jc)
     _require_frames(stamps)
     assert stamps[-1] <= HEARTBEAT_LEASE_S + 0.1, stamps
 
@@ -233,7 +252,7 @@ def test_own_frames_loop_back_without_trailer(jc, listener):
         assert not decode_frame(frame.arbitration_id, bytes(frame.data)).board_timing_valid
 
 
-def test_killed_process_stops_at_once(listener):
+def test_killed_process_stops_at_once(jc, listener):
     holder = subprocess.Popen(
         [sys.executable, "-c", LEASE_HOLDER], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
@@ -256,5 +275,20 @@ def test_killed_process_stops_at_once(listener):
         holder.stderr.close()
 
     after_kill = [stamp - killed_at for stamp in listener.stamps() if stamp >= killed_at]
+    listener.assert_still_hearing(jc)
     late = [seconds for seconds in after_kill if seconds > 0.6]
     assert not late, f"frames {late} s after the process was killed: {after_kill}"
+
+
+def test_a_listener_that_has_died_is_noticed(jc):
+    # What the check above is for: every test that asserts silence would pass with this listener.
+    listener = FrameListener()
+    try:
+        listener._bus.shutdown()  # its next recv raises
+        listener._thread.join(timeout=2.0)
+
+        assert listener.error is not None
+        with pytest.raises(AssertionError, match="the listener died"):
+            listener.assert_still_hearing(jc)
+    finally:
+        listener.close()
