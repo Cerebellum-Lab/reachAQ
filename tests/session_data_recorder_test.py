@@ -2904,3 +2904,114 @@ def test_a_clap_and_a_barcode_report_reach_the_chain_as_the_recorder_wrote_them(
     assert barcode_seen.payload["tick"] == 41
     assert barcode_seen.stamp_kind == chain._STAMP_START_EDGE == "physical_start"
     assert barcode_seen.host_perf == pytest.approx(101.5)
+
+
+# --- The nearest recorded frame to an event -------------------------------------------------------
+
+def _frame_timeline(perf_times):
+    perf = np.asarray(perf_times, dtype=np.float64)
+    return {
+        "status": "ready",
+        "primaryCamera": "left",
+        "frameIds": np.arange(len(perf), dtype=np.int64) + 100,
+        "perfTimes": perf,
+        "wallTimes": perf + 1000.0,
+        "recordedFrameIndices": np.arange(len(perf), dtype=np.int64),
+        "resolutionSeconds": 0.1,
+        "method": "test_timeline",
+    }
+
+
+def _frame_association(timeline, perf_time):
+    return SessionDataRecorder._event_alignment_record(
+        perf_time, None, start_perf=0.0, start_wall=1000.0, frame_timeline=timeline,
+        method="test", confidence="test",
+    )["frameAssociation"]
+
+
+def test_event_alignment_names_the_nearest_frame_at_both_ends_of_the_timeline():
+    timeline = _frame_timeline([10.0, 10.1, 10.25, 10.4])
+
+    before_first = _frame_association(timeline, 9.0)
+    assert before_first["nearestFrameId"] == 100
+    assert before_first["nearestFrameSignedOffsetSeconds"] == pytest.approx(-1.0)
+    assert before_first["frameId"] == 100
+    assert before_first["relation"] == "first_recorded_frame_at_or_after_event"
+
+    after_last = _frame_association(timeline, 11.0)
+    assert after_last["nearestFrameId"] == 103
+    assert after_last["nearestFrameSignedOffsetSeconds"] == pytest.approx(0.6)
+    assert after_last["frameId"] == 103
+    assert after_last["relation"] == "last_recorded_frame_before_event"
+
+    on_first = _frame_association(timeline, 10.0)
+    assert (on_first["nearestFrameId"], on_first["frameId"]) == (100, 100)
+    assert on_first["nearestFrameSignedOffsetSeconds"] == 0.0
+    on_last = _frame_association(timeline, 10.4)
+    assert (on_last["nearestFrameId"], on_last["frameId"]) == (103, 103)
+
+    between = _frame_association(timeline, 10.2)
+    assert between["nearestFrameId"] == 102  # 10.25 is 0.05 away, 10.1 is 0.1
+    assert between["frameId"] == 102  # the first frame at or after the event
+    just_after = _frame_association(timeline, 10.12)
+    assert just_after["nearestFrameId"] == 101
+    assert just_after["frameId"] == 102
+
+
+def test_event_alignment_with_one_frame_names_that_frame():
+    timeline = _frame_timeline([10.0])
+
+    for perf_time in (9.0, 10.0, 11.0):
+        association = _frame_association(timeline, perf_time)
+        assert association["nearestFrameId"] == 100
+        assert association["frameId"] == 100
+
+
+def test_event_alignment_on_a_tie_names_the_earlier_frame():
+    # Exactly halfway: the distances are equal in floating point, and argmin took the first.
+    timeline = _frame_timeline([0.0, 1.0, 2.0, 3.0])
+
+    for halfway, earlier in ((0.5, 100), (1.5, 101), (2.5, 102)):
+        association = _frame_association(timeline, halfway)
+        assert association["nearestFrameId"] == earlier
+        assert association["nearestFrameSignedOffsetSeconds"] == 0.5
+        assert association["frameId"] == earlier + 1  # the first frame at or after the event
+
+
+def test_event_alignment_does_not_read_the_whole_timeline_for_each_event():
+    # Every observed IO row is looked up on the Stop path: a scan of every frame made that
+    # 22 s for 17,000 edges. Whole-array arithmetic on the timeline raises here.
+    class _OnlyElementsAndSearch(np.ndarray):
+        def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+            raise AssertionError(f"{ufunc.__name__} over the whole frame timeline")
+
+    perf = (10.0 + 0.01 * np.arange(1000)).view(_OnlyElementsAndSearch)
+    timeline = _frame_timeline(perf)
+    timeline["perfTimes"] = perf
+
+    association = _frame_association(timeline, 15.003)
+
+    assert association["nearestFrameId"] == 100 + 500
+    assert association["frameId"] == 100 + 501
+
+
+def test_event_alignment_names_the_frame_np_argmin_names_on_random_times():
+    rng = np.random.default_rng(20261106)
+    for frame_count in (1, 2, 3, 10, 500):
+        perf = np.sort(rng.choice(np.arange(1_000_000), size=frame_count, replace=False)) / 1000.0 + 100.0
+        timeline = _frame_timeline(perf)
+        middles = (perf[:-1] + perf[1:]) / 2  # ties, or as near as floating point makes them
+        times = np.concatenate([
+            rng.uniform(perf[0] - 5.0, perf[-1] + 5.0, 400),  # in the timeline and past both ends
+            perf,  # on a frame
+            middles,
+            [perf[0] - 1e-9, perf[0] + 1e-9, perf[-1] - 1e-9, perf[-1] + 1e-9],
+            [-np.inf, np.inf, np.nan],
+        ])
+        for perf_time in times:
+            expected = int(np.argmin(np.abs(perf - perf_time)))
+            association = _frame_association(timeline, perf_time)
+            assert association["nearestFrameId"] == 100 + expected, (frame_count, float(perf_time))
+            expected_offset = float(perf_time) - float(perf[expected])
+            actual_offset = association["nearestFrameSignedOffsetSeconds"]
+            assert actual_offset == expected_offset or (np.isnan(actual_offset) and np.isnan(expected_offset))

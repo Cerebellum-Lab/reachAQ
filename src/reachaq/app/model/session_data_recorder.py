@@ -5099,7 +5099,7 @@ class SessionDataRecorder:
         if following >= len(frame_perf):
             following = len(frame_perf) - 1
             association["relation"] = "last_recorded_frame_before_event"
-        nearest = int(np.argmin(np.abs(frame_perf - perf_time)))
+        nearest = SessionDataRecorder._nearest_frame_index(frame_perf, perf_time)
         association.update({
             "status": "matched",
             "reason": (
@@ -5123,6 +5123,20 @@ class SessionDataRecorder:
         })
         result["frameAssociation"] = association
         return result
+
+    @staticmethod
+    def _nearest_frame_index(frame_perf, perf_time: float) -> int:
+        """``argmin(|frame_perf - perf_time|)`` for the strictly increasing ``frame_perf`` of a ready
+        timeline, from the two frames around where ``perf_time`` would go rather than every frame.
+        The earlier frame on a tie, as argmin picks it, so every caller gets what it got."""
+        if not math.isfinite(perf_time):
+            return int(np.argmin(np.abs(frame_perf - perf_time)))
+        following = int(np.searchsorted(frame_perf, perf_time, side="left"))
+        before = max(following - 1, 0)
+        after = min(following, len(frame_perf) - 1)
+        if abs(frame_perf[after] - perf_time) < abs(frame_perf[before] - perf_time):
+            return after
+        return before
 
     @staticmethod
     def _csv_frame_alignment_fields(event_alignment):
