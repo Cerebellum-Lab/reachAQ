@@ -1819,11 +1819,12 @@ def test_a_blocked_send_does_not_hold_up_the_reader_or_a_stop():
     entered, unblock = _stall_a_frame(module)
     on = _in_thread(module.control.set_power, "PWR1", 2500, max_on_s=5.0)
     assert entered.wait(5.0)
+    (on_uuid,) = module.control.requests._in_flight
     off = _in_thread(module.control.set_power, "PWR1", 0)  # waiting for the send, as a later sender would
 
     try:
         reader = _in_thread(lambda: [module.bank.translate(frame) for frame in (
-            ack_frame(1, 0),
+            ack_frame(on_uuid, -116),  # which stops the lease
             _echo(board_us=1_000_000),
             _echo(board_us=4_000_000),  # an echo gap
             sampled_gpio_read_frame(0, board_us=500, boot_id=0xB008),  # a new boot

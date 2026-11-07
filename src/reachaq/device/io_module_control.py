@@ -251,11 +251,13 @@ class IoModuleControl:
 
     The stored duties say what the board has confirmed, not what was asked for, so they change
     only on an ACK of 0, a refusal that says every output went off, a new boot, a gap in its
-    heartbeat answers, or a stop, which ends the lease they need. Safe to call from any thread. ACKs arrive on the CAN reader's and ``service``
-    runs on the supervisor's. Frames and the lease are driven outside ``self._lock``, so the reader
-    never waits for a socket. ``PWM_SET`` frames reach the socket in the order they were decided, so
-    a blocked socket holds up every later one of this module and the supervisor with them: the lease
-    then runs out, and the board switches its outputs off by itself. ``estop`` does not wait for that.
+    heartbeat answers, or a stop, which ends the lease they need.
+
+    Safe to call from any thread. ACKs arrive on the CAN reader's and ``service`` runs on the
+    supervisor's. Frames and the lease are driven outside ``self._lock``, so the reader never waits
+    for a socket. ``PWM_SET`` frames reach the socket in the order they were decided, so a blocked
+    socket holds up every later one of this module and the supervisor with them: the lease then runs
+    out, and the board switches its outputs off by itself. ``estop`` does not wait for that.
     """
 
     def __init__(self, board: IoModule, jc, channel_map: IoChannelMap, *, lease: HeartbeatLease,
@@ -340,9 +342,10 @@ class IoModuleControl:
         The frame is not acknowledged and can be lost, and the board then goes on as it was (README),
         so the lease stops as well: the outputs are off 2 s after the last HEARTBEAT whatever became
         of the frames, which is why the stored duties read 0 from then on. Their deadlines stay, in
-        case an output is not off yet. Each step is free of the next: nothing here takes a lock, and the
-        frames go on a short thread of their own, so a blocked socket cannot hold up the caller or the
-        others. The supervisor then refuses what is waiting for the echo, without waiting for its tick.
+        case an output is not off yet. Each step is free of the next: this takes neither of the control's
+        locks, and the frames go on a short thread of their own, so a blocked socket cannot hold up the
+        caller or the others. The supervisor then refuses what is waiting for the echo, without waiting
+        for its tick.
 
         ESTOP is a broadcast. Every IO module on the bus gets it, and the pellet ignores it.
         """

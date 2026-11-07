@@ -35,7 +35,7 @@ class HeartbeatLease:
     def __init__(self, jc: "SocketCanJerryCAN", address: int, *,
                  period_s: float = HEARTBEAT_PERIOD_S, lease_s: float = HEARTBEAT_LEASE_S):
         if address == BROADCAST_ADDRESS:
-            raise ValueError("a heartbeat lease is unicast: it is one module's, and a broadcast would be every module's")
+            raise ValueError("a heartbeat lease is unicast: a broadcast would keep every module's outputs alive")
         check_lease_timing(period_s, lease_s)
         self._jc = jc
         self.address = address
