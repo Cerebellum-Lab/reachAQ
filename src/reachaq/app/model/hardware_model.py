@@ -36,6 +36,7 @@ from reachaq.device.compound_movement_file import CompoundMovements
 from reachaq.device.motor_configuration_file import MotorConfigurationFile
 from reachaq.device.motor_steps import MotorSteps
 from reachaq.device.io_module_control import IoModuleControl
+from reachaq.device.io_module_monitors import AnalogStop
 from reachaq.device.io_module_protocol import IoChannelMap
 from reachaq.behavior import PelletDeviceProtocol
 from reachaq.app.model.firmware_compatibility import (FirmwareCompatibility, FirmwareCompatibilityPolicy,
@@ -2067,6 +2068,12 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         """The names this connection's IO modules give their channels, or None when it has no modules."""
         bank = self._io_module_bank()
         return None if bank is None else bank.channel_map
+
+    def io_analog_stops(self) -> Dict[int, Tuple[AnalogStop, ...]]:
+        """Every analog stop each IO module's monitor holds, by address, oldest first: a copy, of the
+        stops since the connection was made. Empty once there is no bank to ask."""
+        bank = self._io_module_bank()
+        return {} if bank is None else {board.address: board.analog.stops for board in bank.boards()}
 
     @property
     def io_module_analog_divider_ratio(self) -> float:

@@ -54,8 +54,10 @@ class IoAnalogSnapshot:
 
     ``block_count`` is the blocks in the capture file. ``rejected_blocks`` is those that did not fit
     the shape their group began with, or were not a block at all. ``overrun_blocks`` is the oldest
-    queued blocks given up because the writer fell behind. ``first_perf_time`` and
-    ``last_perf_time`` bound the event times of the blocks kept.
+    queued blocks given up because the writer fell behind. ``late_blocks`` is those handed to the
+    spool after ``close`` stopped it taking any, which the reader still delivers while the writer
+    finishes and after: counted, not kept. ``first_perf_time`` and ``last_perf_time`` bound the
+    event times of the blocks kept.
     """
 
     path: Path
@@ -65,6 +67,7 @@ class IoAnalogSnapshot:
     first_perf_time: Optional[float]
     last_perf_time: Optional[float]
     error: str = ""
+    late_blocks: int = 0
 
 
 def _number(value, fallback):
@@ -90,7 +93,8 @@ class IoAnalogSpool:
 
     The file is made by the writer when the first block reaches it, so a spool that is opened and
     sees nothing leaves nothing on disk. ``close`` ends the writer after a last drain and says what
-    was kept; it can be called again and answers the same.
+    was kept; it can be called again and answers the same, with the blocks that came since counted
+    as ``late_blocks``.
     """
 
     def __init__(self, path: Path, *, flush_seconds: float = 0.5, max_queued_blocks: int = 30_000):
@@ -103,6 +107,7 @@ class IoAnalogSpool:
         self._shapes = {}
         self._rejected = 0
         self._overrun = 0
+        self._late = 0
         self._written = 0
         self._first = None
         self._last = None
@@ -113,7 +118,7 @@ class IoAnalogSpool:
         self._file = None
         self._closing = threading.Event()
         self._close_lock = threading.Lock()
-        self._final = None
+        self._writer_ended = False
         self._thread = threading.Thread(target=self._run, name="io-analog-spool", daemon=True)
         self._thread.start()
 
@@ -139,7 +144,10 @@ class IoAnalogSpool:
         except Exception:
             item = None
         with self._lock:
-            if self._closed or self._failed:
+            if self._closed:
+                self._late += 1
+                return
+            if self._failed:
                 return
             if item is None:
                 self._rejected += 1
@@ -177,9 +185,10 @@ class IoAnalogSpool:
         )
 
     def close(self) -> IoAnalogSnapshot:
-        """Stop taking blocks, write those queued, and say what the spool kept."""
+        """Stop taking blocks, write those queued, and say what the spool kept. A block handed over
+        from here on is counted, in this snapshot and in the next call's."""
         with self._close_lock:
-            if self._final is None:
+            if not self._writer_ended:
                 with self._lock:
                     self._closed = True
                 self._closing.set()
@@ -187,17 +196,18 @@ class IoAnalogSpool:
                 if self._thread.is_alive():
                     self._fail(RuntimeError(
                         f"the analog writer did not stop within {_CLOSE_TIMEOUT_SECONDS:g} seconds"))
-                with self._lock:
-                    self._final = IoAnalogSnapshot(
-                        path=self._path,
-                        block_count=self._written,
-                        rejected_blocks=self._rejected,
-                        overrun_blocks=self._overrun,
-                        first_perf_time=self._first,
-                        last_perf_time=self._last,
-                        error=self._error,
-                    )
-            return self._final
+                self._writer_ended = True
+            with self._lock:
+                return IoAnalogSnapshot(
+                    path=self._path,
+                    block_count=self._written,
+                    rejected_blocks=self._rejected,
+                    overrun_blocks=self._overrun,
+                    first_perf_time=self._first,
+                    last_perf_time=self._last,
+                    error=self._error,
+                    late_blocks=self._late,
+                )
 
     def _run(self) -> None:
         try:

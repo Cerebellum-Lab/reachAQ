@@ -458,6 +458,37 @@ def test_without_a_bank_there_is_no_channel_map(hardware_model):
     assert hardware_model.io_channel_map is None
 
 
+def test_the_analog_stops_are_a_copy_of_each_modules_monitors(hardware):
+    bank = hardware._can_device.io_modules
+    bank.board(9)
+    bank.board(8).analog.on_block(7, 2_000)
+    bank.board(8).analog.on_other_frame(7, 302_000)
+    bank.board(8).analog.on_block(7, 304_000)
+    bank.board(9).analog.on_stopped_flag(3, 500, 1, "adc_overrun")
+
+    stops = hardware.io_analog_stops()
+
+    assert set(stops) == {8, 9}
+    assert stops[8] == bank.board(8).analog.stops
+    assert [(stop.boot_id, stop.board_us, stop.detected_by, stop.resumed_board_us) for stop in stops[8]] == [
+        (7, 302_000, "silence", 304_000)]
+    assert [(stop.boot_id, stop.reason, stop.resumed_board_us) for stop in stops[9]] == [(3, "adc_overrun", None)]
+    stops.clear()
+    assert set(hardware.io_analog_stops()) == {8, 9}
+
+
+def test_a_module_with_no_stop_has_an_empty_entry(hardware):
+    assert hardware.io_analog_stops() == {8: ()}
+
+
+def test_without_a_bank_there_are_no_analog_stops(hardware_model):
+    assert hardware_model.io_analog_stops() == {}  # not connected
+
+    hardware_model._can_device = _Device(kind="pcan_basic")  # a transport the modules cannot use
+
+    assert hardware_model.io_analog_stops() == {}
+
+
 def test_the_analog_settings_are_the_configurations_and_default_to_a_ratio_of_one_in_volts(hardware_model):
     assert hardware_model.io_module_analog_divider_ratio == 1.0
     assert hardware_model.io_module_analog_modes == ()

@@ -464,7 +464,8 @@ counted as `overrunBlocks`.
 
 The source is `io_module.analog` (kind `io_analog`); `sampleCount` is the blocks
 in the file, and `diagnostics` holds `blocks`, `gapBlocks`, `rejectedBlocks`,
-`overrunBlocks` and `stops` (`boardAddress`, `bootId`, `boardTimeUs`, `reason`,
+`overrunBlocks`, `lateBlocks` (blocks that reached the spool after Stop closed it) and
+`stops` (`boardAddress`, `bootId`, `boardTimeUs`, `reason`,
 `detectedBy`, `offsetSeconds`). What each does to the session:
 
 - A **stop** the stream did not come back from fails the source, naming the
@@ -473,12 +474,14 @@ in the file, and `diagnostics` holds `blocks`, `gapBlocks`, `rejectedBlocks`,
   blocks recorded stay in the file. The board restarts a stopped stream only
   when it resets.
 - A stop found by silence that blocks of the same boot then followed was a gap,
-  not a stop. It is a warning, and it keeps its `IO_ANALOG_STOPPED` row in
-  `device.csv`.
+  not a stop. The module's analog monitor says so, and the recorder asks it at Stop
+  (a stop whose module is gone from the connection by then is reported as a stop).
+  It is a warning, and it keeps its `IO_ANALOG_STOPPED` row in `device.csv`.
 - A **gap**, a step in `board_time_us` of a whole number of blocks over one, is a
   warning, counted in `gapBlocks` and the source's `gapCount`. It never makes the
-  session incomplete, as a recovered NI-DAQ gap does not. Dropped blocks and
-  blocks that did not fit their group's shape (`rejectedBlocks`) warn too.
+  session incomplete, as a recovered NI-DAQ gap does not. Dropped blocks, blocks
+  that did not fit their group's shape (`rejectedBlocks`) and blocks that reached
+  the spool after it closed (`lateBlocks`) warn too.
 - A spool that fails (a disk error) leaves no `io_analog.h5`. The source fails
   with the error, and the rest of the session is finalized.
 

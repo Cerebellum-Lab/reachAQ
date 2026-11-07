@@ -8,6 +8,7 @@ what is kept (raw counts, their gaps, their board times) and what is never done 
 interpolation, disk work in ``append``).
 """
 
+import dataclasses
 import threading
 import time
 
@@ -64,6 +65,8 @@ def make_spool(tmp_path):
     yield make
     for spool in made:
         spool.close()
+        # A close that timed out left its writer, released by the test afterwards, to finish alone.
+        spool._thread.join(10)
 
 
 def _spool_blocks(spool, blocks):
@@ -391,18 +394,56 @@ def test_a_long_capture_is_cut_in_slabs_without_losing_or_reordering_a_block(mak
 
 # --- the closing ---------------------------------------------------------------------------------
 
-def test_close_writes_what_is_queued_and_a_later_block_or_close_changes_nothing(make_spool):
+def test_close_writes_what_is_queued_and_a_later_block_is_counted_not_kept(make_spool):
     spool = make_spool(flush_seconds=60)
     for n in range(3):
         spool.append(_block(n), 10.0)
 
     snapshot = spool.close()
     spool.append(_block(3), 10.0)
+    spool.append(_block(4), 10.0)
     again = spool.close()
 
-    assert snapshot.block_count == 3
-    assert again == snapshot
+    assert snapshot.block_count == 3 and snapshot.late_blocks == 0
     assert isinstance(snapshot, IoAnalogSnapshot)
+    # Closing again answers the same, with the blocks that came since counted.
+    assert again == dataclasses.replace(snapshot, late_blocks=2)
+    with h5py.File(again.path, "r") as capture:
+        assert capture["board_8/instance_0/board_sequence"][:].tolist() == [0, 1, 2]
+
+
+def test_blocks_that_come_while_the_writer_finishes_are_counted(make_spool, monkeypatch):
+    # close() has stopped taking blocks and is waiting for the writer, which is in its last write.
+    entered, release = threading.Event(), threading.Event()
+    original = IoAnalogSpool._write_batch
+
+    def stalled(self, batch):
+        entered.set()
+        release.wait(30)
+        original(self, batch)
+
+    monkeypatch.setattr(IoAnalogSpool, "_write_batch", stalled)
+    spool = make_spool(flush_seconds=0.01)
+    spool.append(_block(0), 10.0)
+    assert entered.wait(10), "the writer never took the first block"
+    closed = []
+    closer = threading.Thread(target=lambda: closed.append(spool.close()), daemon=True)
+    try:
+        closer.start()
+        deadline = time.monotonic() + 10
+        while not spool._closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert spool._closed, "close() never stopped the spool taking blocks"
+        for n in range(1, 6):
+            spool.append(_block(n), 10.0)
+    finally:
+        release.set()
+    closer.join(10)
+
+    (snapshot,) = closed
+    assert snapshot.block_count == 1
+    assert snapshot.late_blocks == 5
+    assert snapshot.overrun_blocks == 0 and snapshot.rejected_blocks == 0
 
 
 def test_a_spool_that_saw_no_block_makes_no_file(make_spool, tmp_path):
@@ -419,12 +460,14 @@ def test_a_spool_that_saw_no_block_makes_no_file(make_spool, tmp_path):
 
 
 def test_the_writer_thread_ends_with_the_spool(make_spool):
+    # The spool's own thread: a name is shared by every spool in the process, and one released
+    # by another test may not have finished.
     spool = make_spool()
-    assert any(thread.name == "io-analog-spool" for thread in threading.enumerate())
+    assert spool._thread.name == "io-analog-spool" and spool._thread.is_alive()
 
     spool.close()
 
-    assert not any(thread.name == "io-analog-spool" for thread in threading.enumerate())
+    assert not spool._thread.is_alive()
 
 
 def test_a_writer_that_will_not_stop_is_reported_not_waited_for(make_spool, monkeypatch):
@@ -447,6 +490,7 @@ def test_a_writer_that_will_not_stop_is_reported_not_waited_for(make_spool, monk
         assert time.perf_counter() - started < 5
     finally:
         release.set()
+        spool._thread.join(10)
 
     assert "did not stop" in snapshot.error
 

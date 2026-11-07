@@ -118,6 +118,9 @@ _BOARD_TIMESTAMP_KINDS = (
 # io_analog.h5 is cut from the spool in slabs of this many blocks, so a long
 # session is never held in memory whole.
 _IO_ANALOG_COPY_ROWS = 65536
+# io_digital.csv is written from the ring this many rows at a time: every column of
+# the whole ring as Python lists at once is about 1 GB at its cap.
+_IO_DIGITAL_ROW_CHUNK = 65536
 _IO_ANALOG_CHUNK_ROWS = 1024
 # The ADC's counts to volts at the connector, as the firmware README gives it.
 _IO_ANALOG_VOLTS_FORMULA = "count / 4095 * 3.3 / divider_ratio"
@@ -227,6 +230,12 @@ class _PressureRing:
             self._columns[name][position] = value
         self._next = position + 1
         self._written += 1
+
+    def count_at_or_after(self, name: str, value: float) -> int:
+        """How many retained samples have ``name`` at or above ``value``."""
+        return int(np.count_nonzero(
+            self._columns[name][:min(self._written, self._held)] >= value
+        ))
 
     def snapshot(self):
         """Return the retained samples, oldest first, as a column dict."""
@@ -425,8 +434,6 @@ class SessionDataRecorder:
         self._io_analog_spool: Optional[IoAnalogSpool] = None
         # The session's analog stops, oldest first, as dicts (see _record_io_analog_stop).
         self._io_analog_stops = []
-        # Those found by silence that no block of the same boot has shown to be a gap, by (module, boot).
-        self._io_analog_open_stops = {}
         self._io_analog_divider_ratio = 1.0
         self._io_analog_modes = ()
         self._laser_rows = []
@@ -555,7 +562,6 @@ class SessionDataRecorder:
             self._nidaq_copy_until = None
             self._camera_exposure_seconds = dict(camera_exposure_seconds or {})
             self._io_analog_stops = []
-            self._io_analog_open_stops = {}
             self._io_analog_divider_ratio = io_analog_divider_ratio
             self._io_analog_modes = io_analog_modes
             # Only a session with IO modules has the spool, so a pellet-only one starts no thread.
@@ -633,6 +639,11 @@ class SessionDataRecorder:
             # count from here rather than from the ring's own total.
             self._pressure_samples_since_start = 0
             self._pressure.clear()
+            # The IO digital ring is not cleared: the last read before the start is what
+            # the first read after it is compared with. The reads at or after the start
+            # that came in before this are counted from the ring, as the device ring's are.
+            self._io_digital_samples_since_start = self._io_digital.count_at_or_after(
+                "perf_time", self._start_perf)
             self._board_gap_marks = {}
 
     @contextmanager
@@ -681,6 +692,7 @@ class SessionDataRecorder:
             self._pending_stop_end_perf = float(end_perf)
         self._stop_nidaq_thread()
         io_channel_map = self._io_channel_map_record()
+        io_analog_resumptions = self._io_analog_monitor_resumptions()
         # Closed with the recorder's lock free: it waits for the spool's writer, which is
         # writing to disk. Closing again answers the same, so a stop that is retried is safe.
         io_analog_snapshot = self._close_io_analog_spool()
@@ -755,7 +767,8 @@ class SessionDataRecorder:
                 # connection may be gone by the time the session stops.
                 "io_channel_map": io_channel_map or self._io_channel_map,
                 "io_analog_snapshot": io_analog_snapshot,
-                "io_analog_stops": tuple(dict(stop) for stop in self._io_analog_stops),
+                "io_analog_stops": self._io_analog_stops_with_resumption(
+                    self._io_analog_stops, io_analog_resumptions),
                 "io_analog_divider_ratio": self._io_analog_divider_ratio,
                 "io_analog_modes": self._io_analog_modes,
                 "event_rows": event_rows,
@@ -1303,7 +1316,6 @@ class SessionDataRecorder:
         self._io_channel_map = None
         self._io_analog_spool = None
         self._io_analog_stops = []
-        self._io_analog_open_stops = {}
         self._io_analog_divider_ratio = 1.0
         self._io_analog_modes = ()
         self._laser_rows = []
@@ -1453,7 +1465,8 @@ class SessionDataRecorder:
     def _record_io_digital(self, data, perf_time, wall_time) -> None:
         """Append one GPIO_READ of an IO module to the digital ring.
 
-        Called on the CAN decode thread, so like _record_pressure it takes only
+        Called on the MessageHandler thread, which delivers the decoded messages
+        and is not the CAN decode thread, so like _record_pressure it takes only
         the recorder's lock and does no formatting: every value goes in numeric
         and is rendered once, at finalization. The ring is the module's alone;
         commands, results and pulse status are rare and stay in the device ring.
@@ -1498,9 +1511,6 @@ class SessionDataRecorder:
         spool = self._io_analog_spool
         if spool is not None:
             spool.append(data, perf_time)
-        # Looked at without the lock, so the common case, no stop waiting, takes none.
-        if self._io_analog_open_stops:
-            self._resume_io_analog_stops(data)
 
     def _record_io_analog_stop(self, data, event_perf) -> None:
         """Add an IO_ANALOG_STOPPED to the session's stops.
@@ -1509,8 +1519,11 @@ class SessionDataRecorder:
         time of the frame that showed it, why, by which means ("flag" when the
         board said so, "silence" when the blocks stopped coming), the host's time
         for it, and `resumed_board_us`, the board time of the block that showed a
-        stop found by silence to have been a gap in the stream, else None. A
-        flagged stop holds, as it does in the module's own monitor.
+        stop found by silence to have been a gap in the stream, else None. That
+        is the module's monitor's to say: it is filled in at stop() from the
+        monitor (see _io_analog_stops_with_resumption), not from the blocks that
+        come after the message, which can be many ms behind the frame that showed
+        the stop. A flagged stop holds, as it does in the monitor.
         """
         stop = {
             "board_address": int(getattr(data, "board_address", 0) or 0),
@@ -1526,19 +1539,40 @@ class SessionDataRecorder:
             if not self._armed:
                 return
             self._io_analog_stops.append(stop)
-            if stop["detected_by"] == "silence" and stop["board_boot_id"] is not None:
-                self._io_analog_open_stops[(stop["board_address"], stop["board_boot_id"])] = stop
 
-    def _resume_io_analog_stops(self, block) -> None:
-        """A block of a boot whose stop was found by silence shows the stop was a gap."""
-        key = (
-            int(getattr(block, "board_address", 0) or 0),
-            _optional_int(getattr(block, "board_boot_id", None)),
-        )
-        with self._lock:
-            stop = self._io_analog_open_stops.pop(key, None)
-            if stop is not None:
-                stop["resumed_board_us"] = _optional_int(getattr(block, "board_time_us", None))
+    def _io_analog_monitor_resumptions(self) -> dict:
+        """What the IO modules' analog monitors say of their stops: (module, boot, board time of the frame
+        that showed the stop) -> the board time of the block that showed it a gap, or None.
+
+        Looked up as the channel map is, and with the recorder's lock free, since the model has locks of
+        its own. A model that has gone, or cannot answer, gives {}: every stop is then reported as a
+        stop, the safe error.
+        """
+        model = self._hardware_model
+        if model is None or inspect.getattr_static(model, "io_analog_stops", None) is None:
+            return {}
+        try:
+            return {
+                (address, stop.boot_id, stop.board_us): stop.resumed_board_us
+                for address, stops in model.io_analog_stops().items()
+                for stop in stops
+            }
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "The IO module analog stops could not be read; "
+                "every stop is recorded as one the stream did not come back from")
+            return {}
+
+    @staticmethod
+    def _io_analog_stops_with_resumption(stops, resumptions) -> tuple:
+        """The stops as copies, each with the monitor's `resumed_board_us` where it names the stop."""
+        resumed = []
+        for stop in stops:
+            stop = dict(stop)
+            stop["resumed_board_us"] = resumptions.get(
+                (stop["board_address"], stop["board_boot_id"], stop["board_time_us"]))
+            resumed.append(stop)
+        return tuple(resumed)
 
     def _close_io_analog_spool(self) -> Optional[IoAnalogSnapshot]:
         """End the analog spool, if one is open, and say what it kept.
@@ -2694,6 +2728,7 @@ class SessionDataRecorder:
         # published file, the spool's counts and the session's stops, below.
         io_analog_error = "" if io_analog_snapshot is None else io_analog_snapshot.error
         io_analog_blocks, io_analog_gap_blocks = _NidaqPerfSummary(0, None, None), 0
+        io_analog_file_error = ""
         if io_analog_error:
             logging.getLogger(__name__).error(
                 "The IO module analog spool failed (%s); streams/io_analog.h5 is not written",
@@ -2719,8 +2754,8 @@ class SessionDataRecorder:
                 generation_id=metadata_generation_id,
                 validate=SessionDataRecorder._validate_io_analog_h5,
             )
-            io_analog_blocks, io_analog_gap_blocks = SessionDataRecorder._io_analog_file_stats(
-                streams_dir / "io_analog.h5",
+            io_analog_blocks, io_analog_gap_blocks, io_analog_file_error = (
+                SessionDataRecorder._io_analog_file_stats(streams_dir / "io_analog.h5")
             )
         SessionDataRecorder._annotate_tracking_event_files(
             streams_dir / "tracking",
@@ -2837,6 +2872,7 @@ class SessionDataRecorder:
                 end_perf=end_perf,
                 blocks=len(io_analog_blocks),
                 gap_blocks=io_analog_gap_blocks,
+                file_error=io_analog_file_error,
             )
             existing = dict(source_results.get("io_module.analog", {}))
             existing["warnings"] = tuple(dict.fromkeys(
@@ -3177,7 +3213,11 @@ class SessionDataRecorder:
 
     @staticmethod
     def _io_analog_file_stats(path):
-        """(the event times of a published io_analog.h5's blocks, the blocks missing from it).
+        """(the event times of a published io_analog.h5's blocks, the blocks missing from it, an error).
+
+        The error is empty unless the file could not be read back, as _h5_primary_row_count
+        cannot read one: the times and the count are then of nothing, and the source fails with
+        the error, where an exception here would have aborted the finalization of the session.
 
         The times are a _NidaqPerfSummary, so a long session's are not held. Blocks
         are missing where two blocks that came one after the other in a boot are
@@ -3188,29 +3228,34 @@ class SessionDataRecorder:
         the edge between two is looked at.
         """
         count, first, last, missing = 0, None, None, 0
-        with h5py.File(path, "r") as stream:
-            for board in stream.values():
-                for group in board.values():
-                    rows = int(group["event_perf_time"].shape[0])
-                    count += rows
-                    for start in range(0, rows, _IO_ANALOG_COPY_ROWS):
-                        end = min(rows, start + _IO_ANALOG_COPY_ROWS)
-                        event = group["event_perf_time"][start:end]
-                        low, high = float(event.min()), float(event.max())
-                        first = low if first is None else min(first, low)
-                        last = high if last is None else max(last, high)
-                        begin = max(0, start - 1)
-                        board_us = group["board_time_us"][begin:end]
-                        boot = group["board_boot_id"][begin:end]
-                        known = (board_us >= 0) & (boot >= 0)
-                        step = np.diff(board_us)
-                        step = step[known[1:] & known[:-1] & (boot[1:] == boot[:-1])]
-                        skipped = step[(step > _IO_ANALOG_BLOCK_US) & (step % _IO_ANALOG_BLOCK_US == 0)]
-                        missing += int((skipped // _IO_ANALOG_BLOCK_US - 1).sum())
-        return _NidaqPerfSummary(count=count, first=first, last=last), missing
+        try:
+            with h5py.File(path, "r") as stream:
+                for board in stream.values():
+                    for group in board.values():
+                        rows = int(group["event_perf_time"].shape[0])
+                        count += rows
+                        for start in range(0, rows, _IO_ANALOG_COPY_ROWS):
+                            end = min(rows, start + _IO_ANALOG_COPY_ROWS)
+                            event = group["event_perf_time"][start:end]
+                            low, high = float(event.min()), float(event.max())
+                            first = low if first is None else min(first, low)
+                            last = high if last is None else max(last, high)
+                            begin = max(0, start - 1)
+                            board_us = group["board_time_us"][begin:end]
+                            boot = group["board_boot_id"][begin:end]
+                            known = (board_us >= 0) & (boot >= 0)
+                            step = np.diff(board_us)
+                            step = step[known[1:] & known[:-1] & (boot[1:] == boot[:-1])]
+                            skipped = step[(step > _IO_ANALOG_BLOCK_US) & (step % _IO_ANALOG_BLOCK_US == 0)]
+                            missing += int((skipped // _IO_ANALOG_BLOCK_US - 1).sum())
+        except (OSError, ValueError, KeyError) as error:
+            logging.getLogger(__name__).warning(
+                "The published io_analog.h5 could not be read back: %s: %s", type(error).__name__, error)
+            return _NidaqPerfSummary(count=0, first=None, last=None), 0, f"{type(error).__name__}: {error}"
+        return _NidaqPerfSummary(count=count, first=first, last=last), missing, ""
 
     @staticmethod
-    def _io_analog_health(snapshot, stops, *, start_perf, end_perf, blocks, gap_blocks):
+    def _io_analog_health(snapshot, stops, *, start_perf, end_perf, blocks, gap_blocks, file_error=""):
         """The failure, warnings and diagnostics of the io_module.analog source.
 
         A stop the stream never came back from is the source's failure, named by board,
@@ -3218,19 +3263,23 @@ class SessionDataRecorder:
         boot then followed (`resumed_board_us`) was a gap, and only warns, as a gap in
         board time does. Stops outside the recorded window are not this session's.
         A spool that failed fails the source with its error; one that did not has an
-        empty error, which says nothing.
+        empty error, which says nothing. So does a file that could not be read back
+        (`file_error`), and one with no block in the window at all, as NI-DAQ's does:
+        a stream that stopped before the session started has no stop in it to say so.
         """
         diagnostics = {
             "blocks": int(blocks),
             "gapBlocks": int(gap_blocks),
             "rejectedBlocks": 0,
             "overrunBlocks": 0,
+            "lateBlocks": 0,
             "stops": [],
         }
         failures, warnings = [], []
         if snapshot is not None:
             diagnostics["rejectedBlocks"] = int(snapshot.rejected_blocks)
             diagnostics["overrunBlocks"] = int(snapshot.overrun_blocks)
+            diagnostics["lateBlocks"] = int(snapshot.late_blocks)
             if snapshot.error:
                 failures.append(f"the analog spool failed: {snapshot.error}")
             if snapshot.rejected_blocks:
@@ -3241,6 +3290,14 @@ class SessionDataRecorder:
                 warnings.append(
                     f"{snapshot.overrun_blocks} analog block(s) were dropped because the disk "
                     "writer fell behind")
+            if snapshot.late_blocks:
+                warnings.append(
+                    f"{snapshot.late_blocks} analog block(s) arrived after the spool closed and "
+                    "were not recorded")
+        if file_error:
+            failures.append(f"io_analog.h5 could not be read back: {file_error}")
+        elif not blocks and not (snapshot is not None and snapshot.error):
+            failures.append("enabled IO module analog stream saved zero blocks")
         if gap_blocks:
             warnings.append(f"{gap_blocks} analog block(s) missing in board time: gaps in the stream")
         for stop in stops:
@@ -3484,6 +3541,13 @@ class SessionDataRecorder:
         return kept
 
     @staticmethod
+    def _column_rows(columns, names):
+        """The named columns' values as row tuples, converted to Python ``_IO_DIGITAL_ROW_CHUNK`` rows at a time."""
+        for begin in range(0, len(columns[names[0]]), _IO_DIGITAL_ROW_CHUNK):
+            end = begin + _IO_DIGITAL_ROW_CHUNK
+            yield from zip(*(columns[name][begin:end].tolist() for name in names))
+
+    @staticmethod
     def _io_digital_rows(columns, *, start_perf, start_wall, frame_timeline):
         """io_digital.csv's rows, one at a time.
 
@@ -3496,10 +3560,8 @@ class SessionDataRecorder:
         for (
             perf, wall, address, state, kind, coalesced, event_perf, board_perf,
             boot_id, sequence, board_us, changed, ni_seconds,
-        ) in zip(
-            *(columns[name].tolist() for name, _ in _IO_DIGITAL_FIELDS),
-            columns["changed"].tolist(),
-            columns["board_ni_seconds"].tolist(),
+        ) in SessionDataRecorder._column_rows(
+            columns, [name for name, _ in _IO_DIGITAL_FIELDS] + ["changed", "board_ni_seconds"],
         ):
             # The ring does not keep the Source's method. The chain gives a read
             # NI seconds exactly when it moved its event time, and the device layer
