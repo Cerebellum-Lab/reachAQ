@@ -53,6 +53,11 @@ class FakeJc:
         self.pwm = []
         self.writes = []
         self.time_syncs = []
+        self.estops = []
+
+    def EStop(self, enable):
+        self.estops.append(enable)
+        return 0
 
     def PwmSet(self, dst_id, channel, duty_permyriad, period_us, uuid):
         self.pwm.append((dst_id, channel, duty_permyriad, period_us, uuid))
@@ -1508,6 +1513,233 @@ def test_disconnect_turns_the_outputs_off_on_the_real_thread():
     assert not thread.is_alive()
     assert not board.control.lease.active
     assert sorted(frame[1] for frame in jc.pwm if frame[2] == 0) == [0, 1, 2, 3]
+
+
+# --- ESTOP, resets and the echo gap, as the ticks see them ----------------------------------------
+
+def _new_boot(rig, boot_id=0xB008):
+    rig.read(sampled_gpio_read_frame(0, board_us=50, boot_id=boot_id))
+
+
+def _echo(board_us):
+    return io_frame(JerryCANCmdType.HEARTBEAT, b"\xff", kind=JerryCANTimestampKind.TX_QUEUE, board_us=board_us)
+
+
+def test_a_stop_stays_stopped_through_the_ticks_and_the_deadline_is_still_enforced():
+    rig = Rig()
+    rig.turn_on(max_on_s=1.0)
+
+    rig.control.estop("operator")
+    rig.run(1.5)
+
+    assert not rig.lease.active and rig.lease.starts == 0
+    assert rig.state.estop_latched and not rig.state.heartbeat_active
+    assert len(rig.offs) >= 1  # an off costs nothing, and the ESTOP frames have no ACK
+    assert len(rig.ons) == 1
+
+    rig.ack()
+    rig.step()
+
+    assert rig.state.duties == (0, 0, 0, 0)
+
+
+def test_a_stop_ends_a_request_waiting_for_the_echo_on_the_next_tick():
+    rig = Rig()
+    future = rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    assert rig.lease.active
+
+    rig.control.estop("operator")
+    rig.read(_echo(1_000))
+    rig.step()
+
+    assert future.result(timeout=0).refusal == "estop_latched"
+    assert rig.ons == []
+    assert not rig.lease.active
+
+
+def test_a_release_leaves_the_lease_stopped_through_the_ticks():
+    rig = Rig()
+    rig.turn_on(max_on_s=1.0)
+    rig.control.estop("operator")
+
+    rig.control.release_estop()
+    rig.run(1.0)
+
+    assert not rig.state.estop_latched
+    assert not rig.lease.active and rig.lease.starts == 0
+    assert len(rig.ons) == 1
+
+
+def test_a_reset_with_outputs_on_stays_failed_until_a_caller_starts_a_lease():
+    rig = Rig()
+    rig.turn_on(max_on_s=5.0)
+
+    _new_boot(rig)
+    rig.run(20.0)
+
+    assert rig.state.detail == "board reset with outputs on"
+    assert rig.state.duties == (0, 0, 0, 0) and not rig.state.heartbeat_active
+    assert rig.lease.starts == 0
+    assert len(rig.jc.pwm) == 1  # no off for the deadline it forgot, and nothing turned back on
+
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    rig.step()
+
+    assert rig.state.detail == ""
+
+
+def test_a_clean_reset_clears_what_a_board_had_failed_on():
+    rig = Rig()
+    rig.board.failure = "module silent"
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+
+    _new_boot(rig)
+    rig.step()
+
+    assert rig.state.detail == ""
+
+
+def test_a_new_boot_lifts_the_hold_of_an_off_given_up_on():
+    rig = Rig()
+    rig.turn_on(max_on_s=5.0)
+    rig.run(6.0)
+    assert not rig.lease.active and "PWR1" in rig.state.detail
+
+    _new_boot(rig)
+    rig.step()
+    rig.control.set_power("PWR2", 2500, max_on_s=5.0)
+    rig.step()
+
+    assert rig.lease.active and rig.state.detail == ""
+
+
+def test_commands_closed_by_a_reset_reach_post():
+    rig = Rig()
+    rig.armed()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    _new_boot(rig)
+    rig.step()
+
+    (closed,) = rig.results("board_reset")
+    assert closed.channel == "PWR1"
+    assert rig.results("ack_lost") == []  # its ACK is not waited for any longer
+
+
+def test_a_reset_storm_stays_until_10_s_pass_with_no_new_boot():
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    _new_boot(rig, 0xC001)
+    rig.step(1.0)
+    _new_boot(rig, 0xC002)
+    rig.step()
+    assert rig.state.detail == "module reset 2 times in 10 s"
+
+    rig.run(9.5)
+    assert rig.state.detail == "module reset 2 times in 10 s"  # 9.75 s
+
+    rig.step()
+    assert rig.state.detail == ""
+
+
+def test_a_new_boot_starts_the_10_s_of_a_storm_again():
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    _new_boot(rig, 0xC001)
+    _new_boot(rig, 0xC002)
+
+    rig.run(9.0)
+    _new_boot(rig, 0xC003)
+    rig.run(9.0)
+
+    assert rig.state.detail == "module reset 3 times in 10 s"
+
+    rig.run(1.0)
+
+    assert rig.state.detail == ""
+
+
+def test_a_lease_started_in_a_storm_does_not_clear_it():
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    _new_boot(rig, 0xC001)
+    _new_boot(rig, 0xC002)
+
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+    rig.step()
+    assert rig.lease.active
+    assert rig.state.detail == "module reset 2 times in 10 s"
+
+    rig.run(9.5)
+    assert rig.lease.active
+    assert rig.state.detail == "module reset 2 times in 10 s"  # 9.75 s
+
+    rig.step()
+    assert rig.state.detail == ""  # the 10 s have passed, and a caller has gone on
+
+
+def test_a_storm_that_ended_on_outputs_on_goes_on_saying_so():
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    _new_boot(rig, 0xC001)
+    rig.armed()
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    _new_boot(rig, 0xC002)
+    rig.step()
+    assert rig.state.detail == "module reset 2 times in 10 s"
+
+    rig.run(12.0)
+
+    assert rig.state.detail == "board reset with outputs on"
+
+    rig.control.set_power("PWR1", 2500, max_on_s=5.0)  # the storm is over, so a caller can go on as ever
+    rig.step()
+
+    assert rig.state.detail == ""
+
+
+def test_the_end_of_a_storm_leaves_another_failure_alone():
+    rig = Rig()
+    rig.read(sampled_gpio_read_frame(0, board_us=50))
+    _new_boot(rig, 0xC001)
+    _new_boot(rig, 0xC002)
+    rig.step()
+    rig.board.failure = "its heartbeat could not be renewed"
+
+    rig.run(12.0)
+
+    assert rig.state.detail == "its heartbeat could not be renewed"
+
+
+def test_an_echo_gap_is_failed_and_a_tick_does_not_clear_it():
+    rig = Rig()
+    rig.turn_on(max_on_s=10.0)
+
+    rig.read(_echo(1_000_000))
+    rig.read(_echo(3_000_000))
+    rig.run(1.0)
+
+    assert not rig.lease.active and rig.lease.starts == 0
+    assert rig.state.duties == (0, 0, 0, 0)
+    assert rig.state.detail.startswith("outputs may be off: ")
+    assert len(rig.ons) == 1
+
+
+def test_a_stall_that_outlives_the_lease_shows_as_an_echo_gap():
+    # The kernel's countdown ran out in the stall, and nothing tells the host. The board's stamps do.
+    rig = Rig()
+    rig.turn_on(max_on_s=10.0)
+    rig.read(_echo(1_000_000))
+
+    rig.step(4.0)  # the stall. This late tick decides nothing, so it goes on renewing
+    assert rig.lease.active
+    rig.read(_echo(5_000_000))
+    rig.step()
+
+    assert not rig.lease.active
+    assert "outputs may be off" in rig.state.detail
 
 
 # --- The time-sync request id, which now has a second caller --------------------------------------

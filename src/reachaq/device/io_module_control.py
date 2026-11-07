@@ -41,6 +41,16 @@ _UUID_COUNT = 255
 
 #: How long a non-zero duty waits for the module to answer the lease's HEARTBEAT, in seconds.
 ECHO_WAIT_S = 0.5
+#: Two of the module's answers further apart than this, in board time, and its 2 s timer may have
+#: run out with nobody told: the outputs may be off.
+ECHO_GAP_LIMIT_US = 1_900_000
+#: New boots this close together, in seconds, are a storm. Also the most often it is logged.
+RESET_WINDOW_S = 10.0
+
+#: The frames of one stop, and the seconds between them. The board acknowledges none and can drop
+#: one when it is busy (README, Power outputs).
+_ESTOP_FRAMES = 3
+_ESTOP_FRAME_GAP_S = 0.020
 
 
 @dataclasses.dataclass
@@ -137,6 +147,19 @@ class IoRequestTable:
             results.append(self._end(uuid, entry, "ack_lost", 0, None))
         return results
 
+    def take_all(self) -> List[Tuple[int, _InFlight]]:
+        """Take every request out of the table, oldest first, for ``close``. They are two steps so
+        that a caller can do this one under its own lock: ``close`` runs each ``on_end``, which may
+        want that lock."""
+        with self._lock:
+            taken = list(self._in_flight.items())
+            self._in_flight.clear()
+        return taken
+
+    def close(self, taken: List[Tuple[int, _InFlight]], outcome: str) -> List[IoCommandResult]:
+        """End what ``take_all`` took, each as ``outcome``, since no ACK can come for it now."""
+        return [self._end(uuid, entry, outcome, 0, None) for uuid, entry in taken]
+
     def _next_uuid(self) -> int:
         """The next uuid of 1-255, wrapping, that is not in flight. Called with the lock held."""
         for _ in range(_UUID_COUNT):
@@ -210,9 +233,10 @@ class IoModuleControl:
     is right but not allowed does not raise: it returns a Future already holding a ``refused``
     result, which is also posted through the module's outbox. So does a command that ends here
     for any other reason: ``send_failed`` when its frame could not go out, ``superseded`` when a
-    later off replaced it before it went. Every other result comes with the board's ACK, so a
-    Future resolves when the ACK is read, or as ``ack_lost`` when ``expire_requests`` finds it
-    overdue. No command is sent twice by this class: duty 0 may be, and the supervisor does that.
+    later off replaced it before it went, ``board_reset`` when the board reset before it was
+    answered. Every other result comes with the board's ACK, so a Future resolves when the ACK is
+    read, or as ``ack_lost`` when ``expire_requests`` finds it overdue. No command is sent twice by
+    this class: duty 0 may be, and the supervisor does that.
 
     ``commands_allowed`` starts False. Whatever qualifies the module (its firmware, its
     capabilities) sets it.
@@ -226,9 +250,10 @@ class IoModuleControl:
     in flight on that output, and a command that took no effect gives back what it replaced.
 
     The stored duties say what the board has confirmed, not what was asked for, so they change
-    only on an ACK of 0, or on a refusal that says every output went off. Safe to call from any
-    thread. ACKs arrive on the CAN reader's and ``service`` runs on the supervisor's. Frames and
-    the lease are driven outside ``self._lock``, so a blocked socket holds up only its sender.
+    only on an ACK of 0, a refusal that says every output went off, a new boot, or a gap in its
+    heartbeat answers. Safe to call from any thread. ACKs arrive on the CAN reader's and ``service``
+    runs on the supervisor's. Frames and the lease are driven outside ``self._lock``, so a blocked
+    socket holds up only its sender.
     """
 
     def __init__(self, board: IoModule, jc, channel_map: IoChannelMap, *, lease: HeartbeatLease,
@@ -254,6 +279,13 @@ class IoModuleControl:
         self._period_us: Optional[int] = None
         self._board_fault = False
         self._estop_latched = False
+        #: When each of the last new boots was seen, as far back as ``RESET_WINDOW_S``.
+        self._recent_boots: Deque[float] = collections.deque()
+        #: The failure a reset storm has set, and what to leave behind when the storm is over.
+        self._storm_failure = ""
+        self._failure_after_storm = ""
+        self._reset_logged_at: Optional[float] = None
+        self._resets_not_logged = 0
 
     @property
     def duties(self) -> Tuple[int, ...]:
@@ -288,6 +320,95 @@ class IoModuleControl:
     def estop_latched(self) -> bool:
         """Non-zero duties are refused here because the board is, or is meant to be, in ESTOP."""
         return self._estop_latched
+
+    @property
+    def reset_storm(self) -> bool:
+        """The module has been resetting over and over, and ``RESET_WINDOW_S`` has not yet passed since."""
+        return bool(self._storm_failure)
+
+    def estop(self, reason: str) -> None:
+        """Stop the power outputs, and refuse every non-zero duty until ``release_estop``.
+
+        The frame is not acknowledged and can be lost, and the board then goes on as it was (README),
+        so the lease stops as well: the outputs are off 2 s after the last HEARTBEAT whatever became
+        of the frames. Each step is free of the next: the latch takes no lock, and the frames go on a
+        short thread of their own, so a blocked socket cannot hold up the caller or the other two.
+
+        ESTOP is a broadcast. Every IO module on the bus gets it, and the pellet ignores it.
+        """
+        self._estop_latched = True
+        self.lease.stop()
+        self._start_estop_frames()
+        logger.warning("IO module %d: ESTOP (%s). Its heartbeat is stopped, and none comes back until a "
+                       "caller asks for an output after a release", self.board.address, reason)
+
+    def release_estop(self) -> None:
+        """Tell the board it may accept a non-zero duty again, once. This turns nothing on and starts
+        no lease: the outputs stay off until a caller asks. The latch stays if the frame cannot go.
+
+        The latch goes first, which ends the frames of a stop still going: a late one would undo this.
+        """
+        self._estop_latched = False
+        if not self._send_estop(False):
+            self._estop_latched = True
+
+    def on_board_reset(self, boot_id: int) -> None:
+        """The board has reset (to ``boot_id``). It boots with every output off and has forgotten
+        everything else, ESTOP included (README, Fault safety), so what the host holds of the old
+        boot is dropped. Nothing is turned back on and no ``PWM_SET`` goes: the caller decides.
+
+        The lease stops before the failure is set, since a tick clears a failure while one runs.
+        Called on the CAN reader's thread, which the ESTOP frames must not hold up either.
+        """
+        self.lease.stop()
+        now = self._now()
+        with self._lock:
+            outputs_were_on = any(self._duties) or bool(self._deadlines)
+            self._duties = [0] * len(self._duties)
+            self._deadlines.clear()
+            self._period_us = None
+            self._board_fault = False
+            self.board.forget_echo()
+            waiting = list(self._awaiting_echo)
+            self._awaiting_echo.clear()
+            in_flight = self.requests.take_all()
+            boots = self._note_boot(now)
+            self._set_reset_failure(outputs_were_on, boots)
+        self.board.outbox.extend(self.requests.close(in_flight, "board_reset"))
+        for order in waiting:
+            self._end_unsent(order.command, order.channel, order.request, "board_reset", future=order.future)
+        self._log_reset(boot_id, outputs_were_on, boots, now)
+        if self._estop_latched:
+            self._start_estop_frames()
+
+    def end_reset_storm(self) -> None:
+        """Clear a reset storm's failure once ``RESET_WINDOW_S`` has passed with no new boot, leaving
+        any other failure alone. The supervisor calls it each tick."""
+        with self._lock:
+            if not self._storm_failure or self._now() - self._recent_boots[-1] < RESET_WINDOW_S:
+                return
+            if self.board.failure == self._storm_failure:
+                self.board.failure = self._failure_after_storm
+            self._storm_failure = ""
+
+    def judge_echo_gap(self, gap_us: int) -> None:
+        """``gap_us`` of board time between two of the module's answers to the lease's HEARTBEATs.
+
+        Too long, and the board may have switched everything off with no frame to say so: a stall
+        can outlast the lease, and the HEARTBEATs then start again as if nothing had happened. The
+        lease stops, so that if the outputs are not off they soon are, and the caller decides.
+        """
+        if gap_us <= ECHO_GAP_LIMIT_US:
+            return
+        with self._lock:
+            if not any(self._duties):
+                return
+            self._duties = [0] * len(self._duties)
+        self.lease.stop()
+        failure = f"outputs may be off: {gap_us / 1e6:.2f} s between the board's heartbeat answers"
+        self.board.failure = failure  # after the stop: a running lease clears a failure
+        logger.error("IO module %d: %s. Its heartbeat is stopped, and no output is turned back on",
+                     self.board.address, failure)
 
     def set_commands_allowed(self, allowed: bool, reason: str) -> None:
         """Allow or refuse commands to this module, and say why."""
@@ -426,6 +547,65 @@ class IoModuleControl:
         self.board.outbox.extend(lost)
         return lost
 
+    def _start_estop_frames(self) -> None:
+        threading.Thread(target=self._send_estop_frames, name=f"IoModuleEstop-{self.board.address}",
+                         daemon=True).start()
+
+    def _send_estop_frames(self) -> None:
+        for frame in range(_ESTOP_FRAMES):
+            if frame:
+                time.sleep(_ESTOP_FRAME_GAP_S)
+            if not self._estop_latched:
+                return
+            self._send_estop(True)
+
+    def _send_estop(self, enable: bool) -> bool:
+        """One ESTOP frame. Whether it went: it has no ACK, so nothing else will ever say."""
+        try:
+            rc = self._jc.EStop(enable)
+        except Exception as exc:  # the transport returns -errno, but python-can raises its own
+            rc = _send_error(exc)
+        if rc != 0:
+            logger.error("IO module %d: ESTOP(%d) was not sent (error %d)", self.board.address, enable, rc)
+        return rc == 0
+
+    def _note_boot(self, now: float) -> int:
+        """How many new boots there have been in ``RESET_WINDOW_S``, this one included."""
+        recent = self._recent_boots
+        while recent and now - recent[0] >= RESET_WINDOW_S:
+            recent.popleft()
+        recent.append(now)
+        return len(recent)
+
+    def _set_reset_failure(self, outputs_were_on: bool, boots: int) -> None:
+        """What a new boot leaves in ``IoModuleState.detail``. A fresh board has no other failure.
+        Under ``self._lock``, as ``end_reset_storm`` is."""
+        failure = "board reset with outputs on" if outputs_were_on else ""
+        self._storm_failure = ""
+        if boots >= 2:
+            self._storm_failure = f"module reset {boots} times in {RESET_WINDOW_S:.0f} s"
+            self._failure_after_storm = failure
+            failure = self._storm_failure
+        self.board.failure = failure
+
+    def _log_reset(self, boot_id: int, outputs_were_on: bool, boots: int, now: float) -> None:
+        """Say that the board reset, with what that cost. A module can reset over and over (README,
+        Fault safety), so the errors come at most once per ``RESET_WINDOW_S``, with a count. A reset
+        with nothing on and none other near it is a warning, so a storm can begin with one of those.
+        """
+        if not outputs_were_on and boots < 2:
+            logger.warning("IO module %d reset (boot %s) with no output on", self.board.address, boot_id)
+            return
+        self._resets_not_logged += 1
+        if self._reset_logged_at is not None and now - self._reset_logged_at < RESET_WINDOW_S:
+            return
+        logger.error("IO module %d reset (boot %s) %s: %d in %.0f s (%d not logged since the last line). "
+                     "No output is turned back on", self.board.address, boot_id,
+                     "with outputs on" if outputs_were_on else "again", boots, RESET_WINDOW_S,
+                     self._resets_not_logged - 1)
+        self._reset_logged_at = now
+        self._resets_not_logged = 0
+
     def _submit(self, command: str, channel: str, request: dict, send: Callable[[int], int]) -> Future:
         """Register a command with the table, then send it: an ACK that comes back at once finds its entry."""
         if not self.commands_allowed:
@@ -513,7 +693,7 @@ class IoModuleControl:
                 if order.lease_starting:
                     # An echo left from an earlier lease says nothing about this one. Cleared before
                     # the start: the first HEARTBEAT goes at once, and its answer can beat start's return.
-                    self.board.echo_seen.clear()
+                    self.board.forget_echo()
                 order.wait_until = self._now() + ECHO_WAIT_S
                 self._awaiting_echo.append(order)
         if send_now:
@@ -540,6 +720,8 @@ class IoModuleControl:
         else:
             with self._lock:
                 order.lease_starting = False
+            if self._estop_latched:  # a stop passed this request, and its lease.stop may have beaten that start
+                self.lease.stop()
 
     def _next_awaiting_echo(self) -> Optional[Tuple[_PowerOn, int, Optional[IoRefusal]]]:
         """Take the oldest request whose wait is over, with its uuid if it is to be sent or its
@@ -643,7 +825,8 @@ class IoModuleControl:
                 meaning = "non-zero duties are refused from now on"
             elif result.refusal == IoRefusal.ESTOP:
                 self._estop_latched = True
-                meaning = "the board is in ESTOP, so non-zero duties are refused from now on"
+                self._duties = [0] * len(self._duties)  # ESTOP sets every duty to 0 (README)
+                meaning = "the board is in ESTOP, so every power output is off and non-zero duties are refused"
             else:
                 return
         logger.error("IO module %d: %s on %s refused, %s: %s", self.board.address, result.command,

@@ -12,6 +12,8 @@ what the ACK means for the host: a stored duty, a deadline for each output, a le
 import logging
 import random
 import struct
+import threading
+import time
 import types
 from concurrent.futures import Future
 from unittest import mock
@@ -35,7 +37,7 @@ from reachaq.device.io_module_protocol import (
     gpio_refusal,
     pwm_refusal,
 )
-from reachaq.device.socketcan_jerrycan import JerryCANCmdType, JerryCANTimestampKind
+from reachaq.device.socketcan_jerrycan import JerryCANCmdType, JerryCANTimestampKind, SocketCanJerryCAN
 
 BOARD = 8
 
@@ -219,6 +221,17 @@ class FakeJc:
         self.writes = []
         self.pulses = []
         self.pwm = []
+        self.estops = []
+        self.on_estop = None
+
+    def EStop(self, enable):
+        return SocketCanJerryCAN.EStop(self, enable)  # the real one says where the frame goes
+
+    def SendMessage(self, message, dst_id):
+        self.estops.append((dst_id, message.type, message.estop.rsvd))
+        if self.on_estop is not None:
+            self.on_estop()
+        return 0
 
     def GPIOWrite(self, dst_id, instance, gpio_idx, state, uuid):
         self.writes.append((dst_id, instance, gpio_idx, state, uuid))
@@ -515,6 +528,7 @@ def test_a_new_boot_closes_the_pulses_into_the_outbox():
     bank, board, jc = _module()
     board.control.pulse_ttl("TTL1", 5_000_000)
     (_, _, _, _, uuid) = jc.pulses[0]
+    bank.translate(ack_frame(uuid, 0))
     bank.translate(pulse_status_frame(TTL1, ASSERTED, uuid=uuid, duration_us=5_000_000, board_us=10_000))
     bank.translate(sampled_gpio_read_frame(1 << TTL1, board_us=200_000))
     assert len(board.outbox) == 0 and board.pulses.in_flight == ((uuid, TTL1),)
@@ -619,9 +633,10 @@ def _answered_with(module, *errors):
         module.bank.translate(ack_frame(frame[-1], error))
 
 
-def _echo():
+def _echo(board_us=1000, boot_id=0xB007):
     """The board's answer to a HEARTBEAT. It carries a trailer; our own, looped back, does not."""
-    return io_frame(JerryCANCmdType.HEARTBEAT, b"\xff", kind=JerryCANTimestampKind.TX_QUEUE)
+    return io_frame(JerryCANCmdType.HEARTBEAT, b"\xff", kind=JerryCANTimestampKind.TX_QUEUE, board_us=board_us,
+                    boot_id=boot_id)
 
 
 @pytest.mark.parametrize("error,refusal", [
@@ -1568,3 +1583,654 @@ def test_all_power_off_is_not_stopped_by_latches_or_qualification():
     module.control.all_power_off("safety shutdown")
 
     assert [frame[1:3] for frame in module.jc.pwm] == [(number, 0) for number in range(4)]
+
+
+def test_all_power_off_sends_zero_to_every_output_and_stops_the_lease():
+    module = _power_module()  # in ESTOP, the state the operator most wants to be sure of
+    _turned_on(module, "PWR2", 2500)
+    module.control.estop("operator")
+    _estop_frames_done()
+    module.lease.active = True  # had anything started it since
+    module.jc.pwm.clear()
+
+    module.control.all_power_off("session ended")
+
+    assert [frame[:4] for frame in module.jc.pwm] == [(BOARD, number, 0, 0) for number in range(4)]
+    assert not module.lease.active
+
+
+# --- ESTOP --------------------------------------------------------------------------------------
+
+ESTOP_ON = (0x1F, JerryCANCmdType.ESTOP, 1)
+ESTOP_OFF = (0x1F, JerryCANCmdType.ESTOP, 0)
+
+
+def _estop_frames_done():
+    """The frames of a stop go on a thread of their own. This waits for it, so that a test sees them all."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("IoModuleEstop"):
+            thread.join(2.0)
+
+
+def test_estop_order_is_latch_then_lease_then_frames():
+    module = _power_module()
+    seen = []
+    stop = module.lease.stop
+
+    def recording_stop():
+        seen.append(("lease stop", module.control.estop_latched))
+        stop()
+
+    module.lease.stop = recording_stop
+    module.jc.on_estop = lambda: seen.append(("frame", module.control.estop_latched, module.lease.active))
+
+    module.control.estop("operator")
+    _estop_frames_done()
+
+    assert seen == [("lease stop", True)] + [("frame", True, False)] * 3
+    assert module.jc.estops == [ESTOP_ON] * 3
+
+
+def test_estop_frames_go_20_ms_apart():
+    module = _power_module()
+    sent_at = []
+    module.jc.on_estop = lambda: sent_at.append(time.perf_counter())
+
+    module.control.estop("operator")
+    _estop_frames_done()
+
+    assert [later - earlier >= 0.020 for earlier, later in zip(sent_at, sent_at[1:])] == [True, True]
+
+
+def test_estop_does_not_wait_for_a_blocked_send():
+    module = _power_module()
+    entered, unblock = threading.Event(), threading.Event()
+    senders = []
+
+    def blocked(enable):
+        senders.append(threading.current_thread())
+        entered.set()
+        unblock.wait(5.0)
+        return 0
+
+    module.jc.EStop = blocked
+    try:
+        started = time.perf_counter()
+        module.control.estop("operator")
+        elapsed = time.perf_counter() - started
+
+        assert elapsed < 0.05
+        assert module.control.estop_latched and not module.lease.active
+        assert entered.wait(1.0)
+        assert senders[0].daemon and senders[0] is not threading.current_thread()
+    finally:
+        unblock.set()
+        _estop_frames_done()
+
+
+def test_estop_refuses_arming_until_released():
+    module = _power_module()
+    module.control.estop("operator")
+    _estop_frames_done()
+    module.lease.calls.clear()
+
+    refused = module.control.set_power("PWR1", 2500, max_on_s=5.0).result(timeout=0)
+
+    assert (refused.outcome, refused.refusal, refused.uuid) == ("refused", "estop_latched", 0)
+    assert module.jc.pwm == [] and module.lease.calls == []
+
+    module.control.release_estop()
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    assert not module.control.estop_latched
+    assert module.lease.calls == ["start"]
+
+
+def test_release_sends_zero_and_turns_nothing_on():
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    module.control.estop("operator")
+    _estop_frames_done()
+    module.control.set_power("PWR1", 0)  # what the supervisor sends at the deadline
+    _ack_last(module)
+    module.jc.estops.clear()
+    module.lease.calls.clear()
+    sent = len(module.jc.pwm)
+
+    module.control.release_estop()
+    module.control.service()
+
+    assert module.jc.estops == [ESTOP_OFF]
+    assert not module.control.estop_latched
+    assert not module.lease.active and module.lease.calls == []
+    assert module.control.duties == ALL_OFF
+    assert len(module.jc.pwm) == sent
+
+
+def test_release_with_no_latch_still_sends_it():
+    # A host that restarted cannot know the board kept its ESTOP.
+    module = _power_module()
+
+    module.control.release_estop()
+
+    assert module.jc.estops == [ESTOP_OFF]
+    assert module.lease.active  # and it has nothing to do with the lease
+
+
+def test_estop_leaves_the_stored_duties_to_what_the_board_says():
+    # The ESTOP frame has no ACK, so the host has not been told they are off. The deadline stands.
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500, max_on_s=5.0)
+
+    module.control.estop("operator")
+    _estop_frames_done()
+
+    assert module.control.duties == (2500, 0, 0, 0)
+    assert module.control.pending_deadlines == {0: 105.0}
+
+
+def test_estop_frames_that_fail_do_not_stop_the_rest_and_are_logged(caplog):
+    module = _power_module()
+    tries = []
+
+    def failing(enable):
+        tries.append(enable)
+        if len(tries) == 1:
+            return -105
+        if len(tries) == 2:
+            raise OSError(5, "python-can raises its own")
+        return 0
+
+    module.jc.EStop = failing
+
+    with caplog.at_level(logging.ERROR):
+        module.control.estop("operator")
+        _estop_frames_done()
+
+    assert tries == [True, True, True]
+    assert caplog.text.count("was not sent") == 2
+    assert module.control.estop_latched and not module.lease.active
+
+
+def test_a_release_that_cannot_be_sent_keeps_the_latch(caplog):
+    module = _power_module()
+    module.control.estop("operator")
+    _estop_frames_done()
+    module.jc.EStop = lambda enable: -105
+
+    with caplog.at_level(logging.ERROR):
+        module.control.release_estop()
+
+    assert module.control.estop_latched  # the board has not been told, so it will still refuse
+    assert "was not sent" in caplog.text
+
+
+def test_a_release_ends_the_frames_of_a_stop_still_going():
+    # A late ESTOP(1) would undo the release, and only a refused PWM_SET would show it.
+    module = _power_module()
+    gap = threading.Event()
+    first_frame = threading.Event()
+    latch_at_frame = []
+
+    def frame_sent():
+        latch_at_frame.append(module.control.estop_latched)
+        first_frame.set()
+
+    module.jc.on_estop = frame_sent
+
+    with mock.patch("reachaq.device.io_module_control.time.sleep", lambda _seconds: gap.wait(2.0)):
+        module.control.estop("operator")
+        assert first_frame.wait(1.0)
+
+        module.control.release_estop()
+        gap.set()
+        _estop_frames_done()
+
+    assert module.jc.estops == [ESTOP_ON, ESTOP_OFF]
+    assert latch_at_frame == [True, False]  # gone before ESTOP(0), or a frame could still follow it
+
+
+def test_estop_takes_no_lock():
+    # Whatever is holding the control's lock, the latch and the lease's stop must not wait for it.
+    module = _power_module()
+
+    with module.control._lock:
+        thread = threading.Thread(target=module.control.estop, args=("operator",), daemon=True)
+        thread.start()
+        thread.join(1.0)
+
+        assert not thread.is_alive()
+        assert module.control.estop_latched and not module.lease.active
+
+    _estop_frames_done()
+
+
+def test_a_stop_during_a_lease_start_does_not_leave_the_lease_running():
+    # The request passed the latch before the stop, so the start can land after the stop's lease.stop.
+    module = _power_module(armed=False)
+    module.lease.on_start = lambda: module.control.estop("operator")
+
+    future = module.control.set_power("PWR1", 2500, max_on_s=5.0)
+    _estop_frames_done()
+
+    assert not module.lease.active
+    assert module.lease.calls == ["start", "stop", "stop"]
+
+    module.bank.translate(_echo())
+    module.control.service()
+
+    assert future.result(timeout=0).refusal == "estop_latched"
+    assert module.jc.pwm == []
+
+
+def test_eperm_zeroes_the_stored_duties():
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    module.control.set_power("PWR2", 100, max_on_s=5.0)
+
+    assert _ack_last(module, -1).refusal == "estop"
+
+    # README: ESTOP sets every duty to 0, and this is the board saying it is in ESTOP.
+    assert module.control.duties == ALL_OFF
+    assert set(module.control.pending_deadlines) == {0}  # an off the board does not need costs nothing
+    assert len(module.jc.pwm) == 2
+
+
+# --- A new boot ---------------------------------------------------------------------------------
+
+def _new_boot(module, boot_id=0xB008):
+    """The first frame of the board's next boot."""
+    module.bank.translate(sampled_gpio_read_frame(0, board_us=500, boot_id=boot_id))
+
+
+def _heard_from(module):
+    """A first frame, which is what makes the next boot id a new boot rather than the first one seen."""
+    module.bank.translate(sampled_gpio_read_frame(0, board_us=500))
+
+
+def test_reset_while_estopped_resends_estop():
+    module = _power_module()
+    _turned_on(module)
+    module.control.estop("operator")
+    _estop_frames_done()
+    module.jc.estops.clear()
+    module.jc.pwm.clear()
+    module.lease.calls.clear()
+
+    _new_boot(module)
+    _estop_frames_done()
+
+    assert module.jc.estops == [ESTOP_ON] * 3  # a reset forgets it (README)
+    assert module.control.estop_latched
+    assert not module.lease.active and "start" not in module.lease.calls
+    assert module.jc.pwm == []
+
+
+def test_reset_with_no_estop_sends_no_estop():
+    module = _power_module()
+    _turned_on(module)
+
+    _new_boot(module)
+    _estop_frames_done()
+
+    assert module.jc.estops == []
+
+
+def test_reset_forgets_duties_and_never_reasserts():
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    _turned_on(module, "PWR3", 7000)
+    module.jc.pwm.clear()
+
+    _new_boot(module)
+    module.control.service()
+
+    assert module.control.duties == ALL_OFF
+    assert module.control.pending_deadlines == {}
+    assert not module.lease.active and module.lease.calls == ["stop"]
+    assert module.jc.pwm == []
+    assert module.board.failure == "board reset with outputs on"
+
+
+def test_a_reset_sets_its_failure_after_the_lease_has_stopped():
+    # A tick clears the failure while a lease runs, so the other order could lose it.
+    module = _power_module()
+    _turned_on(module)
+    failure_at_stop = []
+    stop = module.lease.stop
+    module.lease.stop = lambda: (failure_at_stop.append(module.board.failure), stop())
+
+    _new_boot(module)
+
+    assert failure_at_stop == [""]
+    assert module.board.failure == "board reset with outputs on"
+
+
+def test_reset_with_nothing_on_stops_an_idle_lease_and_is_no_failure():
+    module = _power_module()
+    _heard_from(module)
+    assert module.lease.active
+
+    _new_boot(module)
+
+    assert not module.lease.active
+    assert module.board.failure == ""
+
+
+def test_reset_with_only_a_deadline_live_counts_as_outputs_on():
+    # Its ACK was lost: the stored duty is 0, and the output may well have been on.
+    module = _power_module()
+    _heard_from(module)
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)
+    module.clock.now += 1.0
+    module.control.expire_requests()
+    assert module.control.duties == ALL_OFF and module.control.pending_deadlines
+
+    _new_boot(module)
+
+    assert module.board.failure == "board reset with outputs on"
+    assert module.control.pending_deadlines == {}
+
+
+def test_reset_clears_what_the_old_boot_left():
+    module = _power_module()
+    _turned_on(module)
+    module.control.set_power("PWR2", 100, max_on_s=5.0)
+    _ack_last(module, -5)
+    module.board.failure = "module silent"
+    assert module.control.board_fault
+
+    _new_boot(module)
+
+    assert not module.control.board_fault
+    assert module.control.pending_deadlines == {}
+    assert module.board.failure == "board reset with outputs on"
+
+    module.clock.now += 20.0
+    module.board.failure = "module silent"
+    _new_boot(module, 0xB009)
+
+    assert module.board.failure == ""  # nothing was on this time, and a fresh board has no failure
+
+
+def test_reset_keeps_the_hosts_estop_latch_and_refuses_as_before():
+    module = _power_module()
+    _heard_from(module)
+    module.control.estop("operator")
+    _estop_frames_done()
+
+    _new_boot(module)
+    _estop_frames_done()
+    refused = module.control.set_power("PWR1", 2500, max_on_s=5.0).result(timeout=0)
+
+    assert refused.refusal == "estop_latched"
+
+
+def test_reset_forgets_the_period():
+    module = _power_module()
+    _heard_from(module)
+    module.control.set_power_period(2000)
+    _ack_last(module)
+    assert module.control.period_us == 2000
+
+    _new_boot(module)
+
+    assert module.control.period_us is None  # the board is back on its own, and has been sent none
+
+
+def test_reset_closes_the_commands_of_the_old_boot():
+    module = _power_module()
+    jc = module.jc
+    futures = [
+        module.control.set_power("PWR1", 2500, max_on_s=5.0),
+        module.control.set_power("PWR2", 0),
+        module.control.set_ttl("TTL1", True),
+        module.control.pulse_ttl("TTL2", 1000),
+    ]
+    module.bank.translate(pulse_status_frame(TTL2, ASSERTED, uuid=jc.pulses[0][-1], duration_us=1000, board_us=100))
+    uuids = [jc.pwm[0][-1], jc.pwm[1][-1], jc.writes[0][-1], jc.pulses[0][-1]]
+
+    _new_boot(module)
+
+    results = [future.result(timeout=0) for future in futures]
+    assert [(result.command, result.outcome, result.uuid, result.refusal) for result in results] == [
+        ("pwm", "board_reset", uuids[0], None), ("pwm", "board_reset", uuids[1], None),
+        ("ttl", "board_reset", uuids[2], None), ("pulse", "board_reset", uuids[3], None),
+    ]
+    outbox = module.board.drain_outbox()
+    assert all(result in outbox for result in results)
+    assert [status.phase for status in outbox if isinstance(status, IoPulseStatus)] == ["board_reset"]
+    assert module.control.requests.expire() == []
+
+    sent = len(jc.pwm)
+    assert module.bank.translate(ack_frame(uuids[0], 0, boot_id=0xB008)) is None  # not a command of this boot
+    assert module.control.duties == ALL_OFF
+    assert len(jc.pwm) == sent
+
+
+def test_a_non_zero_closed_by_a_reset_leaves_nothing_counted():
+    module = _power_module()
+    _heard_from(module)
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    _new_boot(module)
+    # With nothing on, in flight or due, the period is free to change.
+    module.control.set_power_period(2000)
+
+    assert module.jc.pwm[-1][2:4] == (0, 2000)
+
+
+def test_reset_closes_requests_waiting_for_the_echo_and_never_sends_them():
+    module = _power_module(armed=False)
+    _heard_from(module)
+    future = module.control.set_power("PWR1", 2500, max_on_s=5.0)
+    assert not future.done() and module.lease.active
+
+    _new_boot(module)
+    module.bank.translate(_echo(boot_id=0xB008))  # the new board answers a HEARTBEAT still on its way
+    module.control.service()
+
+    result = future.result(timeout=0)
+    assert (result.outcome, result.uuid, result.refusal) == ("board_reset", 0, None)
+    assert module.board.drain_outbox() == [result]
+    assert module.jc.pwm == []
+    assert module.board.failure == ""  # it never went out, so nothing was on
+
+
+def test_after_a_reset_a_non_zero_needs_a_new_lease_and_this_boots_echo():
+    module = _power_module()
+    _turned_on(module)
+    assert module.board.echo_seen.is_set()
+
+    _new_boot(module)
+    module.lease.calls.clear()
+    sent = len(module.jc.pwm)
+    future = module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    assert module.lease.calls == ["start"]
+    assert len(module.jc.pwm) == sent and not future.done()
+
+    module.bank.translate(_echo(boot_id=0xB008))
+    module.control.service()
+
+    assert module.jc.pwm[-1][1:3] == (0, 2500)
+
+
+def test_two_boots_within_10_s_are_a_storm():
+    module = _power_module()
+    _heard_from(module)
+
+    _new_boot(module, 0xC001)
+    assert module.board.failure == ""
+
+    module.clock.now += 9.9
+    _new_boot(module, 0xC002)
+    assert module.board.failure == "module reset 2 times in 10 s"
+
+    module.clock.now += 9.9
+    _new_boot(module, 0xC003)
+    assert module.board.failure == "module reset 2 times in 10 s"  # the first is out of the 10 s by now
+
+    module.clock.now += 0.05
+    _new_boot(module, 0xC004)
+    assert module.board.failure == "module reset 3 times in 10 s"
+
+
+def test_boots_10_s_apart_are_not_a_storm():
+    module = _power_module()
+    _heard_from(module)
+
+    for boot in range(3):
+        module.clock.now += 10.0
+        _new_boot(module, 0xC000 + boot)
+
+    assert module.board.failure == ""
+
+
+def test_a_lone_boot_ends_a_storm_that_no_tick_has_ended():
+    module = _power_module()
+    _heard_from(module)
+    _new_boot(module, 0xC001)
+    _new_boot(module, 0xC002)
+    assert module.control.reset_storm
+
+    module.clock.now += 10.0
+    _new_boot(module, 0xC003)
+
+    assert not module.control.reset_storm
+    assert module.board.failure == ""
+
+
+@pytest.mark.parametrize("output_on_at_first,warnings", [(True, 0), (False, 1)])
+def test_reset_storm_reports_once_per_window_and_never_reasserts(caplog, output_on_at_first, warnings):
+    module = _power_module()
+    if output_on_at_first:
+        _turned_on(module)
+    else:
+        _heard_from(module)
+    module.jc.pwm.clear()
+
+    with caplog.at_level(logging.WARNING, logger="reachaq.device.io_module_control"):
+        for boot in range(20):
+            module.clock.now += 1.0
+            _new_boot(module, 0xC000 + boot)
+
+    errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+    assert len(errors) == 2  # one in each 10 s
+    assert "10 in 10 s" in errors[1] and "9 not logged" in errors[1]
+    # The first reset's own line, before it was a storm: two at most in those first 10 s.
+    assert len([record for record in caplog.records if record.levelno == logging.WARNING]) == warnings
+    assert module.jc.pwm == [] and module.jc.estops == []
+    assert not module.lease.active
+    assert module.board.failure == "module reset 10 times in 10 s"
+
+
+def test_a_storm_while_estopped_keeps_resending_and_stays_stopped():
+    module = _power_module()
+    _heard_from(module)
+    module.control.estop("operator")
+    _estop_frames_done()
+    module.jc.estops.clear()
+
+    for boot in range(3):
+        module.clock.now += 1.0
+        _new_boot(module, 0xC000 + boot)
+        _estop_frames_done()
+
+    assert module.jc.estops == [ESTOP_ON] * 9
+    assert not module.lease.active and module.jc.pwm == []
+
+
+# --- The echo gap -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("gap_us,fails", [(1_800_000, False), (1_900_000, False), (1_900_001, True)])
+def test_echo_gap_over_1900_ms_reports_outputs_may_be_off(gap_us, fails):
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+
+    module.bank.translate(_echo(board_us=10_000_000))
+    module.bank.translate(_echo(board_us=10_000_000 + gap_us))
+
+    if fails:
+        assert module.control.duties == ALL_OFF
+        assert not module.lease.active
+        assert module.board.failure.startswith("outputs may be off: ")
+    else:
+        assert module.control.duties == (2500, 0, 0, 0)
+        assert module.lease.active
+        assert module.board.failure == ""
+    assert len(module.jc.pwm) == 1  # either way nothing is sent because of it
+
+
+def test_an_echo_gap_sets_its_failure_after_the_lease_has_stopped():
+    module = _power_module()
+    _turned_on(module)
+    failure_at_stop = []
+    stop = module.lease.stop
+    module.lease.stop = lambda: (failure_at_stop.append(module.board.failure), stop())
+
+    module.bank.translate(_echo(board_us=1_000_000))
+    module.bank.translate(_echo(board_us=4_000_000))
+
+    assert failure_at_stop == [""]
+    assert "outputs may be off" in module.board.failure
+
+
+def test_an_echo_gap_leaves_the_deadline_standing():
+    # The board has not said so: if the outputs are on after all, this still ends them.
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500, max_on_s=5.0)
+
+    module.bank.translate(_echo(board_us=1_000_000))
+    module.bank.translate(_echo(board_us=4_000_000))
+
+    assert module.control.pending_deadlines == {0: 105.0}
+
+
+def test_an_echo_gap_with_no_duty_on_is_nothing():
+    module = _power_module()
+
+    module.bank.translate(_echo(board_us=1_000_000))
+    module.bank.translate(_echo(board_us=9_000_000))
+
+    assert module.lease.active and module.board.failure == ""
+
+
+def test_the_echo_gap_is_counted_afresh_when_a_lease_starts():
+    # A stopped lease leaves a gap on purpose. The duty is still stored: only an ACK of 0 moves it.
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    module.bank.translate(_echo(board_us=1_000_000))
+    module.lease.stop()
+
+    module.control.set_power("PWR2", 2500, max_on_s=5.0)
+    module.bank.translate(_echo(board_us=9_000_000))
+
+    assert module.lease.active and module.board.failure == ""
+    assert module.control.duties == (2500, 0, 0, 0)
+
+
+def test_the_echo_gap_is_judged_only_within_one_boot():
+    module = _power_module()
+    module.bank.translate(_echo(board_us=1_000_000))
+
+    _new_boot(module)  # no lease has started since, so only the boot can have reset the reference
+    module.lease.active = True
+    module.board.echo_seen.set()
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)
+    module.bank.translate(ack_frame(module.jc.pwm[-1][-1], 0, boot_id=0xB008))
+    module.bank.translate(_echo(board_us=5_000_000, boot_id=0xB008))
+
+    assert module.lease.active and module.board.failure == ""
+    assert module.control.duties == (2500, 0, 0, 0)
+
+
+def test_the_frame_that_shows_a_new_boot_can_be_the_echo_itself():
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    module.bank.translate(_echo(board_us=1_000_000))
+
+    module.bank.translate(_echo(board_us=5_000_000, boot_id=0xB008))
+
+    assert module.board.failure == "board reset with outputs on"
+    assert module.board.echo_seen.is_set()

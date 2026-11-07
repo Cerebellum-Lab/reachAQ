@@ -239,7 +239,8 @@ class IoModuleSupervisor:
         control.wake_supervisor = self.wake
         self._stop_lease_if_gate_failed(board, watch)
         self._enforce_deadlines(board, watch, now)
-        if control.lease.active:
+        control.end_reset_storm()
+        if control.lease.active and not control.reset_storm:
             board.failure = ""  # whatever failed stopped the lease: a caller has decided to go on
         # After the gates: a request waiting for the echo is refused if its lease has just stopped.
         control.service()

@@ -68,7 +68,7 @@ class IoModule:
         #: Sources a frame could not return, for the supervisor to post.
         self.outbox: Deque[Source] = collections.deque()
         #: What went wrong that cost this module its heartbeat, for ``IoModuleState.detail``. Empty
-        #: if nothing has. It stays until a caller starts a new lease.
+        #: if nothing has. It stays until a caller starts a new lease or the board resets.
         self.failure = ""
         #: Follows each TTL pulse from its start to its end.
         self.pulses = PulseTracker(channel_map, board_address=address)
@@ -89,15 +89,26 @@ class IoModule:
             self.on_new_boot(self.boot_id)
 
     def on_new_boot(self, boot_id: int) -> None:
-        """The board has reset and forgotten what it was doing: close its pulses into the outbox.
-        What it said of itself was said by the last boot, so the supervisor asks it again."""
+        """The board has reset and forgotten what it was doing: close its pulses and its commands
+        into the outbox. What it said of itself was said by the last boot, so the supervisor asks it
+        again. No output is turned back on: the caller decides."""
         self.capabilities = None
         self.wire_schema_version = None
         self.outbox.extend(self.pulses.on_reset(boot_id))
+        self.control.on_board_reset(boot_id)
 
     def note_echo(self, board_us: int) -> None:
+        previous = self.last_echo_board_us
         self.last_echo_board_us = board_us
         self.echo_seen.set()
+        if previous is not None:
+            self.control.judge_echo_gap(board_us - previous)
+
+    def forget_echo(self) -> None:
+        """An answer says nothing of a lease or a boot that came after it, and neither does the gap
+        to the next one."""
+        self.echo_seen.clear()
+        self.last_echo_board_us = None
 
     def drain_outbox(self) -> List[Source]:
         """Take everything in the outbox, oldest first. Safe against a concurrent append."""
