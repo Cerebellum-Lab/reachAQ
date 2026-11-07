@@ -217,9 +217,8 @@ class _PowerOn:
     on_s: float
     request: dict
     future: Future
-    #: While it waits for the echo: when to give up, and whether its lease is still starting.
+    #: While it waits for the echo: when to give up.
     wait_until: float = 0.0
-    lease_starting: bool = False
     #: From the send: the deadline it set, and the one it replaced.
     deadline: Optional[_Deadline] = None
     replaced: Optional[_Deadline] = None
@@ -252,8 +251,10 @@ class IoModuleControl:
     The stored duties say what the board has confirmed, not what was asked for, so they change
     only on an ACK of 0, a refusal that says every output went off, a new boot, or a gap in its
     heartbeat answers. Safe to call from any thread. ACKs arrive on the CAN reader's and ``service``
-    runs on the supervisor's. Frames and the lease are driven outside ``self._lock``, so a blocked
-    socket holds up only its sender.
+    runs on the supervisor's. Frames and the lease are driven outside ``self._lock``, so the reader
+    never waits for a socket. ``PWM_SET`` frames reach the socket in the order they were decided, so
+    a blocked socket holds up every later one of this module and the supervisor with them: the lease
+    then runs out, and the board switches its outputs off by itself. ``estop`` does not wait for that.
     """
 
     def __init__(self, board: IoModule, jc, channel_map: IoChannelMap, *, lease: HeartbeatLease,
@@ -270,6 +271,11 @@ class IoModuleControl:
         self._jc = jc
         self._channel_map = channel_map
         self._now = now
+        # Held from the decision to send a PWM_SET until its socket write returns, on every path, since
+        # the last frame wins on the board and an off must not be overtaken by an earlier on. The reader
+        # never takes it, nor does estop, and it is taken before self._lock, never inside it. Reentrant:
+        # a command that ends under it resolves its Future, whose callback may command the board.
+        self._send_lock = threading.RLock()
         # Everything below is under this lock. It is never held while a frame is sent or the lease driven.
         self._lock = threading.Lock()
         self._duties = [0] * len(channel_map.power)
@@ -411,13 +417,16 @@ class IoModuleControl:
                      self.board.address, failure)
 
     def set_commands_allowed(self, allowed: bool, reason: str) -> None:
-        """Allow or refuse commands to this module, and say why."""
+        """Allow or refuse commands to this module, and say why. Under the lock a power command is
+        decided under, so that this lands before or after a decision and never inside it."""
         allowed = bool(allowed)
-        if allowed != self.commands_allowed:
+        with self._lock:
+            changed = allowed != self.commands_allowed
+            self.commands_reason = reason
+            self.commands_allowed = allowed
+        if changed:
             logger.info("IO module %d: commands %s (%s)", self.board.address,
                         "allowed" if allowed else "refused", reason)
-        self.commands_reason = reason
-        self.commands_allowed = allowed
 
     def set_ttl(self, channel: str, level: bool) -> Future:
         """Hold a TTL output high or low until it is written again. ``channel`` is its operator name."""
@@ -489,46 +498,65 @@ class IoModuleControl:
                 f"power period of {period_us} us is outside {PWM_PERIOD_MIN_US} to {PWM_PERIOD_MAX_US} us"
             )
         request = {"pwm_channel": 0, "duty_permyriad": 0, "period_us": period_us}
-        if not self.commands_allowed:
-            return self._refuse("pwm_period", None, request, IoRefusal.NOT_QUALIFIED)
-        with self._lock:
-            outputs_on = (any(self._duties) or any(self._nonzero_in_flight) or self._awaiting_echo
-                          or self._deadlines)
-            if not outputs_on:
-                uuid, future = self.requests.register(
-                    "pwm_period", None, request, pwm_refusal,
-                    on_end=functools.partial(self._power_off_ended, 0, period_us),
-                )
-        if outputs_on:
-            return self._refuse("pwm_period", None, request, IoRefusal.OUTPUTS_ON)
-        self._send(uuid, "pwm_period", None,
-                   lambda uuid: self._jc.PwmSet(self.board.address, 0, 0, period_us, uuid))
-        return future
+        with self._send_lock:
+            with self._lock:
+                refusal = None
+                if not self.commands_allowed:
+                    refusal = IoRefusal.NOT_QUALIFIED
+                elif (any(self._duties) or any(self._nonzero_in_flight) or self._awaiting_echo
+                      or self._deadlines):
+                    refusal = IoRefusal.OUTPUTS_ON
+                else:
+                    uuid, future = self.requests.register(
+                        "pwm_period", None, request, pwm_refusal,
+                        on_end=functools.partial(self._power_off_ended, 0, period_us),
+                    )
+            if refusal is None:
+                self._send(uuid, "pwm_period", None,
+                           lambda uuid: self._jc.PwmSet(self.board.address, 0, 0, period_us, uuid))
+                return future
+        return self._refuse("pwm_period", None, request, refusal)
 
     def all_power_off(self, reason: str) -> None:
         """Send duty 0 to every output, then stop the lease, so that an off the board never gets
-        is still an off 2 s later. It does not wait for the ACKs. Retrying is the supervisor's."""
+        is still an off 2 s later. It does not wait for the ACKs. Retrying is the supervisor's.
+
+        All of it is one step to the other PWM paths, so a request cannot start the lease behind this
+        stop, or send behind these offs: it comes before all of this or after it.
+        """
         logger.info("IO module %d: all power outputs off (%s)", self.board.address, reason)
-        for channel, pwm_channel in self._channel_map.power:
-            try:
-                self._power_off(channel, pwm_channel)
-            except Exception:  # the other outputs and the lease must not depend on this one
-                logger.exception("IO module %d: could not send the off to %s (%s)",
-                                 self.board.address, channel, reason)
-        self.lease.stop()
+        with self._send_lock:
+            for channel, pwm_channel in self._channel_map.power:
+                try:
+                    self._power_off(channel, pwm_channel)
+                except Exception:  # the other outputs and the lease must not depend on this one
+                    logger.exception("IO module %d: could not send the off to %s (%s)",
+                                     self.board.address, channel, reason)
+            self.lease.stop()
+
+    def stop_lease_if_quiet(self) -> bool:
+        """Stop the lease if no output is on, may be on, or is about to be. Whether it did. One step,
+        since what makes an output not quiet is decided under the same lock: no send can land between
+        the check and the stop."""
+        with self._send_lock:
+            if not self.outputs_quiet:
+                return False
+            self.lease.stop()
+            return True
 
     def service(self) -> None:
         """What no frame and no caller sets off: lost ACKs, and the requests waiting for the echo.
         The supervisor calls it each tick."""
         self.expire_requests()
         while True:
-            next_up = self._next_awaiting_echo()
-            if next_up is None:
-                return
-            order, uuid, refusal = next_up
-            if refusal is None:
-                self._send_power_on(uuid, order)
-            else:
+            with self._send_lock:
+                next_up = self._next_awaiting_echo()
+                if next_up is None:
+                    return
+                order, uuid, refusal = next_up
+                if refusal is None:
+                    self._send_power_on(uuid, order)
+            if refusal is not None:
                 self._refuse(order.command, order.channel, order.request, refusal, future=order.future)
 
     def on_ack(self, uuid: int, error: int) -> Optional[IoCommandResult]:
@@ -666,7 +694,8 @@ class IoModuleControl:
         return float(seconds)
 
     def _power_on_refusal(self) -> Optional[IoRefusal]:
-        """What stops a non-zero duty, in the firmware's order. The range has been checked by now."""
+        """What stops a non-zero duty, in the firmware's order. The range has been checked by now.
+        Called with ``self._lock`` held, so that the answer still stands when the send is decided."""
         if self._board_fault:
             return IoRefusal.BOARD_FAULT
         if self._estop_latched:
@@ -678,28 +707,31 @@ class IoModuleControl:
     def _power_on(self, command: str, channel: str, pwm_channel: int, duty: int, on_s: float,
                   request: dict) -> Future:
         """A non-zero duty: sent now if the module is answering a lease, otherwise once it does."""
-        refusal = self._power_on_refusal()
+        order = _PowerOn(command, channel, pwm_channel, duty, on_s, request, Future())
+        send_now = start_lease = False
+        with self._send_lock:
+            with self._lock:
+                refusal = self._power_on_refusal()
+                if refusal is None:
+                    send_now = self.lease.active and self.board.echo_seen.is_set() and not self._awaiting_echo
+                    if send_now:
+                        uuid = self._prepare_send(order)
+                    else:
+                        # A lease nobody has answered may have run out in the kernel, so it is started
+                        # again. Starting one that is running only renews it.
+                        start_lease = not self.lease.active or not self._awaiting_echo
+                        if start_lease:
+                            # An echo left from an earlier lease says nothing about this one. Cleared before
+                            # the start: the first HEARTBEAT goes at once, and its answer can beat start's return.
+                            self.board.forget_echo()
+                        order.wait_until = self._now() + ECHO_WAIT_S
+                        self._awaiting_echo.append(order)
+            if send_now:
+                self._send_power_on(uuid, order)
+            elif start_lease:
+                self._start_lease_for(order)
         if refusal is not None:
             return self._refuse(command, channel, request, refusal)
-        order = _PowerOn(command, channel, pwm_channel, duty, on_s, request, Future())
-        with self._lock:
-            send_now = self.lease.active and self.board.echo_seen.is_set() and not self._awaiting_echo
-            if send_now:
-                uuid = self._prepare_send(order)
-            else:
-                # A lease nobody has answered may have run out in the kernel, so it is started
-                # again. Starting one that is running only renews it.
-                order.lease_starting = not self.lease.active or not self._awaiting_echo
-                if order.lease_starting:
-                    # An echo left from an earlier lease says nothing about this one. Cleared before
-                    # the start: the first HEARTBEAT goes at once, and its answer can beat start's return.
-                    self.board.forget_echo()
-                order.wait_until = self._now() + ECHO_WAIT_S
-                self._awaiting_echo.append(order)
-        if send_now:
-            self._send_power_on(uuid, order)
-        elif order.lease_starting:
-            self._start_lease_for(order)
         self.wake_supervisor()
         return order.future
 
@@ -718,8 +750,6 @@ class IoModuleControl:
                 self._end_unsent(order.command, order.channel, order.request, "send_failed",
                                  error=_send_error(exc), future=order.future)
         else:
-            with self._lock:
-                order.lease_starting = False
             if self._estop_latched:  # a stop passed this request, and its lease.stop may have beaten that start
                 self.lease.stop()
 
@@ -732,7 +762,7 @@ class IoModuleControl:
         """
         now = self._now()
         with self._lock:
-            if not self._awaiting_echo or self._awaiting_echo[0].lease_starting:
+            if not self._awaiting_echo:
                 return None
             order = self._awaiting_echo[0]
             refusal = self._power_on_refusal()
@@ -765,21 +795,40 @@ class IoModuleControl:
                    lambda uuid: self._jc.PwmSet(self.board.address, order.pwm_channel, order.duty, 0, uuid))
 
     def _power_off(self, channel: str, pwm_channel: int) -> Future:
-        """Duty 0. A request for this output still waiting for the echo was asked for before this,
-        so it ends here: it must not turn the output on after the off."""
-        with self._lock:
-            uuid, future = self.requests.register(
-                "pwm", channel, {"pwm_channel": pwm_channel, "duty_permyriad": 0, "period_us": 0}, pwm_refusal,
-                on_end=functools.partial(self._power_off_ended, pwm_channel, 0),
-            )
-            superseded = [order for order in self._awaiting_echo if order.pwm_channel == pwm_channel]
+        """Duty 0, which goes out whatever else is wrong. A request for this output still waiting for
+        the echo was asked for before this, so it ends first: it must not turn the output on after the
+        off, even if this one finds no uuid."""
+        request = {"pwm_channel": pwm_channel, "duty_permyriad": 0, "period_us": 0}
+        with self._send_lock:
+            with self._lock:
+                superseded = [order for order in self._awaiting_echo if order.pwm_channel == pwm_channel]
+                for order in superseded:
+                    self._awaiting_echo.remove(order)
             for order in superseded:
-                self._awaiting_echo.remove(order)
-        for order in superseded:
-            self._end_unsent(order.command, order.channel, order.request, "superseded", future=order.future)
-        self._send(uuid, "pwm", channel,
-                   lambda uuid: self._jc.PwmSet(self.board.address, pwm_channel, 0, 0, uuid))
+                self._end_unsent(order.command, order.channel, order.request, "superseded", future=order.future)
+            self.expire_requests()  # a lapsed command must not be what costs this off its uuid
+            try:
+                uuid, future = self.requests.register(
+                    "pwm", channel, request, pwm_refusal,
+                    on_end=functools.partial(self._power_off_ended, pwm_channel, 0),
+                )
+            except RuntimeError:  # all of them are in flight
+                return self._send_untracked_off(channel, pwm_channel, request)
+            self._send(uuid, "pwm", channel,
+                       lambda uuid: self._jc.PwmSet(self.board.address, pwm_channel, 0, 0, uuid))
         return future
+
+    def _send_untracked_off(self, channel: str, pwm_channel: int, request: dict) -> Future:
+        """Duty 0 with every uuid in flight. It goes with uuid 0, which is no command's: the ACK for any
+        other would end a command it does not belong to. The board's answer then matches nothing, so
+        this is all the host learns: ``ack_lost``, with the deadline left for the supervisor's next try."""
+        logger.error("IO module %d: all its uuids are in flight, so the off to %s goes with none",
+                     self.board.address, channel)
+        try:
+            rc = self._jc.PwmSet(self.board.address, pwm_channel, 0, 0, 0)
+        except Exception as exc:  # the transport returns -errno, but python-can raises its own
+            rc = _send_error(exc)
+        return self._end_unsent("pwm", channel, request, "ack_lost" if rc == 0 else "send_failed", error=rc)
 
     def _power_on_ended(self, order: _PowerOn, result: IoCommandResult) -> None:
         """A non-zero duty's result. After a lost ACK the board has most likely acted, so its
@@ -815,10 +864,13 @@ class IoModuleControl:
         Nothing is sent or turned back on because of it: the caller decides."""
         stop_lease = False
         with self._lock:
-            if result.refusal == IoRefusal.NO_HEARTBEAT or result.refusal == IoRefusal.PWM_DRIVER:
+            if result.refusal == IoRefusal.NO_HEARTBEAT or (
+                    result.refusal == IoRefusal.PWM_DRIVER and result.request["period_us"]):
                 self._duties = [0] * len(self._duties)
                 stop_lease = result.refusal == IoRefusal.NO_HEARTBEAT
                 meaning = "every power output is off, and none is turned back on"
+            elif result.refusal == IoRefusal.PWM_DRIVER:
+                meaning = "it was not stored, and the outputs are as they were"
             elif result.refusal == IoRefusal.BOARD_FAULT:
                 self._board_fault = True
                 stop_lease = True

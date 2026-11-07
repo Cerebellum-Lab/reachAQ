@@ -155,9 +155,7 @@ def test_unknown_uuid_ack_is_ignored():
 def test_lost_ack_expires_as_ack_lost_and_is_not_resent():
     clock = FakeClock()
     table = IoRequestTable(BOARD, now=clock)
-    send = mock.Mock()
     uuid, future = table.register("pulse", "TTL2", {"duration_us": 500}, gpio_refusal)
-    send(uuid)  # the caller sends once, after register
 
     clock.now += 0.125
     assert table.expire() == []
@@ -173,7 +171,6 @@ def test_lost_ack_expires_as_ack_lost_and_is_not_resent():
     assert table.expire() == []  # reported once
     assert table.on_ack(uuid, 0) is None  # a late ACK is not a second result
     assert future.result(timeout=0) is lost
-    assert send.call_count == 1
 
 
 def test_expire_reports_only_the_lapsed_oldest_first():
@@ -658,21 +655,51 @@ def test_pwm_refusals_are_reported_distinctly(error, refusal):
     assert len(module.jc.pwm) == 1  # not sent again
 
 
-def test_other_negative_means_all_outputs_off():
+def test_a_driver_refusal_of_a_duty_leaves_the_stored_duties(caplog):
     module = _power_module()
     _turned_on(module, "PWR1", 2500)
     _turned_on(module, "PWR3", 7000)
     assert module.control.duties == (2500, 0, 7000, 0)
 
     module.control.set_power("PWR2", 100, max_on_s=5.0)
-    result = _ack_last(module, -19)
+    with caplog.at_level(logging.ERROR):
+        result = _ack_last(module, -19)
 
-    # README row 5: the driver refused a write after the checks passed, so every output was set to 0.
+    # README row 5: the request is not stored. Only a request that changed the period sets every output to 0.
     assert (result.outcome, result.refusal, result.error) == ("refused", "pwm_driver", -19)
-    assert module.control.duties == ALL_OFF
+    assert module.control.duties == (2500, 0, 7000, 0)
     assert not module.control.board_fault and not module.control.estop_latched
     assert len(module.jc.pwm) == 3
-    assert set(module.control.pending_deadlines) == {0, 2}  # an off the board does not need costs nothing
+    assert set(module.control.pending_deadlines) == {0, 2}  # PWR2 never came on, so nothing is due for it
+    assert "pwm_driver" in caplog.text and "every power output is off" not in caplog.text
+
+
+def test_a_driver_refusal_of_an_off_leaves_it_counted_on():
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+
+    module.control.set_power("PWR1", 0)
+    assert _ack_last(module, -19).refusal == "pwm_driver"
+
+    assert module.control.duties == (2500, 0, 0, 0)
+    assert set(module.control.pending_deadlines) == {0}  # so the supervisor still sends its off
+
+
+def test_a_driver_refusal_of_a_period_change_means_all_outputs_off(caplog):
+    module = _power_module()
+    module.control.set_power_period(2000)
+    period_uuid = module.jc.pwm[-1][-1]
+    _turned_on(module, "PWR1", 2500)  # sent after it, and answered first, so that a duty is stored for it to zero
+
+    with caplog.at_level(logging.ERROR):
+        result = module.bank.translate(ack_frame(period_uuid, -19))
+
+    # README row 5: the channels may already be on the new period, so every output is set to 0.
+    assert (result.outcome, result.refusal, result.error) == ("refused", "pwm_driver", -19)
+    assert module.control.duties == ALL_OFF
+    assert module.control.period_us is None
+    assert set(module.control.pending_deadlines) == {0}  # an off the board does not need costs nothing
+    assert "every power output is off" in caplog.text
 
 
 def test_board_fault_latches_blocks_nonzero_and_allows_off():
@@ -860,11 +887,18 @@ def test_an_echo_that_beats_the_lease_start_returning_still_counts():
 
 def test_a_request_is_left_waiting_while_its_lease_is_still_starting():
     module = _power_module(armed=False)
-    module.lease.on_start = module.control.service  # the supervisor's tick lands inside start()
+    in_start, finish_start = _stall_the_lease_start(module)
+    futures = []
+    caller = _in_thread(lambda: futures.append(module.control.set_power("PWR1", 2500, max_on_s=5.0)))
+    assert in_start.wait(5.0)
 
-    future = module.control.set_power("PWR1", 2500, max_on_s=5.0)
+    tick = _in_thread(module.control.service)  # the supervisor's tick lands while start() runs
+    tick.join(0.05)
+    assert tick.is_alive()  # or it would find no lease, and refuse the request as no_echo
 
-    assert not future.done()
+    finish_start.set()
+    _join(caller, tick)
+    assert not futures[0].done()
     module.bank.translate(_echo())
     module.control.service()
     assert len(module.jc.pwm) == 1
@@ -1321,32 +1355,33 @@ def test_an_output_that_may_be_on_always_has_a_deadline(seed):
     def send(dst_id, channel, duty_permyriad, period_us, uuid):
         if rng.random() < 0.1:
             return -105
-        wire.append((channel, duty_permyriad, uuid, module.clock.now))
+        wire.append((channel, duty_permyriad, period_us, uuid, module.clock.now))
         return 0
 
     module.jc.PwmSet = send
 
     def the_board_reads_a_frame():
-        channel, duty, uuid, _sent_at = wire.pop(0)
+        channel, duty, period_us, uuid, _sent_at = wire.pop(0)
         fate = rng.choice((0, 0, 0, "ack_lost", "frame_lost", -22, -19, -116))
         if fate == "frame_lost":
             return
         if duty == 0 and fate in (-22, -116):
             fate = 0  # the board accepts duty 0 whatever else is wrong
-        if fate in (-19, -116):
-            on_board[:] = ALL_OFF
+        if fate == -116 or (fate == -19 and period_us):
+            on_board[:] = ALL_OFF  # README row 5: a driver refusal of a duty alone is not stored and changes nothing
         elif fate in (0, "ack_lost"):
             on_board[channel] = duty
         if fate != "ack_lost":
             module.bank.translate(ack_frame(uuid, fate))
 
-    def two_threads_race_to_the_socket():
-        if len(wire) >= 2 and wire[-1][3] == wire[-2][3]:  # sent together, so either may land first
+    def frames_swap_on_the_way_to_the_board():
+        # The send-order lock keeps two of this host's frames from swapping at the socket. This is harder than that.
+        if len(wire) >= 2 and wire[-1][4] == wire[-2][4]:
             wire[-1], wire[-2] = wire[-2], wire[-1]
 
     def tick():
         module.clock.now += 0.125
-        while wire and module.clock.now - wire[0][3] >= 1.0:
+        while wire and module.clock.now - wire[0][4] >= 1.0:
             the_board_reads_a_frame()
         control.service()
 
@@ -1355,10 +1390,11 @@ def test_an_output_that_may_be_on_always_has_a_deadline(seed):
         lambda: control.set_power(rng.choice(channels), rng.randint(1, 10000), max_on_s=rng.choice((1.0, 5.0))),
         lambda: control.set_power(rng.choice(channels), 0),
         lambda: control.all_power_off("test"),
+        lambda: control.set_power_period(rng.randint(10, 6553)),
         lambda: wire and the_board_reads_a_frame(),
         lambda: wire and the_board_reads_a_frame(),
         lambda: wire and the_board_reads_a_frame(),
-        two_threads_race_to_the_socket,
+        frames_swap_on_the_way_to_the_board,
         lambda: module.bank.translate(_echo()),
         tick,
     )
@@ -1367,7 +1403,7 @@ def test_an_output_that_may_be_on_always_has_a_deadline(seed):
         rng.choice(steps)()
 
         may_be_on = {channel for channel, duty in enumerate(on_board) if duty}
-        may_be_on |= {channel for channel, duty, _uuid, _sent_at in wire if duty}
+        may_be_on |= {channel for channel, duty, _period_us, _uuid, _sent_at in wire if duty}
         may_be_on |= {channel for channel, duty in enumerate(control.duties) if duty}
         assert may_be_on <= set(control.pending_deadlines)
 
@@ -1550,13 +1586,13 @@ def test_all_power_off_goes_on_past_an_output_it_cannot_switch_off(caplog):
     register = module.control.requests.register
     attempts = []
 
-    def full_pool_on_the_first_call(*args, **kwargs):
+    def a_bug_on_the_first_call(*args, **kwargs):
         attempts.append(args[1])
         if len(attempts) == 1:
-            raise RuntimeError("no free uuid")
+            raise ZeroDivisionError("a bug")
         return register(*args, **kwargs)
 
-    module.control.requests.register = full_pool_on_the_first_call
+    module.control.requests.register = a_bug_on_the_first_call
     frames = []
 
     def send(dst_id, channel, duty_permyriad, period_us, uuid):
@@ -1597,6 +1633,376 @@ def test_all_power_off_sends_zero_to_every_output_and_stops_the_lease():
 
     assert [frame[:4] for frame in module.jc.pwm] == [(BOARD, number, 0, 0) for number in range(4)]
     assert not module.lease.active
+
+
+# --- The order frames reach the socket ------------------------------------------------------------
+
+def _in_thread(target, *args, **kwargs):
+    thread = threading.Thread(target=target, args=args, kwargs=kwargs, daemon=True)
+    thread.start()
+    return thread
+
+
+def _join(*threads):
+    for thread in threads:
+        thread.join(5.0)
+        assert not thread.is_alive()
+
+
+def _stall_a_frame(module, is_it=lambda duty_permyriad, period_us: duty_permyriad != 0):
+    """The first frame ``is_it`` picks out stalls on its way to the socket, as a full socket would hold
+    it, until the second event is set. Everything that does reach the socket is in ``module.jc.pwm``."""
+    entered, unblock = threading.Event(), threading.Event()
+    send = module.jc.PwmSet
+
+    def stalled(dst_id, channel, duty_permyriad, period_us, uuid):
+        if is_it(duty_permyriad, period_us) and not entered.is_set():
+            entered.set()
+            assert unblock.wait(5.0)
+        return send(dst_id, channel, duty_permyriad, period_us, uuid)
+
+    module.jc.PwmSet = stalled
+    return entered, unblock
+
+
+def _stall_the_lease_start(module):
+    """``lease.start`` holds until the second event is set. The first says it has begun."""
+    entered, finish = threading.Event(), threading.Event()
+
+    def stalled():
+        entered.set()
+        assert finish.wait(5.0)
+
+    module.lease.on_start = stalled
+    return entered, finish
+
+
+def _frames(module):
+    return [frame[1:4] for frame in module.jc.pwm]
+
+
+def test_an_off_issued_during_a_send_reaches_the_socket_after_it():
+    module = _power_module()
+    entered, unblock = _stall_a_frame(module)
+    on = _in_thread(module.control.set_power, "PWR1", 2500, max_on_s=5.0)
+    assert entered.wait(5.0)
+
+    off = _in_thread(module.control.set_power, "PWR1", 0)
+    off.join(0.05)
+
+    assert off.is_alive() and module.jc.pwm == []  # decided second, so it goes second
+
+    unblock.set()
+    _join(on, off)
+
+    assert _frames(module) == [(0, 2500, 0), (0, 0, 0)]  # the last frame wins on the board
+
+
+def test_an_on_whose_ack_lapsed_during_its_send_cannot_land_after_the_off():
+    # The trace from the Task 7 review: without the order, this off is acked and clears the deadline,
+    # and then the on lands, with nothing left to end it.
+    module = _power_module()
+    entered, unblock = _stall_a_frame(module)
+    on = _in_thread(module.control.set_power, "PWR1", 10000, max_on_s=1.0)
+    assert entered.wait(5.0)
+    module.clock.now += 0.3
+    module.control.expire_requests()  # what a tick does first, and it does not wait for the send
+    assert module.board.drain_outbox()[0].outcome == "ack_lost"
+
+    off = _in_thread(module.control.set_power, "PWR1", 0)
+    off.join(0.05)
+    assert off.is_alive()
+    unblock.set()
+    _join(on, off)
+
+    assert _frames(module) == [(0, 10000, 0), (0, 0, 0)]
+    assert _ack_last(module).outcome == "ok"
+    assert module.control.pending_deadlines == {}
+
+
+def test_an_off_issued_while_a_tick_sends_a_waiting_request_goes_after_it():
+    # The other trace: no stall is needed, only an off between service()'s decision and its frame.
+    module = _power_module(armed=False)
+    module.control.set_power("PWR1", 10000, max_on_s=10.0)
+    module.bank.translate(_echo())
+    entered, unblock = _stall_a_frame(module)
+    tick = _in_thread(module.control.service)
+    assert entered.wait(5.0)
+
+    off = _in_thread(module.control.set_power, "PWR1", 0)
+    off.join(0.05)
+    assert off.is_alive()
+    unblock.set()
+    _join(tick, off)
+
+    assert _frames(module) == [(0, 10000, 0), (0, 0, 0)]
+    for frame in module.jc.pwm:
+        module.bank.translate(ack_frame(frame[-1], 0))
+    assert module.control.duties == ALL_OFF and module.control.pending_deadlines == {}
+
+
+def test_all_power_off_issued_during_a_send_goes_after_it_and_all_at_once():
+    module = _power_module()
+    entered, unblock = _stall_a_frame(module)
+    on = _in_thread(module.control.set_power, "PWR2", 2500, max_on_s=5.0)
+    assert entered.wait(5.0)
+
+    off = _in_thread(module.control.all_power_off, "test")
+    off.join(0.05)
+    assert off.is_alive()
+    unblock.set()
+    _join(on, off)
+
+    assert _frames(module) == [(1, 2500, 0), (0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)]
+    assert not module.lease.active
+
+
+def test_a_nonzero_issued_during_a_period_change_goes_after_it():
+    module = _power_module()
+    entered, unblock = _stall_a_frame(module, lambda duty_permyriad, period_us: period_us != 0)
+    period = _in_thread(module.control.set_power_period, 2000)
+    assert entered.wait(5.0)
+
+    on = _in_thread(module.control.set_power, "PWR2", 2500, max_on_s=5.0)
+    on.join(0.05)
+    assert on.is_alive()
+    unblock.set()
+    _join(period, on)
+
+    assert _frames(module) == [(0, 0, 2000), (1, 2500, 0)]
+
+
+def test_a_blocked_send_does_not_hold_up_the_reader_or_a_stop():
+    module = _power_module()
+    _turned_on(module, "PWR2", 2500)
+    entered, unblock = _stall_a_frame(module)
+    on = _in_thread(module.control.set_power, "PWR1", 2500, max_on_s=5.0)
+    assert entered.wait(5.0)
+    off = _in_thread(module.control.set_power, "PWR1", 0)  # waiting for the send, as a later sender would
+
+    try:
+        reader = _in_thread(lambda: [module.bank.translate(frame) for frame in (
+            ack_frame(1, 0),
+            _echo(board_us=1_000_000),
+            _echo(board_us=4_000_000),  # an echo gap
+            sampled_gpio_read_frame(0, board_us=500, boot_id=0xB008),  # a new boot
+        )])
+        reader.join(2.0)
+        assert not reader.is_alive()
+        expiry = _in_thread(module.control.expire_requests)
+        expiry.join(2.0)
+        assert not expiry.is_alive()
+        stop = _in_thread(module.control.estop, "operator")
+        stop.join(2.0)
+        assert not stop.is_alive()
+        assert module.control.estop_latched and not module.lease.active
+    finally:
+        unblock.set()
+        _join(on, off)
+        _estop_frames_done()
+
+
+def test_qualification_is_read_where_the_send_is_decided():
+    module = _power_module()
+    held = []
+    refusal = module.control._power_on_refusal
+    module.control._power_on_refusal = lambda: (held.append(module.control._lock.locked()), refusal())[1]
+
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)  # the direct path
+    module.lease.stop()
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)  # the one that waits for the echo
+    module.bank.translate(_echo())
+    module.control.service()
+
+    assert held == [True, True, True]
+
+
+def test_losing_qualification_cannot_land_inside_a_decision():
+    module = _power_module()
+
+    with module.control._lock:
+        setter = _in_thread(module.control.set_commands_allowed, False, "firmware changed")
+        setter.join(0.05)
+        assert setter.is_alive()
+
+    _join(setter)
+    assert not module.control.commands_allowed
+
+
+def test_a_period_change_reads_qualification_where_it_decides():
+    module = _power_module()
+    held = []
+
+    class Control(IoModuleControl):
+        @property
+        def commands_allowed(self):
+            held.append(self._lock.locked())
+            return True
+
+        @commands_allowed.setter
+        def commands_allowed(self, value):
+            pass
+
+    control = Control(module.board, module.jc, NUCLEO_H1_CHANNEL_MAP, lease=module.lease, max_on_cap_s=10.0)
+
+    control.set_power_period(2000)
+
+    assert held == [True]
+
+
+def _fill_the_pool(module):
+    return [module.control.requests.register("ttl", "TTL1", {}, gpio_refusal)[0] for _ in range(255)]
+
+
+def test_an_off_goes_out_with_the_pool_full_of_commands_still_in_flight(caplog):
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    in_flight = _fill_the_pool(module)
+    assert sorted(in_flight) == list(range(1, 256))
+
+    with caplog.at_level(logging.ERROR):
+        future = module.control.set_power("PWR1", 0)
+
+    # Uuid 0 belongs to no command: every other one would answer for a command it did not send.
+    assert module.jc.pwm[-1] == (BOARD, 0, 0, 0, 0)
+    result = future.result(timeout=0)  # no ACK can be matched to it, so it is over now
+    assert (result.outcome, result.error, result.uuid, result.channel) == ("ack_lost", 0, 0, "PWR1")
+    assert module.board.drain_outbox() == [result]
+    assert "PWR1" in caplog.text
+
+    # Whether the board took it is not known, so the supervisor's retries still have their deadline.
+    assert module.control.duties == (2500, 0, 0, 0)
+    assert set(module.control.pending_deadlines) == {0}
+    assert module.bank.translate(ack_frame(0, 0)) is None  # its ACK belongs to nothing
+    assert module.control.duties == (2500, 0, 0, 0)
+
+
+def test_an_off_with_the_pool_full_supersedes_first():
+    module = _power_module(armed=False)
+    on = module.control.set_power("PWR1", 2500, max_on_s=5.0)
+    _fill_the_pool(module)
+
+    module.control.set_power("PWR1", 0)
+    module.bank.translate(_echo())
+    module.control.service()
+
+    assert on.result(timeout=0).outcome == "superseded"
+    assert [frame[1:3] for frame in module.jc.pwm] == [(0, 0)]
+
+
+def test_an_off_expires_what_has_lapsed_before_it_needs_an_uuid():
+    module = _power_module()
+    in_flight = _fill_the_pool(module)
+    module.clock.now += 0.25
+
+    future = module.control.set_power("PWR1", 0)
+
+    uuid = module.jc.pwm[-1][-1]
+    assert uuid in in_flight  # it has one of its own, so its ACK is its result
+    assert len([result for result in module.board.drain_outbox() if result.outcome == "ack_lost"]) == 255
+    assert module.bank.translate(ack_frame(uuid, 0)) is future.result(timeout=0)
+    assert future.result().outcome == "ok"
+
+
+def test_an_off_with_the_pool_full_says_if_it_could_not_be_sent():
+    module = _power_module()
+    _turned_on(module, "PWR1", 2500)
+    _fill_the_pool(module)
+    module.jc.PwmSet = mock.Mock(side_effect=OSError(19, "No such device"))
+
+    result = module.control.set_power("PWR1", 0).result(timeout=0)
+
+    assert (result.outcome, result.error, result.uuid) == ("send_failed", -19, 0)
+    assert module.board.drain_outbox() == [result]
+
+
+def test_all_power_off_reaches_every_output_with_the_pool_full():
+    module = _power_module()
+    _fill_the_pool(module)
+
+    module.control.all_power_off("safety shutdown")
+
+    assert module.jc.pwm == [(BOARD, number, 0, 0, 0) for number in range(4)]
+    assert not module.lease.active
+
+
+def test_a_nonzero_with_the_pool_full_is_still_the_callers_error():
+    module = _power_module()
+    _fill_the_pool(module)
+
+    with pytest.raises(RuntimeError, match="no free uuid"):
+        module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    assert module.jc.pwm == [] and module.control.pending_deadlines == {}
+
+
+def test_a_lease_start_racing_all_power_off_does_not_leave_the_lease_running():
+    module = _power_module(armed=False)
+    in_start, finish_start = _stall_the_lease_start(module)
+    futures = []
+    caller = _in_thread(lambda: futures.append(module.control.set_power("PWR1", 2500, max_on_s=5.0)))
+    assert in_start.wait(5.0)
+
+    off = _in_thread(module.control.all_power_off, "session ended")
+    off.join(0.05)
+    assert off.is_alive()  # its stop must come after that start, or the start would undo it
+    finish_start.set()
+    _join(caller, off)
+
+    assert not module.lease.active
+    assert module.lease.calls == ["start", "stop"]
+    assert futures[0].result(timeout=0).outcome == "superseded"
+
+
+def test_a_request_after_all_power_off_starts_a_lease_of_its_own():
+    module = _power_module(armed=False)
+    module.control.all_power_off("session ended")
+
+    future = module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    assert module.lease.active and not future.done()  # a caller going on, not a race
+
+
+def test_stop_lease_if_quiet_stops_only_a_quiet_lease():
+    module = _power_module()
+    assert module.control.stop_lease_if_quiet() is True
+    assert not module.lease.active
+
+    module.lease.active = True
+    module.board.echo_seen.set()
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)  # its deadline runs until its off is acked
+
+    assert module.control.stop_lease_if_quiet() is False
+    assert module.lease.active
+
+
+def test_stop_lease_if_quiet_leaves_a_request_waiting_for_the_echo_its_lease():
+    module = _power_module(armed=False)
+    module.control.set_power("PWR1", 2500, max_on_s=5.0)
+
+    assert module.control.stop_lease_if_quiet() is False
+    assert module.lease.active
+
+
+def test_no_send_can_land_between_the_quiet_check_and_the_stop():
+    module = _power_module()
+    futures = []
+    callers = []
+    stop = module.lease.stop
+
+    def stop_with_a_caller_arriving():
+        callers.append(_in_thread(lambda: futures.append(module.control.set_power("PWR1", 2500, max_on_s=5.0))))
+        callers[0].join(0.05)
+        stop()
+
+    module.lease.stop = stop_with_a_caller_arriving
+
+    assert module.control.stop_lease_if_quiet() is True
+    _join(*callers)
+
+    assert module.jc.pwm == []  # it found the lease stopped, so it waits for an echo of a new one
+    assert module.lease.calls == ["stop", "start"] and module.lease.active
+    assert not futures[0].done()
 
 
 # --- ESTOP --------------------------------------------------------------------------------------

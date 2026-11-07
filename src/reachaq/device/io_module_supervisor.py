@@ -313,10 +313,11 @@ class IoModuleSupervisor:
         elif watch.idle_since is None:
             watch.idle_since = now
         elif now - watch.idle_since >= IDLE_DISARM_S:
-            logger.info("IO module %d: every output has been off for %.0f s, stopping its heartbeat",
-                        board.address, IDLE_DISARM_S)
-            lease.stop()
-            return
+            if control.stop_lease_if_quiet():
+                logger.info("IO module %d: every output has been off for %.0f s, stopping its heartbeat",
+                            board.address, IDLE_DISARM_S)
+                return
+            watch.idle_since = None  # a caller got in first
         if now < watch.next_renew_at:
             return
         watch.next_renew_at = now + HEARTBEAT_RENEW_S

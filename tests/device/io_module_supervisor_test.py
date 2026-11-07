@@ -701,6 +701,23 @@ def test_idle_disarm_after_30_s_of_all_zero():
     assert rig.offs == [rig.jc.pwm[-1]]  # and nothing is sent for it
 
 
+def test_idle_disarm_asks_the_control_to_check_and_stop_in_one_step():
+    rig = Rig()
+    rig.turn_on(max_on_s=10.0)
+    rig.control.set_power("PWR1", 0)
+    rig.ack()
+    rig.run(IDLE_DISARM_S)
+    rig.control.stop_lease_if_quiet = mock.Mock(return_value=False)  # a caller got in first
+
+    rig.step()
+
+    rig.control.stop_lease_if_quiet.assert_called_once_with()
+    assert rig.lease.active  # and that caller's output starts the window again
+
+    rig.run(IDLE_DISARM_S - STEP_S)
+    rig.control.stop_lease_if_quiet.assert_called_once_with()
+
+
 def test_an_output_coming_on_starts_the_idle_window_again():
     rig = Rig()
     rig.turn_on(max_on_s=10.0)
