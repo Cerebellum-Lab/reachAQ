@@ -352,6 +352,15 @@ def _board_envelope(value) -> int:
 _IO_MODULE_SILENT = "module silent"
 
 
+def _io_module_wrong(state) -> tuple:
+    """What an IO module's state says is wrong with it: its detail, then its silence. Empty if nothing is."""
+    detail = str(getattr(state, "detail", "") or "")
+    wrong = (detail,) if detail else ()
+    if getattr(state, "silent", False) and detail != _IO_MODULE_SILENT:
+        wrong += (_IO_MODULE_SILENT,)
+    return wrong
+
+
 def _persistence_reason(source) -> str:
     """Why a source that was not cleanly written leaves the session incomplete.
 
@@ -443,7 +452,7 @@ class SessionDataRecorder:
         # The session's analog stops, oldest first, as dicts (see _record_io_analog_stop).
         self._io_analog_stops = []
         # What the IO modules' states have said is wrong since arm, oldest first (see _note_io_module_fault),
-        # and what the last of those said for each module.
+        # and what the last state read since arm said for each module.
         self._io_module_faults = []
         self._io_module_last_wrong = {}
         self._io_analog_divider_ratio = 1.0
@@ -587,6 +596,7 @@ class SessionDataRecorder:
                     / self._metadata_generation_id / "streams" / "io_analog_capture.h5"
                 )
             )
+        self._seed_io_module_faults()
         thread = threading.Thread(
             target=self._poll_nidaq,
             name="session-nidaq-recorder",
@@ -1571,17 +1581,41 @@ class SessionDataRecorder:
         state is posted on any change, the duties included, so a note is added only when what is wrong
         with that module differs from its last.
         """
-        detail = str(getattr(data, "detail", "") or "")
-        silent = bool(getattr(data, "silent", False))
-        wrong = (detail,) if detail else ()
-        if silent and detail != _IO_MODULE_SILENT:
-            wrong += (_IO_MODULE_SILENT,)
+        wrong = _io_module_wrong(data)
         address = int(getattr(data, "board_address", 0) or 0)
         with self._lock:
-            if not self._armed or wrong == self._io_module_last_wrong.get(address, ()):
+            if not self._armed:
                 return
+            if wrong != self._io_module_last_wrong.get(address, ()):
+                self._io_module_faults.append((address, wrong, event_perf))
             self._io_module_last_wrong[address] = wrong
-            self._io_module_faults.append((address, wrong, event_perf))
+
+    def _seed_io_module_faults(self) -> None:
+        """Note what the hardware model holds wrong with the IO modules, as this session is armed.
+
+        A fault posted between the Record check and arm was dropped by _note_io_module_fault, and no state
+        comes again until something changes. So this goes after arm and with the recorder's lock free: the
+        model reads each message before the recorder does, so what the recorder dropped is in its answer.
+        It goes in with arm's own time, which is before the start, so it stands at the start. A module
+        with a state read since arm keeps that: it is newer than this answer. Looked up as the channel map
+        is. A model that has gone or cannot answer seeds nothing and costs arm nothing.
+        """
+        arm_perf = time.perf_counter()
+        model = self._hardware_model
+        if model is None or inspect.getattr_static(model, "io_module_states", None) is None:
+            return
+        try:
+            seeds = [(int(address), _io_module_wrong(state)) for address, state in model.io_module_states.items()]
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "The IO modules' states could not be read at arm; "
+                "a fault posted just before it is not known to the session")
+            return
+        with self._lock:
+            for address, wrong in seeds:
+                if wrong and address not in self._io_module_last_wrong:
+                    self._io_module_last_wrong[address] = wrong
+                    self._io_module_faults.append((address, wrong, arm_perf))
 
     def _io_analog_monitor_resumptions(self) -> dict:
         """What the IO modules' analog monitors say of their stops: (module, boot, board time of the frame

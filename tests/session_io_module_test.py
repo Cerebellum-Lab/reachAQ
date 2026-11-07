@@ -10,6 +10,7 @@ import csv
 import dataclasses
 import hashlib
 import json
+import logging
 import threading
 import time
 from datetime import datetime
@@ -1486,6 +1487,135 @@ def test_a_new_session_notes_a_fault_the_last_one_ended_with(tmp_path):
             assert _sources(result)["io_module.digital"]["failure"] == "board 8 failed at +0.500 s: module silent"
     finally:
         recorder.close()
+
+
+class _HardwareWithStates(_HardwareWithAnalog):
+    """A model that holds the IO modules' last states. ``on_read`` runs as they are read, then ``error`` is raised."""
+
+    def __init__(self, *states, error=None, on_read=None):
+        super().__init__()
+        self.states = {state.board_address: state for state in states}
+        self.error = error
+        self.on_read = on_read
+
+    @property
+    def io_module_states(self):
+        if self.on_read is not None:
+            self.on_read()
+        if self.error is not None:
+            raise self.error
+        return dict(self.states)
+
+
+def _record_after_a_real_arm(tmp_path, session, hardware, *, before_start=None):
+    """A session started after an arm on the real clock, since a seed goes in with arm's own time.
+    Returns (stop's result, the notes as arm left them)."""
+    recorder = _recorder(hardware_model=hardware)
+    try:
+        recorder.arm(_project(tmp_path, session), source_manifest=IO_SOURCES)
+        notes = list(recorder._io_module_faults)
+        start = time.perf_counter() + 1.0
+        if before_start is not None:
+            before_start(recorder)
+        recorder.commit_start(start, start + 90.0)
+        for sequence in (1, 2, 3):
+            perf = start + 0.5 + sequence * 0.002
+            _post_analog(recorder, _io_block(perf, sequence=sequence), perf)
+        _post_digital(recorder, _digital(1, start + 0.2), start + 0.2)
+        return recorder.stop(start + 1.0), notes
+    finally:
+        recorder.close()
+
+
+def test_a_fault_the_model_holds_at_arm_with_no_later_state_is_incomplete_at_the_start(tmp_path):
+    # Posted between the Record check and arm: the recorder dropped it, and no state comes again until something changes.
+    hardware = _HardwareWithStates(
+        IoModuleState(board_address=8, silent=True, detail="module silent"),
+        IoModuleState(board_address=9),
+        IoModuleState(board_address=10, detail="board reset with outputs on"),
+    )
+
+    result, _ = _record_after_a_real_arm(tmp_path, 100, hardware)
+
+    digital = _sources(result)["io_module.digital"]
+    assert digital["persistenceStatus"] == "failed"
+    assert digital["failure"] == (
+        "board 8 failed at +0.000 s: module silent; board 10 failed at +0.000 s: board reset with outputs on")
+    assert result["sessionComplete"] is False
+
+
+def test_a_healthy_model_seeds_nothing(tmp_path):
+    hardware = _HardwareWithStates(IoModuleState(board_address=8, duties=(2500, 0, 0, 0), heartbeat_active=True))
+
+    result, notes = _record_after_a_real_arm(tmp_path, 101, hardware)
+
+    assert notes == []
+    assert result["sessionComplete"] is True
+
+
+def test_a_model_that_cannot_give_the_states_does_not_stop_arm(tmp_path, caplog):
+    hardware = _HardwareWithStates(error=ZeroDivisionError("a bug"))
+
+    with caplog.at_level(logging.ERROR):
+        result, notes = _record_after_a_real_arm(tmp_path, 102, hardware)
+
+    assert notes == []
+    assert result["sessionComplete"] is True
+    assert "states could not be read" in caplog.text
+
+
+@pytest.mark.parametrize("arriving, failure", [
+    (dict(), None),
+    (dict(detail="board reset with outputs on"), "board reset with outputs on"),
+], ids=("healthy", "another_fault"))
+def test_a_state_that_arrives_after_arm_is_not_overwritten_by_the_seed(tmp_path, arriving, failure):
+    # The model's answer was read before this state was, so it says nothing of what the state changed.
+    arrived = []
+    hardware = _HardwareWithStates(IoModuleState(board_address=8, silent=True))
+
+    def a_state_arrives_as_the_model_is_read():
+        arrived.append(time.perf_counter())
+        _post_state(recorder, arrived[0], **arriving)
+
+    hardware.on_read = a_state_arrives_as_the_model_is_read
+    recorder = _recorder(hardware_model=hardware)
+    try:
+        recorder.arm(_project(tmp_path, 103), source_manifest=IO_SOURCES)
+        assert recorder._io_module_faults == ([] if failure is None else [(8, (failure,), arrived[0])])
+    finally:
+        recorder.abort()
+        recorder.close()
+
+
+def test_a_seeded_fault_a_later_state_clears_before_the_start_does_not_count(tmp_path):
+    hardware = _HardwareWithStates(IoModuleState(board_address=8, silent=True))
+
+    result, notes = _record_after_a_real_arm(
+        tmp_path, 104, hardware, before_start=lambda recorder: _post_state(recorder, time.perf_counter()))
+
+    assert [note[:2] for note in notes] == [(8, ("module silent",))]
+    assert result["sessionComplete"] is True
+
+
+def test_the_model_is_asked_with_the_recorders_lock_free(tmp_path):
+    taken = []
+
+    def someone_else_takes_the_lock():
+        def take():
+            taken.append(recorder._lock.acquire(timeout=5))
+            recorder._lock.release()
+        thread = threading.Thread(target=take)
+        thread.start()
+        thread.join()
+
+    recorder = _recorder(hardware_model=_HardwareWithStates(on_read=someone_else_takes_the_lock))
+    try:
+        recorder.arm(_project(tmp_path, 105), source_manifest=IO_SOURCES)
+        recorder.abort()
+    finally:
+        recorder.close()
+
+    assert taken == [True]
 
 
 def test_a_fault_past_the_end_does_not_count(tmp_path):

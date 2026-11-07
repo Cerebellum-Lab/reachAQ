@@ -446,8 +446,12 @@ keep their rows in `device.csv` either way.
   change, and it counts if it then recovers. A fault cleared before the start does not
   count, and one whose detail changed before the start is named by the detail it had
   at the start.
-- A state from before arm is not read, and one past the end is not this session's. Record
-  needs the IO module Ready, which a fault standing at that moment blocks.
+- Record needs the IO module Ready, which a fault standing at that moment blocks. A
+  state posted between that check and arm reaches the recorder before it can note it,
+  so at arm it also reads what the hardware model holds of each module. A fault there
+  goes in at arm's time, so it stands at the start, unless a state of that module has
+  been read since arm. A model that has gone or cannot answer adds nothing.
+- A state past the end is not this session's.
 
 `io_module.streams` warns on a `sampled` read whose `changed` has a digital input's
 bit set (the inputs of `alignment.json` `ioModule.channelMap.di`). The module's
