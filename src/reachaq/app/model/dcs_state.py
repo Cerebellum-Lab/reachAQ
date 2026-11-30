@@ -8,6 +8,9 @@ as before ids existed, but a DCS that records an id was measured in a format-2 m
 which is not the legacy frame, so it is stale under a legacy calibration (after a rollback
 to a legacy backup, for example).
 
+A format-3 calibration's 3D is in the motor frame, so its DCS must say it was measured
+there (frame: motor); one measured in a left-right pair frame before that change is stale.
+
 A calibration's id is not its only identity: a reference copy made by "Capture reference
 images now" has a new id but its parent's fit (library.fit_lineage), so a DCS measured
 against any id of that lineage fits it.
@@ -18,6 +21,7 @@ from typing import Iterable, Optional
 
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 from reachaq.inference.multires_calibration.store import CalibrationIndex
+from reachaq.inference.triangulation import MOTOR_FRAME_MARKER
 
 #: Why DCS-space coordinates are unusable while DCS is stale, whichever calibration is active:
 #: the reason Record is blocked.
@@ -50,4 +54,6 @@ def dcs_state(
         # A recorded id means a format-2 frame, which a legacy calibration is not.
         return DcsState.STALE if cfg.calibration_id is not None else DcsState.VALID
     fits = cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)
-    return DcsState.VALID if fits else DcsState.STALE
+    # A format-3 calibration's 3D is in the motor frame; a DCS measured in a pair frame is not.
+    in_frame = active_index.format < 3 or cfg.frame == MOTOR_FRAME_MARKER
+    return DcsState.VALID if fits and in_frame else DcsState.STALE

@@ -1,23 +1,17 @@
-"""N-camera triangulation and the 3D reference frame, shared by live and offline 3D.
+"""N-camera triangulation, shared by live and offline 3D.
 
-Every format-3 3D path triangulates in the calibration's motor frame (mm) by N-view DLT
-(triangulate_dlt), then maps the point into one reference frame (ReferenceFrame):
+Every format-3 3D path triangulates every involved camera in the calibration's motor frame
+(mm) by masked N-view DLT (triangulate_dlt). That point is the `raw` 3D: what the DCS measures
+the Diamond in (raw_diamond_coord) and what camera_offsets.pkl holds, marked
+`frame: motor` (MOTOR_FRAME_MARKER). The oriented frame reach detection, the shift and the
+drift monitor work in is
 
-    raw      = Q @ X_motor + q
-    oriented = (raw - offsets) @ M,   M = Q @ diag(signs)   (oriented_transform)
+    oriented = (X_motor - offsets) @ diag(signs)        (oriented_transform)
 
-`raw` is what the DCS measures the Diamond in (raw_diamond_coord, camera_offsets.pkl), and
-`oriented` the frame reach detection, the shift and drift work in. With signs from
-products.motor_to_inference_signs, `oriented` is diag(signs) @ (X_motor - X_offset) whatever
-Q is, so the reference frame changes only what `raw` and the offsets files hold.
-
-The reference frame is a function of the calibration alone (reference_frame):
-- one with cameras named left and right: their rectified-left frame, Q = R1 @ R_left and
-  q = R1 @ t_left. That is the frame live 3D triangulated in when it was the left-right pair,
-  and products.frame_transform is exactly this M for it, so the offsets and DCS
-  configurations measured then stay valid;
-- any other: the motor frame, Q = I and q = 0.
-The names choose a compatibility frame only, never which cameras are triangulated.
+with signs from products.motor_to_inference_signs. No camera is special and no camera name
+chooses anything: the motor frame is the stage's own axes, observed by the calibration, in
+true mm from the board's squares. Legacy and format-2 calibrations keep their left-right pair
+path and frame.
 """
 
 from dataclasses import dataclass
@@ -32,8 +26,10 @@ MAX_VIEWS = 6
 MIN_VIEWS_SETTING = "min3dCameras"
 # Points triangulated per batch: the DLT matrices of a batch take 64 * cameras bytes each.
 _CHUNK = 50_000
-# The cameras whose rectified-left frame is the compatibility reference frame.
-COMPAT_PAIR = ("left", "right")
+# The key and value a format-3 calibration's offsets file and DCS configuration carry: their
+# raw coordinates are in the motor frame. One without it was measured in another frame.
+FRAME_KEY = "frame"
+MOTOR_FRAME_MARKER = "motor"
 
 
 def undistort_normalised(points: np.ndarray, camera) -> np.ndarray:
@@ -110,57 +106,14 @@ class LiveCamera:
     projection: np.ndarray  # 3x4 [R|t] to normalised coordinates, t in mm
 
 
-@dataclass(frozen=True)
-class ReferenceFrame:
-    """raw = Q @ X_motor + q: the frame `raw` 3D points and the DCS offsets are in."""
-
-    name: str  # "left-right" (rectified left of that pair) or "motor"
-    Q: np.ndarray  # 3x3, proper rotation
-    q: np.ndarray  # 3, mm
-
-    def from_motor(self, points: np.ndarray) -> np.ndarray:
-        """(..., 3) motor-frame points to this frame."""
-        return np.asarray(points, float) @ self.Q.T + self.q
-
-    def to_motor(self, points: np.ndarray) -> np.ndarray:
-        """(..., 3) points of this frame to the motor frame."""
-        return (np.asarray(points, float) - self.q) @ self.Q
+def oriented_transform(signs: Sequence[int]) -> np.ndarray:
+    """M with oriented = (X_motor - offsets) @ M = diag(signs) @ (X_motor - offsets)."""
+    return np.diag(np.asarray(signs, float))
 
 
-MOTOR_FRAME = ReferenceFrame("motor", np.eye(3), np.zeros(3))
-
-
-def reference_frame(poses: Mapping[str, Tuple[np.ndarray, np.ndarray]]) -> ReferenceFrame:
-    """The reference frame of a calibration whose cameras have motor-frame `poses` {name: (rvec, tvec)}.
-
-    The rectified-left frame of left and right when both are there (see the module doc),
-    otherwise the motor frame. R1 depends only on the pair's relative pose, not on any
-    camera's intrinsics or size, so every geometry of a calibration shares one frame.
-    """
-    left, right = (poses.get(name) for name in COMPAT_PAIR)
-    if left is None or right is None:
-        return MOTOR_FRAME
-    R_l = cv2.Rodrigues(np.asarray(left[0], float).reshape(3))[0]
-    t_l = np.asarray(left[1], float).reshape(3)
-    R_r = cv2.Rodrigues(np.asarray(right[0], float).reshape(3))[0]
-    t_r = np.asarray(right[1], float).reshape(3)
-    R = R_r @ R_l.T
-    T = t_r - R @ t_l
-    R1 = _rectification_left(R, T)
-    return ReferenceFrame("-".join(COMPAT_PAIR), R1 @ R_l, R1 @ t_l)
-
-
-def _rectification_left(R: np.ndarray, T: np.ndarray) -> np.ndarray:
-    """R1 of cv2.stereoRectify for the pair (R, T): any intrinsics give the same R1."""
-    K = np.array([[1000.0, 0.0, 500.0], [0.0, 1000.0, 500.0], [0.0, 0.0, 1.0]])
-    d = np.zeros((1, 5))
-    R1 = cv2.stereoRectify(K, d, K, d, (1000, 1000), R, T.reshape(3, 1))[0]
-    return np.asarray(R1, float)
-
-
-def oriented_transform(frame: ReferenceFrame, signs: Sequence[int]) -> np.ndarray:
-    """M with oriented = (raw - offsets) @ M = diag(signs) @ (X_motor - X_offsets)."""
-    return frame.Q @ np.diag(np.asarray(signs, float))
+def is_motor_frame(record: Optional[Mapping]) -> bool:
+    """Whether an offsets dict (or a DCS configuration's fields) says it is in the motor frame."""
+    return bool(record) and record.get(FRAME_KEY) == MOTOR_FRAME_MARKER
 
 
 def offsets_vector(cam_offsets: Optional[Mapping[str, float]]) -> np.ndarray:

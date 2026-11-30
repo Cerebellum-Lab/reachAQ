@@ -39,6 +39,7 @@ from reachaq.inference.multires_calibration.report import CameraVerdict, Quality
 from reachaq.inference.multires_calibration import library
 from reachaq.inference.multires_calibration.geometry import map_intrinsics, sensor_to_preset_points
 from reachaq.inference.pose_algorithm import PoseAlgorithm
+from reachaq.inference.multires_calibration.products import motor_to_inference_signs
 from multires_calibration_fakes import BASE, FIT
 from reachaq.app.model.app_model import AppModel, SetupDifference
 
@@ -114,9 +115,11 @@ def _assert_live_matches_reference(algorithm, seed=0):
             assert tuple(value) == pytest.approx(tuple(ref[part]), rel=1e-9)
 
 
-def _assert_same_frame(actual, expected):
-    """The N-camera path builds the left-right frame from the fit; equal to the preset's to rounding."""
-    np.testing.assert_allclose(actual, expected, atol=1e-12)
+def _assert_same_frame(actual, preset_transform):
+    """Format-3 live 3D is in the motor frame: M is diag(signs). The preset's pair-frame M orients
+    the same displacements (triangulation_test), but is not the same matrix."""
+    del preset_transform
+    np.testing.assert_array_equal(actual, np.diag(np.asarray(motor_to_inference_signs(), float)))
 
 
 def _preset_pixels(X, cam, geometry=BASE):
@@ -148,9 +151,17 @@ def _assert_live_matches_pair_path(algorithm, folder, geometry=BASE):
     ours = algorithm.process_frames(frames["left"], frames["right"], pairs_3d_offsets=(), camera_names=queue)
     theirs = pair.process_frames(frames["left"], frames["right"], pairs_3d_offsets=(), camera_names=queue)
     assert ours.locations_3d and set(ours.locations_3d) == set(theirs.locations_3d)
+    # Raw: ours is the motor frame, the pair path's its rectified-left frame. Oriented: the same
+    # displacements; the origins differ because the offsets are in different frames.
+    R1 = np.asarray(preset.stereo_params.matrix["R1"], float)
+    R_l, t_l = cv2.Rodrigues(FIT.cameras["left"].rvec)[0], np.asarray(FIT.cameras["left"].tvec, float).ravel()
+    anchor = next(iter(theirs.locations_3d))
     for part in theirs.locations_3d:
-        np.testing.assert_allclose(tuple(ours.raw_loc_3d[part]), tuple(theirs.raw_loc_3d[part]), atol=1e-3)
-        np.testing.assert_allclose(tuple(ours.locations_3d[part]), tuple(theirs.locations_3d[part]), atol=1e-3)
+        pair_in_motor = R_l.T @ (R1.T @ np.array(tuple(theirs.raw_loc_3d[part])) - t_l)
+        np.testing.assert_allclose(tuple(ours.raw_loc_3d[part]), pair_in_motor, atol=1e-3)
+        np.testing.assert_allclose(np.subtract(tuple(ours.locations_3d[part]), tuple(ours.locations_3d[anchor])),
+                                   np.subtract(tuple(theirs.locations_3d[part]), tuple(theirs.locations_3d[anchor])),
+                                   atol=1e-3)
 
 
 def _live_names(algorithm):
@@ -161,7 +172,7 @@ def test_reload_selects_the_base_preset(app_model, tmp_path):
     # A base other than SpinCam's defaults, so the preset can only come from the configuration,
     # and the 1024 preset written first, so taking the first preset would be caught.
     base = PresetGeometry(4, 256, 256, 40, 10)
-    offsets = {"x_off": 1.5, "y_off": -2.0, "z_off": 140.0}
+    offsets = {"x_off": 1.5, "y_off": -2.0, "z_off": 140.0, "frame": "motor"}
     folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME, base, binnings=(1, 2, 4),
                              offsets=offsets)
     _configure_live_pair(app_model, hbin=4, vbin=4, width=256, height=256, offset_x=40, offset_y=10)
@@ -175,7 +186,6 @@ def test_reload_selects_the_base_preset(app_model, tmp_path):
     for camera, i in zip(algorithm.live_cameras, (1, 2)):
         np.testing.assert_allclose(camera.matrix, expected.stereo_params.matrix[f"cameraMatrix{i}"], atol=1e-9)
     _assert_same_frame(algorithm.frame_transform, expected.frame_transform)
-    assert algorithm.reference_frame.name == "left-right"
     assert algorithm.cam_offsets == offsets
     # The angles, the square size and the stereo pair belong to legacy and format-2 calibrations.
     assert algorithm.calib_metadata is None and algorithm.square_size is None and algorithm.stereo_params is None
@@ -661,7 +671,7 @@ def test_dcs_offsets_for_a_library_entry_go_beside_it(app_model, tmp_path):
     app_model.reload_calib(None)
     root = library.library_root(Path(app_model._preferences.configuration_location))
     assert app_model.camera_offsets_path() is None, "DCS has not run against this calibration"
-    offsets = {"x_off": 1.0, "y_off": 2.0, "z_off": 3.0}
+    offsets = {"x_off": 1.0, "y_off": 2.0, "z_off": 3.0, "frame": "motor"}
     path = app_model.write_camera_offsets(entry, offsets)
     assert path.parent == root / ".offsets" / entry.name and path.name.startswith("camera_offsets-")
     assert app_model.camera_offsets_path() == path
@@ -680,9 +690,9 @@ def test_two_dcs_runs_keep_both_files_and_load_the_newer(app_model, tmp_path):
     entry = _active_entry(app_model, tmp_path)
     _configure_with_serials(app_model, SERIALS)
     root = library.library_root(Path(app_model._preferences.configuration_location))
-    first = library.write_offsets(root, entry.name, pickle.dumps({"x_off": 1.0, "y_off": 1.0, "z_off": 1.0}),
+    first = library.write_offsets(root, entry.name, pickle.dumps({"x_off": 1.0, "y_off": 1.0, "z_off": 1.0, "frame": "motor"}),
                                   now=datetime(2026, 11, 20, 9, tzinfo=timezone.utc))
-    newer = {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0}
+    newer = {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"}
     second = app_model.write_camera_offsets(entry, newer)
 
     app_model.reload_calib(None)
@@ -703,7 +713,7 @@ def test_live_and_offline_read_the_same_offsets_file(app_model, tmp_path):
     _configure_with_serials(app_model, SERIALS)
     root = library.library_root(Path(app_model._preferences.configuration_location))
     for hour, value in ((9, 1.0), (10, 2.0), (11, 3.0)):
-        library.write_offsets(root, entry.name, pickle.dumps({"x_off": value, "y_off": value, "z_off": value}),
+        library.write_offsets(root, entry.name, pickle.dumps({"x_off": value, "y_off": value, "z_off": value, "frame": "motor"}),
                               now=datetime(2026, 11, 20, hour, tzinfo=timezone.utc))
 
     app_model.reload_calib(None)
@@ -711,7 +721,7 @@ def test_live_and_offline_read_the_same_offsets_file(app_model, tmp_path):
 
     assert app_model.camera_offsets_path() == library.current_offsets_path(root, entry.name)
     assert app_model.camera_offsets_path().name == "camera_offsets-20261120T110000Z.pkl"
-    assert offline == app_model._pose_algorithm.cam_offsets == {"x_off": 3.0, "y_off": 3.0, "z_off": 3.0}
+    assert offline == app_model._pose_algorithm.cam_offsets == {"x_off": 3.0, "y_off": 3.0, "z_off": 3.0, "frame": "motor"}
     assert save is False
 
 
@@ -722,7 +732,7 @@ def test_a_plain_legacy_offsets_file_still_loads(app_model, tmp_path, where):
     entry = _active_entry(app_model, tmp_path)
     _configure_with_serials(app_model, SERIALS)
     root = library.library_root(Path(app_model._preferences.configuration_location))
-    offsets = {"x_off": 4.0, "y_off": 5.0, "z_off": 6.0}
+    offsets = {"x_off": 4.0, "y_off": 5.0, "z_off": 6.0, "frame": "motor"}
     if where == "alone in .offsets":
         plain = root / ".offsets" / entry.name / DEFAULT_CAM_OFFSET_FILE_NAME
         plain.parent.mkdir(parents=True)
@@ -870,32 +880,42 @@ def test_reprocessing_uses_the_offsets_the_session_recorded(app_model, tmp_path,
 
     entry = _active_entry(app_model, tmp_path)
     _configure_with_serials(app_model, SERIALS)
-    used = app_model.write_camera_offsets(entry, {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0})
+    used = app_model.write_camera_offsets(entry, {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0, "frame": "motor"})
     app_model.reload_calib(None)
     from calibration_metadata_test import _saved_calibration3d
     recorded = _saved_calibration3d(app_model, tmp_path)["offsetsFile"]
     assert recorded["name"] == used.name
-    app_model.write_camera_offsets(entry, {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0})  # DCS redone later
+    app_model.write_camera_offsets(entry, {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"})  # DCS redone later
     project = _session_recording(tmp_path, recorded)
 
     assert session_offsets_file(project) == recorded
     with caplog.at_level(logging.WARNING):
         assert _load_saved_offsets(str(entry), recorded=session_offsets_file(project)) == (
-            {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0}, False)
+            {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0, "frame": "motor"}, False)
     assert not [r for r in caplog.records if "recorded" in r.getMessage()]
     # Without a record, the newest.
-    assert _load_saved_offsets(str(entry))[0] == {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0}
+    assert _load_saved_offsets(str(entry))[0] == {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"}
 
 
 def test_reprocessing_with_a_changed_recorded_file_falls_back_and_says_so(app_model, tmp_path, caplog):
     from reachaq.inference.analysis.prepare_jetson_data import _load_saved_offsets
 
     entry = _active_entry(app_model, tmp_path)
-    used = app_model.write_camera_offsets(entry, {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0})
-    newest = app_model.write_camera_offsets(entry, {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0})
+    used = app_model.write_camera_offsets(entry, {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0, "frame": "motor"})
+    newest = app_model.write_camera_offsets(entry, {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"})
     recorded = {"name": used.name, "sha256": "0" * 64}
 
     with caplog.at_level(logging.WARNING):
-        assert _load_saved_offsets(str(entry), recorded=recorded)[0] == {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0}
+        assert _load_saved_offsets(str(entry), recorded=recorded)[0] == {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"}
     notes = [r.getMessage() for r in caplog.records if "the session recorded" in r.getMessage()]
     assert len(notes) == 1 and used.name in notes[0] and "sha256" in notes[0] and str(newest) in notes[0]
+
+
+def test_unmarked_offsets_are_not_applied_to_motor_frame_3d(app_model, tmp_path, caplog):
+    """Offsets measured in a pair frame (no frame: motor) are never applied to format-3 motor-frame points."""
+    folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME, offsets={"x_off": 1.0, "y_off": 2.0, "z_off": 3.0})
+    _configure_live_pair(app_model, **BASE_PARAMS)
+    with caplog.at_level(logging.WARNING):
+        app_model.reload_calib(folder)
+    assert app_model._pose_algorithm.cam_offsets == ZERO_OFFSETS
+    assert any("not marked as motor-frame offsets" in r.getMessage() for r in caplog.records)

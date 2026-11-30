@@ -10,11 +10,15 @@ All notable changes to reachAQ are recorded here. The format follows
 
 - Live 3D over any 2 to 6 calibrated cameras of a format-3 calibration, whatever
   they are called and at any geometry, bound to the live queue by name. New
-  per-rig settings in `calibrations/settings.yaml`: `live3dCameras` (2-6, default
-  2, warning above 3) and `liveSeen` (`all`, `any`, `majority` or
-  `camera:<name>`; default `all`, the previous behaviour), and `min3dCameras`
+  per-rig settings in `calibrations/settings.yaml`: `live3dCameras` (an optional
+  limit, 2-6; by default every calibrated live camera, with a warning above 3) and
+  `liveSeen` (`all`, `any`, `majority` or `camera:<name>`; default `all`, the
+  previous pellet and mouse behaviour; star, diamond and triangle follow it too), and `min3dCameras`
   (cameras a 3D point needs, 2-6, default 2; `--min-cameras` for offline
   analysis).
+- Format-3 3D is in the calibration's motor frame, with no camera special. DCS
+  configurations and offsets carry `frame: motor`; under a format-3 calibration an
+  unmarked DCS is out of date and must be redone.
 - Reach detection, and so the pellet shift, from every calibrated camera a
   session recorded, with a format-3 calibration: no cameras named left and right
   needed.

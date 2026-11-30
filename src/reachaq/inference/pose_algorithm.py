@@ -17,7 +17,7 @@ from reachaq.inference.calibration import triangulate_3d_with_params
 from reachaq.core.logging import get_verbose_logger
 from reachaq.inference.config import StereoParams
 from reachaq.inference.triangulation import (
-    MIN_VIEWS, LiveCamera, ReferenceFrame, triangulate_dlt, undistort_normalised,
+    MIN_VIEWS, LiveCamera, triangulate_dlt, undistort_normalised,
 )
 from reachaq.core.pose_elements import SceneElement, AllHandsParts, ScenePartsPresenceContext, AllSceneParts
 
@@ -127,7 +127,7 @@ class PoseResponse:
     """The live queue's camera names, parallel to parts_flags[:-1]; empty when the producer did not give them."""
 
     seen_policy: str = SEEN_ALL
-    """How pellet_seen and mouse_seen combine the cameras (parse_seen_policy)."""
+    """How pellet, mouse, star, diamond and triangle seen combine the cameras (parse_seen_policy)."""
 
     def _seen(self, part: str) -> bool:
         """`part` seen under seen_policy. SEEN_ALL is the all-cameras-in-one-frame entry, parts_flags[-1]."""
@@ -151,8 +151,8 @@ class PoseResponse:
 
     @property
     def star_seen(self):
-        """Seen by either of the first two live-queue cameras."""
-        return self._any_camera(SceneElement.Star)
+        """The star seen, combined over the cameras as seen_policy says."""
+        return self._seen(SceneElement.Star)
 
     @property
     def mouse_seen(self) -> bool:
@@ -161,15 +161,13 @@ class PoseResponse:
 
     @property
     def diamond_seen(self):
-        return self._any_camera(SceneElement.Diamond)
+        """The diamond seen, combined over the cameras as seen_policy says."""
+        return self._seen(SceneElement.Diamond)
 
     @property
     def triangle_seen(self):
-        return self._any_camera(SceneElement.Triangle)
-
-    def _any_camera(self, part: str) -> bool:
-        # The first two live-queue cameras, as before live 3D took more than a pair.
-        return any(flags.get(part, False) for flags in self.parts_flags[:-1][:2])
+        """The triangle seen, combined over the cameras as seen_policy says."""
+        return self._seen(SceneElement.Triangle)
 
     @property
     def lh_grab_seen(self):
@@ -267,20 +265,17 @@ class PoseAlgorithm:
         confidence_threshold: Optional[float] = None,
         frame_transform: Optional[numpy.ndarray] = None,
         live_cameras: Tuple[LiveCamera, ...] = (),
-        reference_frame: Optional[ReferenceFrame] = None,
         seen_policy: str = DEFAULT_SEEN_POLICY,
         min_views: int = MIN_VIEWS,
     ):
-        """`live_cameras` (2 or more) with `reference_frame` and `frame_transform` select the
-        N-camera live 3D of a format-3 calibration (see _compute_3d_locations); stereo_params,
-        calib_metadata, cam_names and square_size are then not used. `cam_offsets` are in the
-        reference frame either way."""
+        """`live_cameras` (2 or more) with `frame_transform` (diag(signs)) select the N-camera
+        live 3D of a format-3 calibration (see _compute_3d_locations): raw 3D and `cam_offsets`
+        are then in the motor frame, and stereo_params, calib_metadata, cam_names and
+        square_size are not used."""
         super().__init__()
         self._live_cameras = tuple(live_cameras)
-        if self._live_cameras and (len(self._live_cameras) < MIN_VIEWS or reference_frame is None
-                                   or frame_transform is None):
-            raise ValueError("N-camera live 3D needs 2 or more cameras, a reference frame and a frame transform")
-        self._reference_frame = reference_frame
+        if self._live_cameras and (len(self._live_cameras) < MIN_VIEWS or frame_transform is None):
+            raise ValueError("N-camera live 3D needs 2 or more cameras and a frame transform")
         self._seen_policy = seen_policy
         # The views an N-camera live 3D point needs (min3dCameras).
         self._min_views = max(MIN_VIEWS, int(min_views))
@@ -420,10 +415,6 @@ class PoseAlgorithm:
     @property
     def live_cameras(self) -> Tuple[LiveCamera, ...]:
         return self._live_cameras
-
-    @property
-    def reference_frame(self) -> Optional[ReferenceFrame]:
-        return self._reference_frame
 
     @property
     def seen_policy(self) -> str:
@@ -753,7 +744,7 @@ class PoseAlgorithm:
         return raw_3d_loc, locations_3d
 
     def _live_cameras_3d(self, per_cam_detection, camera_names: Tuple[str, ...]):
-        """N-camera live 3D (format 3): masked N-view DLT in the motor frame, then the reference frame.
+        """N-camera live 3D (format 3): masked N-view DLT in the motor frame, which is the raw 3D.
 
         Per part, the frame with the highest likelihood summed over the cameras is taken (at
         one frame per camera, the only one), and every camera at or above the confidence gate
@@ -791,7 +782,7 @@ class PoseAlgorithm:
         projections = numpy.stack([camera.projection for camera in cameras])
         motor = triangulate_dlt(normalised[:, None], projections, valid[:, order][:, None],
                                 min_views=self._min_views)[0]
-        raw = self._reference_frame.from_motor(motor)
+        raw = motor
         offsets = numpy.array([self._cam_offsets[k] for k in ("x_off", "y_off", "z_off")], dtype=float) \
             if self._cam_offsets else numpy.zeros(3)
         oriented = (raw - offsets) @ self._frame_transform

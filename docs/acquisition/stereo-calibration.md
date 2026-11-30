@@ -791,26 +791,29 @@ calibrations/
   frame. 2D pose is unaffected. A legacy or format-2 calibration keeps the
   left-right pair, and refuses live 3D (with a warning once) when the live
   queue's first two cameras are not that pair.
-- **The 3D reference frame.** `raw` 3D (what DCS measures the Diamond in, and
-  what `camera_offsets.pkl` holds) is the rectified left-camera frame of left
-  and right when the calibration has cameras with those names, exactly the
-  frame the left-right pair used, so existing offsets and DCS configurations
-  stay valid. A calibration without both is in the motor frame; activating one
-  makes the DCS out of date, as any new calibration does, and the redone DCS
-  writes its offsets in that frame. The oriented frame is the same either way:
-  `diag(signs) (X_motor - offsets)` in mm.
-- **`live3dCameras`** in `calibrations/settings.yaml`: how many live cameras
-  live 3D uses, 2 to 6, default 2 (left and right on a rig that has them, as
-  before). Above 3 the app logs a warning: live latency has been measured with
-  at most 3 posed cameras on the T1000. Every enabled reach camera is posed
+- **The 3D frame.** With a format-3 calibration, `raw` 3D (what DCS measures the
+  Diamond in, and what `camera_offsets.pkl` holds) is the calibration's motor
+  frame: the stage's own axes as the calibration observed them, in true mm from
+  the board's squares, whatever the cameras are called. The oriented frame is
+  `diag(signs) (X_motor - offsets)` in mm, the same displacements the left-right
+  pair path gave. A redone DCS marks its configuration and offsets file
+  `frame: motor`. Under a format-3 calibration an unmarked DCS is out of date
+  (Record is blocked until Calibrate Coordinate System is redone), and an unmarked
+  offsets file is not applied: live 3D uses zero offsets meanwhile, and offline
+  analysis centres on the session's own Diamond. Legacy and format-2
+  calibrations keep their left-right frame.
+- **`live3dCameras`** in `calibrations/settings.yaml`: at most how many live
+  cameras live 3D uses, 2 to 6; by default every calibrated live camera. When
+  more than 3 are used the app logs a warning: live latency has been measured
+  with at most 3 posed cameras on the T1000. Every enabled reach camera is posed
   whatever the setting; it only limits triangulation.
 - **`liveSeen`** in `calibrations/settings.yaml`: how `pellet_seen` and
   `mouse_seen` combine the live cameras. `all` (default, the behaviour before
   the setting existed): every live camera sees it in one frame. `any`: at least
   one does. `majority`: more than half do. `camera:<name>`: that live camera
   does; a name that is not live reads as `all`, with a warning once. Star,
-  Diamond and Triangle are seen, as before, when either of the first two
-  live-queue cameras sees them. Both settings
+  Diamond and Triangle follow the same setting. The pellet state machine's own
+  any-camera and all-camera presence checks are not affected by it. The settings
   are read at each calibration load (a configuration load, a DCS run, an
   install, switching live 3D).
 - **`min3dCameras`** in `calibrations/settings.yaml`: how many cameras must see a

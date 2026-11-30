@@ -13,7 +13,6 @@ from reachaq.inference.multires_calibration import store
 from reachaq.inference.multires_calibration.fit import CaptureCamera
 from reachaq.inference.multires_calibration.geometry import PresetGeometry, presets_from_base, sensor_to_preset_points
 from reachaq.inference.multires_calibration.report import QualityReport
-from reachaq.inference.triangulation import reference_frame
 from multires_synthetic import synthetic_rig
 
 BASE = PresetGeometry(4, 256, 256, 52, 6)
@@ -74,10 +73,13 @@ def test_two_cameras_equal_the_pair_path(tmp_path):
     points, confident = triangulate_session(dfs, _toml_cameras(folder, tmp_path, names), BPTS,
                                             p_thresh=0.9, min_cluster=10)
     legacy = triangulate_3d_measured(dfs, store.load_preset(folder, BASE), BPTS, 10, 0.9)
-    frame = reference_frame({n: (m.rvec, m.tvec) for n, m in rig.truth.cameras.items()})
-    raw = frame.from_motor(points)
+    # The pair path's raw points are in its rectified-left frame: map them to the motor frame.
+    R1 = np.asarray(store.load_preset(folder, BASE).stereo_params.matrix["R1"], float)
+    left = rig.truth.cameras["left"]
+    R_l, t_l = cv2.Rodrigues(np.asarray(left.rvec, float))[0], np.asarray(left.tvec, float).ravel()
     for k, part in enumerate(BPTS):
-        np.testing.assert_allclose(raw[:, k], legacy[part][["x", "y", "z"]].to_numpy(), atol=1e-4)
+        legacy_motor = (legacy[part][["x", "y", "z"]].to_numpy() @ R1 - t_l) @ R_l
+        np.testing.assert_allclose(points[:, k], legacy_motor, atol=1e-4)
         np.testing.assert_array_equal(confident[:, k], legacy[part]["p"].to_numpy().astype(bool))
     assert confident[5:8, 0].all() and not confident[20:40, 1].any()
 

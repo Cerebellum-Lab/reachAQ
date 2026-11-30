@@ -1,4 +1,4 @@
-"""The shared triangulation module: the reference frame is today's live frame exactly, and the DLT."""
+"""The shared triangulation module: the motor frame gives the oriented frame the pair path did, and the DLT."""
 
 import cv2
 import numpy as np
@@ -9,49 +9,34 @@ from reachaq.inference.multires_calibration.products import (
     motor_to_inference_signs,
     preset_stereo_params,
 )
-from reachaq.inference.triangulation import (
-    MOTOR_FRAME,
-    oriented_transform,
-    reference_frame,
-    triangulate_dlt,
-)
+from reachaq.inference.triangulation import is_motor_frame, oriented_transform, triangulate_dlt
 from multires_products_test import PRESETS, RIGS, exact_raw, preset_id, preset_pixels, working_volume_points
-from multires_synthetic import synthetic_rig
-
-
-def _poses(fit):
-    return {name: (m.rvec, m.tvec) for name, m in fit.cameras.items()}
 
 
 @pytest.mark.parametrize("frame", RIGS)
 @pytest.mark.parametrize("g", PRESETS, ids=preset_id)
-def test_left_right_reference_frame_is_the_live_pair_frame(g, frame):
-    """raw from the motor point equals the left-right pair's own triangulation, and M equals frame_transform."""
+def test_the_motor_frame_gives_the_pair_path_s_oriented_frame(g, frame):
+    """Displacements oriented from motor-frame points equal the left-right pair path's: moving
+    format-3 3D to the motor frame changes raw coordinates and offsets, never oriented ones."""
     fit = RIGS[frame].truth
     stereo = preset_stereo_params(fit, g)
-    ref = reference_frame(_poses(fit))
-    assert ref.name == "left-right"
     signs = motor_to_inference_signs()
-    np.testing.assert_allclose(oriented_transform(ref, signs), frame_transform(fit, stereo, signs), atol=1e-12)
     X = working_volume_points(RIGS[frame])
-    np.testing.assert_allclose(ref.from_motor(X), exact_raw(stereo, preset_pixels(X, g, fit)), atol=1e-6)
+    raw_pair = exact_raw(stereo, preset_pixels(X, g, fit))
+    pair = (raw_pair - raw_pair[0]) @ frame_transform(fit, stereo, signs)
+    motor = (X - X[0]) @ oriented_transform(signs)
+    np.testing.assert_allclose(motor, pair, atol=1e-6)
+    np.testing.assert_allclose(motor, (X - X[0]) * np.array(signs), atol=1e-12)
 
 
-@pytest.mark.parametrize("frame", RIGS)
-def test_oriented_is_signed_motor_displacement_in_any_frame(frame):
-    fit = RIGS[frame].truth
-    X = working_volume_points(RIGS[frame])
-    signs = motor_to_inference_signs()
-    for ref in (reference_frame(_poses(fit)), MOTOR_FRAME):
-        offsets = ref.from_motor(X[0])
-        oriented = (ref.from_motor(X) - offsets) @ oriented_transform(ref, signs)
-        np.testing.assert_allclose(oriented, (X - X[0]) * np.array(signs), atol=1e-9)
-        np.testing.assert_allclose(ref.to_motor(ref.from_motor(X)), X, atol=1e-9)
-
-
-def test_without_left_and_right_the_frame_is_the_motor_frame():
-    fit = synthetic_rig(cameras=("left", "camera4", "camera5"), noise_px=0.0).truth
-    assert reference_frame(_poses(fit)) is MOTOR_FRAME
+@pytest.mark.parametrize("record, expected", [
+    ({"x_off": 1.0, "y_off": 2.0, "z_off": 3.0, "frame": "motor"}, True),
+    ({"x_off": 1.0, "y_off": 2.0, "z_off": 3.0}, False),
+    ({"x_off": 1.0, "y_off": 2.0, "z_off": 3.0, "frame": "left-right"}, False),
+    (None, False),
+])
+def test_is_motor_frame(record, expected):
+    assert is_motor_frame(record) is expected
 
 
 def test_dlt_of_two_views_equals_opencv():

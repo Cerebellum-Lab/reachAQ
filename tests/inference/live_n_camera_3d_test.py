@@ -21,7 +21,7 @@ from reachaq.inference.pose_algorithm import (
     PoseResponse,
     parse_seen_policy,
 )
-from reachaq.inference.triangulation import LiveCamera, oriented_transform, reference_frame
+from reachaq.inference.triangulation import LiveCamera, oriented_transform
 from multires_synthetic import synthetic_rig
 
 _MODEL_PARTS = [
@@ -52,11 +52,9 @@ def _live_cameras(fit, names, g=_BASE):
 
 
 def _n_camera_algorithm(fit, names, *, seen_policy=DEFAULT_SEEN_POLICY):
-    ref = reference_frame({n: (m.rvec, m.tvec) for n, m in fit.cameras.items()})
     algorithm = PoseAlgorithm(
         live_cameras=_live_cameras(fit, names),
-        reference_frame=ref,
-        frame_transform=oriented_transform(ref, motor_to_inference_signs()),
+        frame_transform=oriented_transform(motor_to_inference_signs()),
         cam_offsets=dict(_OFFSETS),
         seen_policy=seen_policy,
     )
@@ -115,7 +113,8 @@ def test_three_cameras_bind_by_name_whatever_the_queue_order(rig, queue):
 
 
 def test_two_cameras_match_the_left_right_pair_path(rig, tmp_path):
-    """At N = 2 the N-camera path gives the pair path's raw and oriented points: same frame, same offsets."""
+    """At N = 2 the N-camera path gives the pair path's points: raw in the motor frame rather than the
+    pair's rectified-left frame, and the same oriented displacements."""
     folder = tmp_path / DEFAULT_3D_CALIB_DIR_NAME
     report = QualityReport(created="2026-10-20T12:00:00-06:00", verdict="pass", metrics=[], thresholds={}, notes=[])
     two = synthetic_rig(noise_px=0.0, frame_rotation_deg=35.0)
@@ -131,10 +130,17 @@ def test_two_cameras_match_the_left_right_pair_path(rig, tmp_path):
     ours = n_cam.process_frames(*frames, pairs_3d_offsets=(), camera_names=("left", "right"))
     theirs = pair.process_frames(*frames, pairs_3d_offsets=(), camera_names=("left", "right"))
     assert set(ours.raw_loc_3d) == set(theirs.raw_loc_3d) and ours.raw_loc_3d
+    R1 = numpy.asarray(preset.stereo_params.matrix["R1"], float)
+    left = two.truth.cameras["left"]
+    R_l, t_l = cv2.Rodrigues(numpy.asarray(left.rvec, float))[0], numpy.asarray(left.tvec, float).ravel()
+    anchor = SceneElement.Diamond
     for part in theirs.raw_loc_3d:
         # The pair path undistorts in float32 (2e-6 mm an ulp at these presets).
-        numpy.testing.assert_allclose(tuple(ours.raw_loc_3d[part]), tuple(theirs.raw_loc_3d[part]), atol=1e-4)
-        numpy.testing.assert_allclose(tuple(ours.locations_3d[part]), tuple(theirs.locations_3d[part]), atol=1e-4)
+        pair_in_motor = R_l.T @ (R1.T @ numpy.array(tuple(theirs.raw_loc_3d[part])) - t_l)
+        numpy.testing.assert_allclose(tuple(ours.raw_loc_3d[part]), pair_in_motor, atol=1e-4)
+        numpy.testing.assert_allclose(
+            numpy.subtract(tuple(ours.locations_3d[part]), tuple(ours.locations_3d[anchor])),
+            numpy.subtract(tuple(theirs.locations_3d[part]), tuple(theirs.locations_3d[anchor])), atol=1e-4)
 
 
 def test_a_part_needs_two_confident_views(rig):
@@ -240,9 +246,8 @@ def test_process_frames_carries_the_queue_names_and_policy(rig):
 
 
 def test_a_minimum_of_three_cameras_drops_parts_two_see(rig):
-    ref = reference_frame({n: (m.rvec, m.tvec) for n, m in rig.truth.cameras.items()})
-    algorithm = PoseAlgorithm(live_cameras=_live_cameras(rig.truth, _THREE), reference_frame=ref,
-                              frame_transform=oriented_transform(ref, motor_to_inference_signs()),
+    algorithm = PoseAlgorithm(live_cameras=_live_cameras(rig.truth, _THREE),
+                              frame_transform=oriented_transform(motor_to_inference_signs()),
                               cam_offsets=dict(_OFFSETS), min_views=3)
     algorithm.initialize(_MODEL_PARTS)
     X = _points_in_view(rig, len(_MODEL_PARTS))

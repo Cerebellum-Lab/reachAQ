@@ -13,8 +13,9 @@ file (<prefix>_raw2D.h5). It needs 2 or more and feeds the same centring and seg
   in a row, or a camera dropped it: the pair path's rule, which it equals at 2 cameras. Its
   point comes from the cameras over p_thresh when 2 or more are, else from every camera's
   interpolated point, as the pair path triangulates every frame;
-- the point is mapped to the calibration's reference frame (triangulation.reference_frame),
-  then centred and oriented by reorient_and_center_step1 with M = Q @ diag(signs).
+- the point, in the motor frame, is centred and oriented by reorient_and_center_step1 with
+  M = diag(signs). Offsets not marked as motor-frame ones are not used: the session is centred
+  on its own Diamond then, as it is whenever it has 10 frames of it.
 """
 
 import os
@@ -51,12 +52,11 @@ from reachaq.inference.multires_calibration.store import (
     CalibrationGeometryError,
     load_index,
     load_preset_set,
-    load_sensor_fit,
 )
 from reachaq.inference.triangulation import (
     MIN_VIEWS,
+    is_motor_frame,
     oriented_transform,
-    reference_frame,
     triangulate_dlt,
     undistort_normalised,
 )
@@ -246,17 +246,19 @@ def session_reach_3d(
     motor, confident = triangulate_session(
         df_by_camera, [by_name[name] for name in cameras.calibration_names], bpts,
         p_thresh=p_thresh, min_cluster=min_cluster, min_views=min_views)
-    fit = load_sensor_fit(folder)
-    frame = reference_frame({name: (m.rvec, m.tvec) for name, m in fit.cameras.items()})
-    raw = frame.from_motor(motor)
+    raw = motor
     data = np.concatenate([raw, confident[..., None].astype(float)], axis=-1).reshape(len(raw), -1)
     raw_df = pd.DataFrame(data, columns=_triangulation_columns(tuple(bpts), ("x", "y", "z", "p")),
                           index=range(len(raw)))
     cam_offsets, _ = _load_saved_offsets(str(folder), save_missing=False, recorded=session_offsets_file(project))
+    if cam_offsets and not is_motor_frame(cam_offsets):
+        logger.warning("3D of session %s: its camera offsets are not marked as motor-frame ones; centring on"
+                       " its own Diamond instead", project.short_id)
+        cam_offsets = None
     centered = reorient_and_center_step1(
         df_3d=raw_df, src_dir=str(folder), bpts=bpts, center_method=center_method, frame_rate=frame_rate,
         stereo_file=None, calib_metadata=None, square_size=None, cam_names=None, cam_offsets=cam_offsets,
-        save_offsets=False, frame_transform=oriented_transform(frame, motor_to_inference_signs()),
+        save_offsets=False, frame_transform=oriented_transform(motor_to_inference_signs()),
     )
     centered.to_hdf(os.path.join(vid_dir, vid_name_base + "_centered3D.h5"), key="df_with_missing",
                     format="table", mode="w")

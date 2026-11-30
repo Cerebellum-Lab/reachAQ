@@ -9,6 +9,7 @@ A legacy calibration has no id, so a DCS without one fits it, as before; a DCS t
 an id was measured in a format-2 calibration's frame, so it is stale under a legacy one.
 """
 
+import dataclasses
 import importlib
 import json
 import pickle
@@ -66,6 +67,8 @@ def _config(calibration_id=None, **overrides) -> DiamondTriangleOffsetConfig:
         raw_diamond_coord=Offset3DTuple(3.6, -19.3, 0.7),
         version=DiamondTriangleOffsetConfig.current_config_version,
         calibration_id=calibration_id,
+        # Measured in the motor frame, as a format-3 calibration's DCS is.
+        frame="motor" if calibration_id is not None else None,
     )
     values.update(overrides)
     return DiamondTriangleOffsetConfig(**values)
@@ -86,6 +89,9 @@ def _index(calibration_id=_ID) -> CalibrationIndex:
     (_config(calibration_id=_ID), _index(), DcsState.VALID),
     (_config(calibration_id="f" * 32), _index(), DcsState.STALE),
     (_config(), _index(), DcsState.STALE),
+    # A format-3 calibration's 3D is in the motor frame: a DCS measured in a pair frame is stale.
+    (_config(calibration_id=_ID, frame=None), _index(), DcsState.STALE),
+    (_config(calibration_id=_ID, frame=None), dataclasses.replace(_index(), format=2), DcsState.VALID),
     # No usable DCS at all is missing, never stale, whatever is active.
     (None, None, DcsState.MISSING),
     (None, _index(), DcsState.MISSING),
@@ -538,8 +544,8 @@ def _reference_copy(app_model, source: Path, tmp_path: Path, *, other_fit: bool 
     return new_id
 
 
-O1 = {"x_off": 3.0, "y_off": -19.0, "z_off": 0.5}
-O2 = {"x_off": 4.0, "y_off": -18.0, "z_off": 1.5}
+O1 = {"x_off": 3.0, "y_off": -19.0, "z_off": 0.5, "frame": "motor"}
+O2 = {"x_off": 4.0, "y_off": -18.0, "z_off": 1.5, "frame": "motor"}
 
 
 def _parent_and_copy(app_model, tmp_path):
@@ -623,7 +629,7 @@ def test_a_recalibration_with_another_fit_still_makes_the_dcs_stale(app_model, t
     parent = _active_entry(app_model, tmp_path)
     _configure_with_serials(app_model, SERIALS)
     root = parent.parent
-    app_model.write_camera_offsets(parent, {"x_off": 3.0, "y_off": -19.0, "z_off": 0.5})
+    app_model.write_camera_offsets(parent, {"x_off": 3.0, "y_off": -19.0, "z_off": 0.5, "frame": "motor"})
     app_model.reload_calib(None)
     app_model.behavior.algorithm.diamond_triangle_config = _config(parent.name)
     assert app_model.refresh_dcs_state() is DcsState.VALID
@@ -644,3 +650,11 @@ def test_dcs_state_takes_any_id_of_the_same_fit():
     assert dcs_state(_config("parent"), _index("copy"), ("copy", "parent")) is DcsState.VALID
     assert dcs_state(_config("other"), _index("copy"), ("copy", "parent")) is DcsState.STALE
     assert dcs_state(_config(None), _index("copy"), ("copy",)) is DcsState.STALE
+
+
+def test_the_frame_marker_round_trips_and_is_left_out_when_unset(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    _config(calibration_id=_ID).to_file(path)
+    assert DiamondTriangleOffsetConfig.from_file(path).frame == "motor"
+    _config().to_file(path)
+    assert "frame" not in path.read_text() and DiamondTriangleOffsetConfig.from_file(path).frame is None

@@ -27,26 +27,23 @@ on 2026-11-23 and corrects two points from those notes against the code.
    and an N-camera path is the triangulation method (two-view rectified DLT against N-view
    normalised DLT), which agree exactly on noiseless points.
 
-## 2. The frame rule
+## 2. The frame rule (Ben, 2026-11-30: no logic keyed on camera names)
 
-Every 3D path computes `X_motor` (mm) by N-view DLT and then maps it into one **reference
-frame** `raw = Q X_motor + q`. Orientation is `oriented = (raw - off_raw) @ (Q diag(s))`.
+Every format-3 3D path triangulates every involved camera by masked N-view DLT in the
+calibration's motor frame, which is the raw 3D: raw = X_motor, oriented =
+diag(signs)·(X_motor − X_offset). No camera is special. The motor frame is the stage's axes
+as the calibration observed them (the per_view fit's similarity s·R·m + t of the commanded
+waypoints), in true mm from the board's squares; its origin is a gauge that the DCS replaces.
 
-- **Calibration has cameras named `left` and `right` in its fit:** the reference frame is the
-  rectified-left frame of that pair (`Q = R1 R_left`, `q = R1 t_left`). R1 depends only on the
-  pair's R and T, not on the geometry. Live and offline `raw` values, `camera_offsets.pkl`, the
-  DCS `raw_diamond_coord` and the coordinate-model sanity check stay numerically what they are
-  today. **No DCS redo, no offsets migration, no DCS config version bump.**
-- **Otherwise** (e.g. left + camera4): the reference frame is the motor frame (`Q = I`,
-  `q = 0`). The DCS writes its offsets in that frame. A rig only gets such a calibration by
-  activating a new calibration ID, which already makes the old DCS STALE and blocks Record
-  until DCS is redone, so there is never an old offsets file in the wrong frame.
-- The frame is a pure function of the calibration ID, so the existing STALE rule covers it.
-- **Legacy folders and format 2** keep today's pair path unchanged.
-
-The names `left`/`right` are then used only to choose a compatibility *frame*, never to choose
-which cameras are triangulated. Switching every rig to the motor frame (the old plan's P4) stays
-possible later as a one-function change plus a DCS redo.
+- The oriented displacements equal the left-right pair path's (tested), so reach thresholds
+  and the shift do not change. Raw coordinates and offsets do.
+- A redone DCS writes `frame: motor` into its configuration and offsets. Under a format-3
+  calibration an unmarked DCS is STALE (Record blocked) and unmarked offsets are not applied.
+  christielab10 has no offsets and its DCS records no calibration id, so its DCS is redone for
+  758099ae anyway.
+- Legacy and format-2 calibrations keep their left-right pair frame.
+- The stage's own mm (`_MM_PER_TURN`, the measured motor_scale 0.9854 on christielab10) are out
+  of scope here: feat/stage-scale.
 
 ## 3. Live 3D for N cameras (with the live-pair binding fix)
 
@@ -63,9 +60,9 @@ possible later as a one-function change plus a DCS redo.
   N-view DLT; a part needs ≥ 2 views (at N = 2 this is today's rule). Unweighted, as offline.
 - **Legacy and format 2** keep today's pair path, with the binding fix as a guard: live 3D is
   refused with a reason unless queue slots 0 and 1 are the stereo key's cameras.
-- **Camera count setting** `live3dCameras` in `<library>/settings.yaml`: 2..6, default 2.
-  Default 2 keeps christielab10's live 3D on left and right, as today. Above 3 the app logs a
-  warning (latency measured only up to 3 posed cameras on the T1000). It limits triangulation
+- **Camera count setting** `live3dCameras` in `<library>/settings.yaml`: an optional limit,
+  2..6; by default every calibrated live camera (Ben, 2026-11-30), so christielab10 uses all
+  three. More than 3 in use logs a warning (latency measured only up to 3 posed cameras on the T1000). It limits triangulation
   only: every enabled reach camera is posed, as before. No Preferences control yet.
 - **Any geometry.** Each live camera is read at its own configured geometry; one the calibration
   has no preset for is derived from the sensor fit (`load_preset_set`), as offline 3D already
@@ -83,8 +80,8 @@ Per-rig setting `liveSeen` in `<library>/settings.yaml`:
 | `camera:<name>` | the named camera saw it; an unknown name falls back to `all` with a warning |
 
 `PoseResponse` carries the queue's camera names and the policy, so the properties need no
-global state. `star/diamond/triangle_seen` keep today's rule exactly: either of the first two
-live-queue cameras (a third posed camera, such as christielab10's camera4, does not count).
+global state. `star/diamond/triangle_seen` follow the same setting (Ben, 2026-11-30). The pellet
+state machine's any-camera and all-camera presence contexts are separate and unchanged.
 
 ## 5. Offline and intersession 3D for N cameras (reach detection, shift)
 

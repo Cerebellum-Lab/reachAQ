@@ -133,13 +133,12 @@ from reachaq.inference.multires_calibration.store import (
     load_index,
     load_preset,
     load_preset_set,
-    load_sensor_fit,
 )
 from reachaq.inference.multires_calibration.products import motor_to_inference_signs
 from reachaq.inference.analysis.offline_3d import load_anipose_toml
 from reachaq.inference.pose_algorithm import parse_seen_policy
 from reachaq.inference.triangulation import (
-    MIN_VIEWS_SETTING, LiveCamera, oriented_transform, parse_min_views, reference_frame)
+    MIN_VIEWS_SETTING, LiveCamera, is_motor_frame, oriented_transform, parse_min_views)
 
 from reachaq.core.capture import CaptureProcessStatus
 
@@ -618,7 +617,7 @@ _LIVE_PAIR = ("left", "right")
 _LIVE_3D_SETTING = "live3d"
 # How many live cameras live 3D uses (a format-3 calibration), and how pellet/mouse seen combine them.
 _LIVE_3D_CAMERAS_SETTING = "live3dCameras"
-_LIVE_3D_CAMERAS_DEFAULT = 2
+_LIVE_3D_CAMERAS_DEFAULT = 6  # every calibrated live camera, as far as the maximum
 _LIVE_3D_CAMERAS_MAX = 6
 _LIVE_3D_CAMERAS_WARN_ABOVE = 3
 _LIVE_SEEN_SETTING = "liveSeen"
@@ -2808,7 +2807,6 @@ class AppModel(ObservableObject):
         live_preset = None
         live_geometry = None
         live_cameras = ()
-        reference = None
         disabled_reason = None
         offsets_file = None
         if calib_src_dir is None:
@@ -2841,12 +2839,18 @@ class AppModel(ObservableObject):
             calib_metadata = None
             square_size = None
             cam_offsets, offsets_file = _load_camera_offsets(calib_src_dir, self.camera_offsets_path(calib_src_dir))
+            if calibration_format >= 3 and offsets_file is not None and not is_motor_frame(cam_offsets):
+                # Measured in another frame (a pair frame, before format-3 3D moved to the motor
+                # frame): never applied to motor-frame points. The DCS is STALE until redone.
+                logger.warning("%s is not marked as motor-frame offsets; live 3D uses zero offsets until"
+                               " Calibrate Coordinate System is redone", offsets_file["name"])
+                cam_offsets, offsets_file = {"x_off": 0.0, "y_off": 0.0, "z_off": 0.0}, None
             if calibration_format >= 3:
-                # Any calibrated live cameras, bound by name; no left-right pair needed.
+                # Every calibrated live camera; no camera is special.
                 live_set, disabled_reason = self._load_live_cameras(calib_src_dir, calibration_index, report=report)
                 stereo_params = cam_names = None
                 if live_set is not None:
-                    live_cameras, reference, frame_transform, live_geometry = live_set
+                    live_cameras, frame_transform, live_geometry = live_set
                     live_preset = None
             else:
                 live_preset, disabled_reason = self._load_live_preset(calib_src_dir, calibration_index, report=report)
@@ -2891,7 +2895,6 @@ class AppModel(ObservableObject):
             cam_offsets=cam_offsets,
             frame_transform=frame_transform,
             live_cameras=live_cameras,
-            reference_frame=reference,
         )
 
     def _reload_calib_guarded(self, calib_dir: Optional[Path], *, report: bool) -> None:
@@ -2949,7 +2952,6 @@ class AppModel(ObservableObject):
         cam_offsets=None,
         frame_transform=None,
         live_cameras=(),
-        reference_frame=None,
     ) -> None:
         """Build the PoseAlgorithm for these calibration inputs and hand it to inference.
 
@@ -2958,7 +2960,7 @@ class AppModel(ObservableObject):
         """
         if not self.live_3d_enabled:
             stereo_params = calib_metadata = cam_names = square_size = cam_offsets = frame_transform = None
-            live_cameras, reference_frame = (), None
+            live_cameras = ()
             self._live_3d_disabled_reason = LIVE_3D_OFF
         inference = self._inference
         model_location = inference.model_location if inference is not None else None
@@ -2970,7 +2972,6 @@ class AppModel(ObservableObject):
             cam_offsets=cam_offsets,
             frame_transform=frame_transform,
             live_cameras=live_cameras,
-            reference_frame=reference_frame,
             seen_policy=self._read_seen_policy(),
             min_views=self._read_min_3d_cameras(),
             # Per backend, then per model. The TensorFlow engine saturates
@@ -3048,18 +3049,13 @@ class AppModel(ObservableObject):
             return None, str(err)
 
     def _read_live_3d_camera_cap(self) -> int:
-        """<library>/settings.yaml `live3dCameras`, as the calibration load read it: how many live cameras live 3D uses, 2 to 6, default 2.
-
-        Above 3 it warns: live pose latency was measured with at most 3 posed cameras on the T1000.
-        """
+        """<library>/settings.yaml `live3dCameras`, as the calibration load read it: at most how many
+        live cameras live 3D uses, 2 to 6; default every calibrated live camera (6)."""
         value = self._live_settings.get(_LIVE_3D_CAMERAS_SETTING, _LIVE_3D_CAMERAS_DEFAULT)
         if isinstance(value, bool) or not isinstance(value, int) or not 2 <= value <= _LIVE_3D_CAMERAS_MAX:
             logger.warning("%s %r is not a whole number from 2 to %d; using %d", _LIVE_3D_CAMERAS_SETTING, value,
                            _LIVE_3D_CAMERAS_MAX, _LIVE_3D_CAMERAS_DEFAULT)
             return _LIVE_3D_CAMERAS_DEFAULT
-        if value > _LIVE_3D_CAMERAS_WARN_ABOVE:
-            logger.warning("%s is %d: live 3D above %d cameras is unmeasured for latency on this GPU",
-                           _LIVE_3D_CAMERAS_SETTING, value, _LIVE_3D_CAMERAS_WARN_ABOVE)
         return value
 
     def _read_min_3d_cameras(self) -> int:
@@ -3080,7 +3076,7 @@ class AppModel(ObservableObject):
     def _load_live_cameras(
         self, calib_dir: Path, index: CalibrationIndex, *, report: bool,
     ):
-        """((live cameras, reference frame, frame transform, their shared geometry or None), None),
+        """((live cameras, frame transform, their shared geometry or None), None),
         or (None, why live 3D is off), for a format-3 calibration.
 
         The live cameras are the reach cameras, in live-queue order (enabled, primary first), that the
@@ -3119,13 +3115,15 @@ class AppModel(ObservableObject):
             live = tuple(
                 LiveCamera(name, by_name[cal].matrix, by_name[cal].distortions, by_name[cal].projection)
                 for name, cal, _ in chosen)
-            fit = load_sensor_fit(calib_dir)
-            reference = reference_frame({name: (m.rvec, m.tvec) for name, m in fit.cameras.items()})
-            transform = oriented_transform(reference, motor_to_inference_signs())
+            transform = oriented_transform(motor_to_inference_signs())
+            if len(chosen) > _LIVE_3D_CAMERAS_WARN_ABOVE:
+                logger.warning("live 3D on %d cameras: live pose latency is measured with at most %d posed cameras"
+                               " on the T1000; set %s to limit it", len(chosen), _LIVE_3D_CAMERAS_WARN_ABOVE,
+                               _LIVE_3D_CAMERAS_SETTING)
             geometries = {g for _, _, g in chosen}
-            logger.info("live 3D on %s, %s frame%s", ", ".join(f"{n} (calibration {c})" for n, c, _ in chosen),
-                        reference.name, f"; not live: {'; '.join(left_out)}" if left_out else "")
-            return (live, reference, transform, geometries.pop() if len(geometries) == 1 else None), None
+            logger.info("live 3D on %s, motor frame%s", ", ".join(f"{n} (calibration {c})" for n, c, _ in chosen),
+                        f"; not live: {'; '.join(left_out)}" if left_out else "")
+            return (live, transform, geometries.pop() if len(geometries) == 1 else None), None
         except (CalibrationGeometryError, ValueError) as err:
             self._calibration_problem(str(err), report=report)
             return None, str(err)
@@ -3445,7 +3443,7 @@ class AppModel(ObservableObject):
         }
         if self._pose_algorithm is not None and self._pose_algorithm.live_cameras:
             record["live3dCameras"] = [camera.name for camera in self._pose_algorithm.live_cameras]
-            record["live3dFrame"] = self._pose_algorithm.reference_frame.name
+            record["live3dFrame"] = "motor"
         if self._pose_algorithm is None or not self._pose_algorithm.has_live_3d:
             record["preset"] = None
             record["live3dDisabledReason"] = self._live_3d_disabled_reason or "no stereo params"

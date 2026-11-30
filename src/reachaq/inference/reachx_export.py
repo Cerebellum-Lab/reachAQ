@@ -175,8 +175,8 @@ def export_session(
     from reachaq.inference.analysis.prepare_jetson_data import _load_saved_offsets, session_offsets_file
     from reachaq.inference.analysis.session_3d import session_cameras
     from reachaq.inference.multires_calibration.products import motor_to_inference_signs
-    from reachaq.inference.multires_calibration.store import load_index, load_preset_set, load_sensor_fit
-    from reachaq.inference.triangulation import offsets_vector, reference_frame
+    from reachaq.inference.multires_calibration.store import load_index, load_preset_set
+    from reachaq.inference.triangulation import is_motor_frame, offsets_vector
 
     folder = _session_calibration(project, calib_dir, calib_root)
     index = load_index(folder)
@@ -197,10 +197,9 @@ def export_session(
     toml = {c.name: c for c in load_anipose_toml(loaded.toml_path)[1]}
     pair = [toml[by_recorded[n][0]] for n in chosen]
     signs = motor_to_inference_signs()
-    fit = load_sensor_fit(folder)
-    frame = reference_frame({name: (m.rvec, m.tvec) for name, m in fit.cameras.items()})
     offsets, _ = _load_saved_offsets(str(folder), save_missing=False, recorded=session_offsets_file(project))
-    offsets_motor = None if not offsets else frame.to_motor(offsets_vector(offsets))
+    # Only motor-frame offsets apply; without them ReachX centres on the Diamond itself.
+    offsets_motor = offsets_vector(offsets) if is_motor_frame(offsets) else None
     calibration3d = _calibration3d(metadata)
     provenance = {
         "calibrationId": index.id,

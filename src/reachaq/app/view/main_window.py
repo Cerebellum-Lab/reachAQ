@@ -33,6 +33,7 @@ from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 from reachaq.inference import InferenceStatus, PoseResponse
 from reachaq.inference.analysis import IntersessionResponse
 from reachaq.inference.analysis.prepare_jetson_data import make_cam_offsets_dict
+from reachaq.inference.triangulation import FRAME_KEY, MOTOR_FRAME_MARKER
 from reachaq.inference.multires_calibration import library
 from reachaq.inference.multires_calibration.report import QualityReport
 from reachaq.inference.multires_calibration.store import (CalibrationIndex, CalibrationResolutionError,
@@ -773,6 +774,7 @@ class MainWindow(QMainWindow):
         # no id to record. There is an active folder: dcs_refusal said so above.
         calibration_index = app_model.active_calibration_index
         calib_dir = app_model.active_calibration_dir
+        motor_frame = calibration_index is not None and calibration_index.format >= 3
         new_cfg = DiamondTriangleOffsetConfig(
             used_position=avg_pos,
             measured_offset=avg_offset,
@@ -783,6 +785,8 @@ class MainWindow(QMainWindow):
             raw_diamond_coord=avg_rawdia_loc3,
             version=DiamondTriangleOffsetConfig.current_config_version,
             calibration_id=None if calibration_index is None else calibration_index.id,
+            # A format-3 calibration's raw 3D is in the motor frame.
+            frame=MOTOR_FRAME_MARKER if motor_frame else None,
         )
         logger.success("Saving new config %s to %s", new_cfg, save_path.as_posix())
         new_cfg.to_file(save_path)
@@ -794,6 +798,8 @@ class MainWindow(QMainWindow):
             y_off=cam_off.y,
             z_off=cam_off.z,
         )
+        if motor_frame:
+            cam_offsets[FRAME_KEY] = MOTOR_FRAME_MARKER
         # Beside a library entry, never inside it: an entry is not written to once in place.
         # Each run is a new file there; the newest is the one live and offline 3D read.
         cam_offsets_path = app_model.write_camera_offsets(calib_dir, cam_offsets)

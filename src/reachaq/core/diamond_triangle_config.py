@@ -39,6 +39,11 @@ class DiamondTriangleOffsetConfig:
     # calibration, which has none. A different active calibration makes this stale.
     calibration_id: Optional[str] = None
 
+    # "motor" when raw_diamond_coord is in the motor frame of a format-3 calibration's N-camera
+    # 3D; None for one measured in a left-right pair frame (legacy, format 2, or format 3 before
+    # its 3D moved to the motor frame), which a format-3 calibration takes as stale.
+    frame: Optional[str] = None
+
     DEFAULT_CONFIG_PATH: ClassVar = DEFAULT_DIAMOND_TRIANGLE_CONFIG_PATH
 
     # 3 coordinate systems,
@@ -61,6 +66,7 @@ class DiamondTriangleOffsetConfig:
         raw_diamond_coord: Offset3DTuple = _offset_nans,
         version: Optional[int] = None,
         calibration_id: Optional[str] = None,
+        frame: Optional[str] = None,
     ):
         super().__init__()
         self.used_position = used_position
@@ -69,6 +75,7 @@ class DiamondTriangleOffsetConfig:
         self.raw_diamond_coord = raw_diamond_coord
         self.version = version
         self.calibration_id = calibration_id
+        self.frame = frame
 
     @property
     def fully_valid(self):
@@ -107,7 +114,7 @@ class DiamondTriangleOffsetConfig:
         for k, v in dct.items():
             if k == "version":
                 values[k] = v
-            elif k == "calibration_id":
+            elif k in ("calibration_id", "frame"):
                 values[k] = None if v is None else str(v)
             else:
                 values[k] = Offset3DTuple(v)
@@ -118,8 +125,10 @@ class DiamondTriangleOffsetConfig:
         if d["calibration_id"] is None:
             # A legacy calibration's DCS is saved exactly as before the id existed.
             del d["calibration_id"]
+        if d["frame"] is None:
+            del d["frame"]
         for k, v in d.items():
-            if k not in ("version", "calibration_id"):
+            if k not in ("version", "calibration_id", "frame"):
                 d[k] = list(v)  # getting yaml type error with Offset3D not natively supported by yaml
         with path.expanduser().open("w") as fh:
             yaml.safe_dump(d, fh)
