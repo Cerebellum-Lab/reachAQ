@@ -15,7 +15,7 @@ against any id of that lineage fits it.
 
 import math
 from enum import Enum
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Mapping, Optional, Tuple
 
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 from reachaq.core.logging import get_verbose_logger
@@ -27,6 +27,11 @@ logger = get_verbose_logger(__name__)
 #: stage is within a few percent of its nominal 48/19.7 mm per turn; a scale beyond this
 #: is a degenerate fit, and DCS moves divided by it would go far from where they should.
 STAGE_SCALE_BOUND = 0.1
+#: The library setting (calibrations/settings.yaml) that gives the stage scale per motor axis,
+#: [x, y, z] true mm per commanded mm, measured on the rig. It replaces the calibration's for
+#: every format-2/3 calibration: a similarity fit forces one scale on all three axes, and
+#: christielab10's stage is not uniform (2026-11-30: x 0.985, y 0.999, z 0.987).
+STAGE_SCALE_SETTING = "stage_axis_scale"
 
 #: Why DCS-space coordinates are unusable while DCS is stale, whichever calibration is active:
 #: the reason Record is blocked.
@@ -39,23 +44,37 @@ STALE_NOTICE = f"{STALE_RECORDING_BLOCKER} before running sessions."
 #: The reason when DCS was measured against the active calibration but records another stage
 #: scale than it measures: in practice, saved before the scale was recorded.
 STAGE_SCALE_RECORDING_BLOCKER = (
-    "Coordinate system out of date: it does not record the stage scale the active 3D "
-    "calibration measures. Redo Tools → Calibrate Coordinate System"
+    "Coordinate system out of date: it does not record the stage scale in use (the active 3D "
+    f"calibration's, or {STAGE_SCALE_SETTING} in calibrations/settings.yaml). Redo Tools → Calibrate Coordinate System"
 )
 #: The reason when the active calibration's stage scale cannot be used for moves at all
 #: (redoing DCS is refused too); followed by the calibration's own error.
-STAGE_SCALE_UNUSABLE = "The active 3D calibration's stage scale is unusable; make or activate another 3D calibration"
+STAGE_SCALE_UNUSABLE = (f"The stage scale is unusable; fix {STAGE_SCALE_SETTING} in calibrations/settings.yaml, "
+                        "or make or activate another 3D calibration")
 
 
-def stage_scale_of(index: Optional[CalibrationIndex]) -> Tuple[float, float, float]:
+def stage_scale_of(index: Optional[CalibrationIndex],
+                   settings: Optional[Mapping] = None) -> Tuple[float, float, float]:
     """The stage scale a DCS measured against the calibration with `index` records: true mm per
-    commanded mm along each motor axis. That is the index's stage_axis_scale when it has one
+    commanded mm along each motor axis. That is the library `settings`' STAGE_SCALE_SETTING
+    when it has one (measured on the rig), else the index's stage_axis_scale when it has one
     (a per-axis placement fit), else its motor_scale on every axis; (1, 1, 1) for a legacy
     calibration (None), whose frame was scaled by the board alone and never measured the
-    stage. Raises ValueError for a scale that is not three finite numbers within
-    STAGE_SCALE_BOUND of 1: moves converted with it would go far from where they should."""
+    stage, whatever the settings say. Raises ValueError for a scale that is not three finite
+    numbers within STAGE_SCALE_BOUND of 1: moves converted with it would go far from where
+    they should."""
     if index is None:
         return (1.0, 1.0, 1.0)
+    measured = (settings or {}).get(STAGE_SCALE_SETTING)
+    if measured is not None:
+        try:
+            scale = tuple(float(v) for v in measured)
+        except (TypeError, ValueError):
+            scale = ()
+        if len(scale) != 3 or not all(math.isfinite(v) and abs(v - 1.0) <= STAGE_SCALE_BOUND for v in scale):
+            raise ValueError(f"{STAGE_SCALE_SETTING} {measured!r} in calibrations/settings.yaml is not three numbers "
+                             f"within {STAGE_SCALE_BOUND} of 1 (true mm per commanded mm, x y z)")
+        return scale
     per_axis = getattr(index, "stage_axis_scale", None)
     if per_axis is None and (getattr(index, "capture", None) or {}).get("placement") == "affine":
         # Written before the per-axis scale was recorded: motor_scale is the geometric mean
@@ -81,6 +100,7 @@ def dcs_state(
     cfg: Optional[DiamondTriangleOffsetConfig],
     active_index: Optional[CalibrationIndex],
     same_fit_ids: Iterable[str] = (),
+    settings: Optional[Mapping] = None,
 ) -> DcsState:
     """The state of `cfg` against the active calibration, whose index is None for a legacy one.
 
@@ -99,28 +119,30 @@ def dcs_state(
     fits = cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)
     if not fits:
         return DcsState.STALE
-    return DcsState.STALE if stage_scale_reason(cfg, active_index) else DcsState.VALID
+    return DcsState.STALE if stage_scale_reason(cfg, active_index, settings) else DcsState.VALID
 
 
 def stale_reason(
     cfg: Optional[DiamondTriangleOffsetConfig],
     active_index: Optional[CalibrationIndex],
     same_fit_ids: Iterable[str] = (),
+    settings: Optional[Mapping] = None,
 ) -> Optional[str]:
     """Why dcs_state is STALE, for the operator (notice, Record blocker, refused moves); None
-    when it is not."""
-    if dcs_state(cfg, active_index, same_fit_ids) is not DcsState.STALE:
+    when it is not. `settings` are the library settings (stage_scale_of)."""
+    if dcs_state(cfg, active_index, same_fit_ids, settings) is not DcsState.STALE:
         return None
     if active_index is not None and (cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)):
-        return stage_scale_reason(cfg, active_index)
+        return stage_scale_reason(cfg, active_index, settings)
     return STALE_RECORDING_BLOCKER
 
 
-def stage_scale_reason(cfg: DiamondTriangleOffsetConfig, active_index: CalibrationIndex) -> Optional[str]:
+def stage_scale_reason(cfg: DiamondTriangleOffsetConfig, active_index: CalibrationIndex,
+                       settings: Optional[Mapping] = None) -> Optional[str]:
     """Why `cfg`, measured against `active_index`'s fit, cannot convert moves with its stage
     scale; None when it can."""
     try:
-        expected = stage_scale_of(active_index)
+        expected = stage_scale_of(active_index, settings)
     except ValueError as error:
         return f"{STAGE_SCALE_UNUSABLE} ({error})"
     if not all(math.isclose(a, b, rel_tol=1e-9) for a, b in zip(cfg.stage_scale, expected)):

@@ -265,3 +265,40 @@ def test_stale_reason_names_an_unusable_calibration_scale():
 def test_no_stale_reason_when_valid():
     assert stale_reason(_dcs(), ACTIVE) is None
     assert stale_reason(None, ACTIVE) is None
+
+
+# The stage scale measured on the rig (library settings) replaces the calibration's.
+
+MEASURED = {"stage_axis_scale": [0.9853, 0.9986, 0.9873]}
+
+
+def test_the_measured_setting_replaces_the_calibration_scale():
+    assert stage_scale_of(ACTIVE, MEASURED) == (0.9853, 0.9986, 0.9873)
+
+
+def test_the_measured_setting_does_not_apply_to_a_legacy_calibration():
+    assert stage_scale_of(None, MEASURED) == (1.0, 1.0, 1.0)
+
+
+@pytest.mark.parametrize("bad", [[0.98, 1.0], [0.98, "x", 1.0], [0.98, 1.0, 1.5], 0.98, [0.98, math.nan, 1.0]])
+def test_a_bad_measured_setting_raises_naming_it(bad):
+    with pytest.raises(ValueError, match="stage_axis_scale"):
+        stage_scale_of(ACTIVE, {"stage_axis_scale": bad})
+
+
+def test_a_dcs_recording_the_measured_scale_is_valid_and_one_recording_the_calibration_scale_is_stale():
+    assert dcs_state(_dcs(scale=(0.9853, 0.9986, 0.9873)), ACTIVE, (), MEASURED) is DcsState.VALID
+    assert dcs_state(_dcs(), ACTIVE, (), MEASURED) is DcsState.STALE
+    assert stale_reason(_dcs(), ACTIVE, (), MEASURED) == STAGE_SCALE_RECORDING_BLOCKER
+
+
+def test_a_bad_measured_setting_holds_every_dcs_stale_with_its_reason():
+    reason = stale_reason(_dcs(), ACTIVE, (), {"stage_axis_scale": [2, 2, 2]})
+    assert reason.startswith(STAGE_SCALE_UNUSABLE) and "stage_axis_scale" in reason
+
+
+def test_a_per_axis_scale_moves_each_axis_by_its_own_factor():
+    dcs = _dcs(scale=(0.9853, 0.9986, 0.9873))
+    delta = dcs.motor_delta(Offset3DTuple(30.0, 30.0, 29.0))
+    flips = dcs.flips_motor_diamond
+    assert _close(delta, (flips[0] * 30.0 / 0.9853, flips[1] * 30.0 / 0.9986, flips[2] * 29.0 / 0.9873))

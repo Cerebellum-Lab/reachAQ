@@ -736,7 +736,7 @@ class MainWindow(QMainWindow):
             return
         try:
             # Checked before anything says it succeeded; recorded below with the calibration id.
-            stage_scale_of(app_model.active_calibration_index)
+            stage_scale_of(app_model.active_calibration_index, app_model.library_settings())
         except ValueError as error:
             self._post_api_event(ApiEventKind.calibrationDcsFailed, dict(reason="StageScale"))
             logger.error("Coordinate-system calibration failed: %s", error)
@@ -792,7 +792,7 @@ class MainWindow(QMainWindow):
             version=DiamondTriangleOffsetConfig.current_config_version,
             calibration_id=None if calibration_index is None else calibration_index.id,
             # DCS is in true mm, the motor in commanded mm: the calibration's measured stage scale converts.
-            stage_scale=Offset3DTuple(*stage_scale_of(calibration_index)),
+            stage_scale=Offset3DTuple(*stage_scale_of(calibration_index, app_model.library_settings())),
         )
         logger.success("Saving new config %s to %s", new_cfg, save_path.as_posix())
         new_cfg.to_file(save_path)

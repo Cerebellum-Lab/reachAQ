@@ -3221,9 +3221,10 @@ class AppModel(ObservableObject):
             algo = self._behavior.algorithm
             loaded = algo.loaded_diamond_triangle_config
             same_fit = self._same_fit_ids(loaded)
-            state = dcs_state(loaded, self._active_calibration_index, same_fit)
+            settings = self.library_settings()  # its stage_axis_scale, when measured on the rig
+            state = dcs_state(loaded, self._active_calibration_index, same_fit, settings)
             prev_reason = self._dcs_stale_reason
-            self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit)
+            self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit, settings)
             prev, self._dcs_state = self._dcs_state, state
             # Held off while stale, and with live 3D off: there are no 3D offsets to measure against.
             algo.set_dcs_suppressed(state is DcsState.STALE or not self.live_3d_enabled)
