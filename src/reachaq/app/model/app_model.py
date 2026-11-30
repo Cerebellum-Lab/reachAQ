@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import csv
 import ctypes
 import dataclasses
@@ -138,6 +139,8 @@ from reachaq.inference.multires_calibration.store import (
 from reachaq.core.configuration.camera_order import (
     CameraOrder,
     apply_camera_ids,
+    assign_camera_ids,
+    slot_label,
     camera_key,
     camera_order_position,
     legacy_nickname,
@@ -2992,8 +2995,8 @@ class AppModel(ObservableObject):
             seen_policy=self._read_seen_policy(),
             min_views=self._read_min_3d_cameras(),
             # The legacy or format-2 pair: the cameras in configuration slots Left and Right.
-            pair_queue_names=tuple(
-                camera.name for camera in (self._left_camera, self._right_camera) if camera is not None),
+            pair_queue_names=(() if self._left_camera is None or self._right_camera is None
+                              else (self._left_camera.name, self._right_camera.name)),
             # Per backend, then per model. The TensorFlow engine saturates
             # its likelihood at 1.0 while the PyTorch engine reports a real
             # distribution, so a single constant cannot gate both - and the
@@ -3034,7 +3037,7 @@ class AppModel(ObservableObject):
         since its pixels are not the frames' pixels. 2D pose keeps running either way.
         """
         try:
-            match = match_cameras(index.cameras, self._configured_serials(), self._configured_aliases())
+            match = match_cameras(index.cameras, self._configured_serials(), self._configured_slots())
             problems = []
             # The pair is the cameras in configuration slots Left and Right, whatever their ids.
             for role, camera in zip(_LIVE_PAIR, (self._left_camera, self._right_camera)):
@@ -3108,7 +3111,7 @@ class AppModel(ObservableObject):
         calibration has no file for is derived into the library's .derived cache.
         """
         try:
-            match = match_cameras(index.cameras, self._configured_serials(), self._configured_aliases())
+            match = match_cameras(index.cameras, self._configured_serials(), self._configured_slots())
             cap = self._read_live_3d_camera_cap()
             chosen, left_out = [], []
             ordered = [camera for camera in self._ordered_reach_cameras()
@@ -3159,6 +3162,18 @@ class AppModel(ObservableObject):
         self._camera_order = apply_camera_ids(configuration.cameras, configuration.camera_order)
         configuration._camera_map = {}
         warning = self._camera_order.warning()
+        if self._acquisition.started:
+            # The capture and inference processes hold the names they started with: a camera keeps
+            # its name until System Mode is Idle, so live 3D never binds a camera to another's slot.
+            kept = []
+            for conf in configuration.cameras:
+                current = self._camera_by_id.get(conf.id)
+                if current is not None and current.name != conf.name:
+                    kept.append(f"{current.name} (would be {conf.name})")
+                    conf.name = current.name
+            if kept:
+                warning = (f"{warning}; " if warning else "") + (
+                    "the new camera ids apply when System Mode is Idle: " + ", ".join(kept))
         if warning is not None:
             message = (f"{warning}. Cameras are numbered camera1..N left to right as seen from behind the"
                        " mount: check and confirm the order in Preferences → Cameras.")
@@ -3210,31 +3225,76 @@ class AppModel(ObservableObject):
     @_serialized_session_configuration
     def set_camera_order(self, left_to_right: Sequence[CameraId], nicknames: Mapping[CameraId, str]) -> None:
         """Confirm the cameras' order (configuration slots, leftmost first, every configured camera
-        once) and their nicknames, save the configuration and load it again so every camera takes
-        its new id. Refused while a session is not Ready."""
+        once) and their nicknames into the configuration file it was loaded from, then load it again
+        so every camera takes its new id. Refused while a session is not Ready, while the
+        acquisition runs, with runtime camera overrides, and after an incomplete load."""
         self._require_session_ready_for_configuration("Changing the camera order")
+        if self._acquisition.started:
+            # The running capture and inference processes know the cameras by their current ids.
+            raise RuntimeError("Set System Mode to Idle before changing the camera order")
         if self._loaded_configuration is None or self._loaded_configuration_path is None:
             raise RuntimeError("Cannot change the camera order before a system configuration is loaded")
+        if self._loaded_configuration_has_runtime_override:
+            raise RuntimeError("Cannot save the camera order: this run uses runtime camera source overrides")
+        if self._configuration_load_incomplete:
+            raise RuntimeError("Cannot save the camera order: the last configuration load did not complete")
         configured = {camera.camera_id for camera in self._cameras}
         if len(left_to_right) != len(set(left_to_right)) or set(left_to_right) != configured:
             raise ValueError("the camera order must list every configured camera once")
-        configuration = self._create_configuration()
+        # Only the order and the nicknames change: the operator's file is read back as it is, so
+        # no runtime state (a training plan's device settings, say) is written into it.
+        configuration = self.get_config_from_location(self._loaded_configuration_path)
+        self._ensure_optional_stim_camera(configuration)
+        previous_ids = {camera.camera_id: camera.name for camera in self._cameras}
+        was_confirmed = self.camera_order_confirmed
         for conf in configuration.cameras:
             nickname = str(nicknames.get(conf.id, conf.nickname) or "").strip()
             conf.nickname = nickname or legacy_nickname(conf)
         configuration.camera_order = order_keys(configuration.cameras, list(left_to_right))
+        new_ids = assign_camera_ids(configuration.cameras, configuration.camera_order).ids
         configuration.save_file(self._loaded_configuration_path, as_yaml=True)
+        self._remap_camera_settings({
+            # Settings written under the ids in force, or before ids under the slots' old labels.
+            (previous_ids[slot] if was_confirmed else slot_label(slot)): new_id
+            for slot, new_id in new_ids.items()})
         logger.notice("camera order confirmed, left to right: %s", ", ".join(
             f"{conf.nickname} ({key})" for key, conf in zip(
                 configuration.camera_order,
                 sorted(configuration.cameras, key=lambda c: list(left_to_right).index(c.id)))))
         self.load_configuration(self._loaded_configuration_path)
 
-    def _configured_aliases(self) -> Dict[str, str]:
-        """Each configured camera's id -> the label its slot had before ids (left, right, camera4;
-        the stimulation camera's nickname): what a calibration without serials named it."""
-        return {camera.name: (camera.nickname if camera.camera_id == CameraId.Camera3 else str(camera.camera_id))
-                for camera in self._cameras}
+    def _remap_camera_settings(self, renamed: Mapping[str, str]) -> None:
+        """Re-key the library settings that name cameras (liveSeen camera:<name>, and the
+        per_camera entries of checks.reference_image and checks.pose_consistency) from the names
+        they were written under to the cameras' new ids, so no setting follows the wrong camera."""
+        renamed = {old: new for old, new in renamed.items() if old != new}
+        if not renamed:
+            return
+        settings = read_settings(self.calibration_library_root)
+        changes = {}
+        seen = settings.get(_LIVE_SEEN_SETTING)
+        if isinstance(seen, str) and seen.startswith("camera:") and seen[len("camera:"):].strip() in renamed:
+            changes[_LIVE_SEEN_SETTING] = "camera:" + renamed[seen[len("camera:"):].strip()]
+        checks = settings.get("checks")
+        if isinstance(checks, dict):
+            checks = copy.deepcopy(checks)
+            touched = False
+            for check in ("reference_image", "pose_consistency"):
+                per_camera = (checks.get(check) or {}).get("per_camera") if isinstance(checks.get(check), dict) else None
+                if isinstance(per_camera, dict) and any(key in renamed for key in per_camera):
+                    checks[check]["per_camera"] = {renamed.get(key, key): value for key, value in per_camera.items()}
+                    touched = True
+            if touched:
+                changes["checks"] = checks
+        if changes:
+            update_settings(self.calibration_library_root, **changes)
+            logger.notice("camera settings re-keyed to the new camera ids: %s", ", ".join(
+                f"{old} -> {new}" for old, new in renamed.items()))
+
+    def _configured_slots(self) -> Dict[str, int]:
+        """Each configured camera's id -> its configuration slot: how a calibration without serials
+        is matched (match_cameras)."""
+        return {camera.name: int(camera.camera_id) for camera in self._cameras}
 
     def _configured_serials(self) -> Dict[str, Optional[str]]:
         """Each configured camera's name -> its serial (camera_serial), in camera order."""
@@ -3257,7 +3317,7 @@ class AppModel(ObservableObject):
         cameras = self._calibration_cameras()
         if cameras is None:
             return CameraMatch(reasons={name: NO_ACTIVE_CALIBRATION for name in configured})
-        return match_cameras(cameras, configured, self._configured_aliases())
+        return match_cameras(cameras, configured, self._configured_slots())
 
     @property
     def calibrated_cameras(self) -> Dict[str, str]:
@@ -3283,7 +3343,7 @@ class AppModel(ObservableObject):
         cameras = self._calibration_cameras()
         if cameras is None:
             return SetupDifference([], [], [], [])
-        match = match_cameras(cameras, self._configured_serials(), self._configured_aliases())
+        match = match_cameras(cameras, self._configured_serials(), self._configured_slots())
         # The independent stimCam is never 3D-posed, so a calibration without it is no difference.
         never_posed = {camera.name for camera in self._cameras if self._is_independent_stim_camera(camera)}
         swapped = [name for name in selected if name in match.swapped]
@@ -3521,7 +3581,7 @@ class AppModel(ObservableObject):
                 relative = None
         cameras = self._calibration_cameras()
         difference = None if cameras is None else self.camera_setup_difference(self._recording_camera_names())
-        match = None if cameras is None else match_cameras(cameras, self._configured_serials(), self._configured_aliases())
+        match = None if cameras is None else match_cameras(cameras, self._configured_serials(), self._configured_slots())
         # A calibration that did not load matches no recording, though its index names cameras.
         unreadable = self._calibration_unreadable is not None
         record = {
@@ -10757,6 +10817,15 @@ class AppModel(ObservableObject):
 
         for camera, camera_config in reach_camera_configs:
             camera.load_configuration(camera_config)
+        # A renamed camera's subsystem is known by its new id only.
+        current_ids = {SubsystemId.camera(camera.name) for camera in self._cameras}
+        for subsystem_id in list(self._acquisition.subsystems.statuses):
+            if subsystem_id.startswith("camera.") and subsystem_id not in current_ids:
+                self._acquisition.subsystems.discard(subsystem_id)
+        for camera in self._cameras:
+            self._acquisition.subsystems.ensure(
+                SubsystemId.camera(camera.name), state=SubsystemState.DISABLED, reason="camera disabled")
+        for camera, camera_config in reach_camera_configs:
             log_hardware_initialization(
                 logger,
                 "CONFIGURED | camera | name=%s enabled=%s primary=%s source=%s shape=%s fps=%s",

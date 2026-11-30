@@ -55,6 +55,15 @@ def camera_key(conf: CameraConfiguration) -> str:
     return camera_serial_of(conf) or f"slot{int(conf.id)}"
 
 
+def slot_label(slot) -> str:
+    """The name a configuration slot's camera had before ids: left, right, stimCam, camera4..6.
+
+    What a calibration made before ids, which may have no serials, calls that camera.
+    """
+    slot = CameraId(int(slot))
+    return "stimCam" if slot == STIM_SLOT else str(slot)
+
+
 def legacy_nickname(conf: CameraConfiguration) -> str:
     """The label a camera had before ids: its slot's name, or the stimulation camera's configured one."""
     if conf.id == STIM_SLOT and conf.name and not is_camera_id_name(conf.name):
