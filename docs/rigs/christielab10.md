@@ -131,7 +131,8 @@ Deploy steps:
 4. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.9853, 0.9986, 0.9873]`.
 
 The app reads `stage_axis_scale` when it loads the calibration, so restart it after an
-edit. A changed value makes the DCS out of date until it is redone.
+edit, before redoing DCS: a DCS measured before the restart records the old value and goes
+out of date at once. A changed value makes the DCS out of date until it is redone.
 
 Animal pellet positions saved in DCS are not migrated, and neither are the animal's
 shift y-limits (`target_y_limit`). After the redo each one on x or z lands about 1.5 % of its
