@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import List, Dict, Optional, Union, ClassVar, TextIO, Type, Any
+from typing import List, Dict, Optional, Tuple, Union, ClassVar, TextIO, Type, Any
 from typing_extensions import Self
 import yaml
 
@@ -39,9 +39,15 @@ class SystemConfiguration:
 
     DEFAULT_PATH: ClassVar[Path] = DEFAULT_CONFIG_DIR.joinpath(f"{DEFAULT_NAME}.yaml")  # caller/user must expanduser() on it
 
-    version: int = 59
+    version: int = 60
+    # Versions load_yaml still reads; their missing fields take their defaults. 59 has no
+    # camera_order or camera nicknames.
+    READABLE_VERSIONS: ClassVar[Tuple[int, ...]] = (59, 60)
 
     cameras: List[CameraConfiguration] = field(default_factory=list)
+    # The cameras left to right as seen from behind the mount (camera_order.camera_key: serial,
+    # or slot<n>), confirmed by the operator; camera<i> is the i-th. Empty: not confirmed yet.
+    camera_order: List[str] = field(default_factory=list)
     hardware: HardwareConfiguration = field(default_factory=HardwareConfiguration)
     inference: InferenceConfiguration = field(default_factory=InferenceConfiguration)
     laser: LaserSystemConfiguration = field(default_factory=LaserSystemConfiguration)
@@ -61,12 +67,15 @@ class SystemConfiguration:
         raw_content: Dict[str, Any] = yaml.load(data, GenericSafeLoader)
         data.seek(0)
         version = raw_content.get("version", 0)
-        if version != SystemConfiguration.version:
+        if version not in SystemConfiguration.READABLE_VERSIONS:
             raise ValueError(
                 f"Unsupported system configuration version {version}; "
                 f"reachAQ requires version {SystemConfiguration.version}"
             )
-        return yaml.load(data, SystemConfigurationLoader)
+        loaded = yaml.load(data, SystemConfigurationLoader)
+        # An older version is read as the current one; saving writes the current version.
+        loaded.version = SystemConfiguration.version
+        return loaded
 
     @classmethod
     def load_yaml_file(cls: Type[Self], path: Union[Path, str], *, save_backup: bool = False) -> Self:

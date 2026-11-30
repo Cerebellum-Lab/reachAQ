@@ -1026,11 +1026,13 @@ def process_raw_data(
     *,
     frame_rate: int,
     preset: Optional["LoadedPreset"] = None,
+    pair_names: Tuple[str, str] = ("left", "right"),
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:  # df_LR, df_3D
     """The 2D tracking of the session's videos, and its 3D in the calibration's frame.
 
     `preset` is the session's preset of a format-2 calibration in calib_src_dir; None for a
-    legacy calibration, which is read from calib_src_dir as it always was.
+    legacy calibration, which is read from calib_src_dir as it always was. `pair_names` are the
+    recorded names of the pair's left and right cameras (intersession_process.session_pair_names).
     """
     p_thresh = 0.9  # confidence threshold for DLC raw output
     min_cluster = 10  # maximum allowed interpolation
@@ -1040,10 +1042,10 @@ def process_raw_data(
     videoList = glob.glob(mp4_list)
 
     # Extract relevant video paths in order
-    videoOrder = ['left', 'right']
+    videoOrder = list(pair_names)
     # NB: this so set "left" as the primary camera, given that's the assumption used here.
 
-    video_paths = [video for key in videoOrder for video in videoList if key in video]
+    video_paths = [video for key in videoOrder for video in videoList if Path(video).stem.endswith(key)]
     if len(video_paths) != 2:
         raise RuntimeError(f"Missed at least 1 video: found: {video_paths}")
     # could use: project.get_video_path()

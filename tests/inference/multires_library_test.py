@@ -659,7 +659,7 @@ def test_an_imported_legacy_entry_is_read_as_legacy_offline(tmp_path, monkeypatc
     folder = library_root(config) / legacy_id
     seen = {}
 
-    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None):
+    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None, pair_names=("left", "right")):
         seen.update(calib_src_dir=calib_src_dir, preset=preset)
         raise _Stop
 
@@ -676,7 +676,7 @@ def test_an_imported_legacy_entry_is_read_as_legacy_offline(tmp_path, monkeypatc
 def _preset_seen(tmp_path, monkeypatch, folder: Path, **calibration3d):
     seen = {}
 
-    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None):
+    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None, pair_names=("left", "right")):
         seen["preset"] = preset
         raise _Stop
 

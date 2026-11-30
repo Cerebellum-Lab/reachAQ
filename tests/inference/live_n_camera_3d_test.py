@@ -174,7 +174,7 @@ def test_no_queue_names_no_n_camera_3d(rig):
     assert response.locations_3d == {}
 
 
-def test_the_pair_path_refuses_a_queue_whose_first_two_are_not_its_pair(tmp_path):
+def test_the_pair_path_binds_its_pair_by_name_wherever_the_queue_has_it(tmp_path):
     two = synthetic_rig(noise_px=0.0)
     folder = tmp_path / DEFAULT_3D_CALIB_DIR_NAME
     report = QualityReport(created="2026-10-20T12:00:00-06:00", verdict="pass", metrics=[], thresholds={}, notes=[])
@@ -186,12 +186,22 @@ def test_the_pair_path_refuses_a_queue_whose_first_two_are_not_its_pair(tmp_path
     pair.initialize(_MODEL_PARTS)
     X = _points_in_view(two, len(_MODEL_PARTS), ("left", "right"))
     pixels = _pixels(two.truth, X, ("left", "right"))
+    straight = pair.process_frames(*_frames(pixels, ("left", "right")), pairs_3d_offsets=(),
+                                   camera_names=("left", "right"))
+    assert len(straight.locations_3d) == len(pair._measure_offset_parts)
     swapped = pair.process_frames(*_frames(pixels, ("right", "left")), pairs_3d_offsets=(),
                                   camera_names=("right", "left"))
-    assert swapped.locations_3d == {}
-    right = pair.process_frames(*_frames(pixels, ("left", "right")), pairs_3d_offsets=(),
-                                camera_names=("left", "right"))
-    assert len(right.locations_3d) == len(pair._measure_offset_parts)
+    assert swapped.locations_3d == straight.locations_3d
+    # The pair named by its slots' ids, as the app gives it, with another camera first in the queue.
+    by_id = PoseAlgorithm(stereo_params=preset.stereo_params, frame_transform=preset.frame_transform,
+                          cam_names=["left", "right"], cam_offsets=dict(_OFFSETS),
+                          pair_queue_names=("camera3", "camera4"))
+    by_id.initialize(_MODEL_PARTS)
+    queue = ("camera2", "camera3", "camera4")
+    frames = _frames({"camera2": pixels["left"], "camera3": pixels["left"], "camera4": pixels["right"]}, queue)
+    assert by_id.process_frames(*frames, pairs_3d_offsets=(), camera_names=queue).locations_3d == straight.locations_3d
+    missing = by_id.process_frames(*frames[:2], pairs_3d_offsets=(), camera_names=queue[:2])
+    assert missing.locations_3d == {}
 
 
 # --- the seen policy -----------------------------------------------------------------------

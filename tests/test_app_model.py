@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 
 from reachaq.core import (
+    CameraId,
     EventManager,
     NidaqSignalChannelConfiguration,
     NidaqSignalStreamConfiguration,
@@ -1639,7 +1640,7 @@ def test_final_metadata_uses_canonical_boundary_not_stale_project_timestamp(
 
     serialized_json = output.with_suffix(".json").read_text()
     saved = json.loads(serialized_json)
-    assert saved["metadataSchemaVersion"] == 3
+    assert saved["metadataSchemaVersion"] == 4
     assert saved["scope"] == "session"
     assert saved["recording"]["firstPelletDeliveryOffsetSeconds"] is None
     assert saved["recording"]["firstPelletPresentationOffsetSeconds"] is None
@@ -2532,8 +2533,12 @@ def test_live_inference_is_started_with_the_live_queue_cameras_in_queue_order(ap
     and differs from the queue's right, left.
     """
     assert app_model.load_configuration() is True
-    cameras = {camera.name: camera for camera in app_model.reach_cameras}
-    left, right, stim = cameras["left"], cameras["right"], cameras["stimCam"]
+    # Cameras are named by their ids (here, with no confirmed order, in slot order); the slots
+    # say which is which.
+    cameras = {camera.camera_id: camera for camera in app_model.reach_cameras}
+    left, right, stim = cameras[CameraId.Left], cameras[CameraId.Right], cameras[CameraId.Camera3]
+    assert (left.name, right.name, stim.name) == ("camera1", "camera2", "camera3")
+    assert (left.nickname, right.nickname, stim.nickname) == ("left", "right", "stimCam")
     for camera in (left, right, stim):
         camera.is_enabled = True
         camera.is_recording_enabled = True
@@ -2541,7 +2546,7 @@ def test_live_inference_is_started_with_the_live_queue_cameras_in_queue_order(ap
     right._configured_is_primary = True
     app_model._ensure_reach_primary_camera()
     app_model.project = app_model.make_project_info()
-    assert app_model.project.camera_names == ("left", "right", "stimCam")
+    assert app_model.project.camera_names == ("camera1", "camera2", "camera3")
 
     started = []
 
@@ -2563,4 +2568,4 @@ def test_live_inference_is_started_with_the_live_queue_cameras_in_queue_order(ap
     finally:
         app_model._inference = previous_inference
 
-    assert started == [("right", "left")]
+    assert started == [("camera2", "camera1")]

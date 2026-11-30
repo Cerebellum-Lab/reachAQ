@@ -147,7 +147,7 @@ def _capture_process_raw_data(monkeypatch) -> dict:
     """Stand in for process_raw_data: record its calibration arguments, then stop the run."""
     seen = {}
 
-    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None):
+    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None, pair_names=("left", "right")):
         seen.update(calib_src_dir=calib_src_dir, preset=preset)
         raise _Stop
 

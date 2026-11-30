@@ -267,6 +267,7 @@ class PoseAlgorithm:
         live_cameras: Tuple[LiveCamera, ...] = (),
         seen_policy: str = DEFAULT_SEEN_POLICY,
         min_views: int = MIN_VIEWS,
+        pair_queue_names: Tuple[str, ...] = (),
     ):
         """`live_cameras` (2 or more) with `frame_transform` (diag(signs)) select the N-camera
         live 3D of a format-3 calibration (see _compute_3d_locations): raw 3D and `cam_offsets`
@@ -277,6 +278,9 @@ class PoseAlgorithm:
         if self._live_cameras and (len(self._live_cameras) < MIN_VIEWS or frame_transform is None):
             raise ValueError("N-camera live 3D needs 2 or more cameras and a frame transform")
         self._seen_policy = seen_policy
+        # The live-queue names of the legacy or format-2 pair's left and right cameras (configuration
+        # slots Left and Right); () reads them from the calibration's pair names (left, right).
+        self._pair_queue_names = tuple(pair_queue_names)
         # The views an N-camera live 3D point needs (min3dCameras).
         self._min_views = max(MIN_VIEWS, int(min_views))
         self._warned_binding: set = set()
@@ -704,12 +708,15 @@ class PoseAlgorithm:
         """
         if self._live_cameras:
             return self._live_cameras_3d(per_cam_detection, camera_names)
-        if (self._stereo_params is not None and camera_names and self._cam_names
-                and tuple(camera_names[:2]) != tuple(_pair_role(name) for name in self._cam_names[:2])):
-            self._warn_once(
-                "pair", "no live 3D: the live queue's first two cameras are %s, but the calibration's pair is %s",
-                list(camera_names[:2]), list(self._cam_names[:2]))
-            return {}, {}
+        if self._stereo_params is not None and camera_names and self._cam_names:
+            pair = self._pair_queue_names or tuple(_pair_role(name) for name in self._cam_names[:2])
+            if not all(name in camera_names[:len(per_cam_detection)] for name in pair):
+                self._warn_once(
+                    "pair", "no live 3D: the calibration's pair %s is not in the live queue %s",
+                    list(pair), list(camera_names))
+                return {}, {}
+            # The pair first, in its own order, wherever the queue has it.
+            per_cam_detection = [per_cam_detection[list(camera_names).index(name)] for name in pair]
         if len(per_cam_detection) < 2 or self._live_3d_reason() is not None:
             return self._reference_3d_locations(per_cam_detection)
         selected, confident_mask = self._select_most_likely_2d(

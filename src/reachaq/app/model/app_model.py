@@ -133,6 +133,16 @@ from reachaq.inference.multires_calibration.store import (
     load_index,
     load_preset,
     load_preset_set,
+    load_sensor_fit,
+)
+from reachaq.core.configuration.camera_order import (
+    CameraOrder,
+    apply_camera_ids,
+    camera_key,
+    camera_order_position,
+    legacy_nickname,
+    order_keys,
+    suggest_left_to_right,
 )
 from reachaq.inference.multires_calibration.products import motor_to_inference_signs
 from reachaq.inference.analysis.offline_3d import load_anipose_toml
@@ -576,7 +586,9 @@ def _metadata_without_nonfinite_numbers(value):
 
 
 #: Schema 3 (2026-11-20) adds the calibration's cameras and identity by serial; readers keep 2.
-METADATA_SCHEMA_VERSION = 3
+# 4: cameras are camera1..N left to right (camera_order), each with its nickname, slot and role,
+# and hardware.configured.cameraOrder records the order and whether the operator confirmed it.
+METADATA_SCHEMA_VERSION = 4
 
 
 def _local_naive(when: datetime) -> datetime:
@@ -1242,6 +1254,9 @@ class AppModel(ObservableObject):
         # For the session metadata: the preset live 3D loaded (format 2 only), and
         # why live 3D is off when it is, as the operator was told.
         self._active_calibration_preset: Optional[PresetGeometry] = None
+        # The camera order the last configuration load applied (camera_order.apply_camera_ids).
+        self._camera_order: Optional[CameraOrder] = None
+        self._camera_order_keys: List[str] = []
         # The library's settings.yaml as the last calibration load read it (live3dCameras, liveSeen).
         self._live_settings: dict = {}
         self._live_3d_disabled_reason: Optional[str] = None
@@ -1566,12 +1581,14 @@ class AppModel(ObservableObject):
         """Add the standard third camera without enabling or probing it."""
         configured_stim_camera = configuration.get_camera(CameraId.Camera3)
         if configured_stim_camera is not None:
-            configured_stim_camera.name = "stimCam"
+            # Its id comes from the camera order; "stimCam" is only its default nickname.
+            configured_stim_camera.nickname = configured_stim_camera.nickname or "stimCam"
             return
         configuration.cameras.append(
             CameraConfiguration(
                 id=CameraId.Camera3,
                 name="stimCam",
+                nickname="stimCam",
                 is_enabled=False,
                 is_record_enabled=False,
                 record_prebuffer_duration=0,
@@ -2974,6 +2991,9 @@ class AppModel(ObservableObject):
             live_cameras=live_cameras,
             seen_policy=self._read_seen_policy(),
             min_views=self._read_min_3d_cameras(),
+            # The legacy or format-2 pair: the cameras in configuration slots Left and Right.
+            pair_queue_names=tuple(
+                camera.name for camera in (self._left_camera, self._right_camera) if camera is not None),
             # Per backend, then per model. The TensorFlow engine saturates
             # its likelihood at 1.0 while the PyTorch engine reports a real
             # distribution, so a single constant cannot gate both - and the
@@ -3014,11 +3034,13 @@ class AppModel(ObservableObject):
         since its pixels are not the frames' pixels. 2D pose keeps running either way.
         """
         try:
-            match = match_cameras(index.cameras, self._configured_serials())
+            match = match_cameras(index.cameras, self._configured_serials(), self._configured_aliases())
             problems = []
-            for name in _LIVE_PAIR:
+            # The pair is the cameras in configuration slots Left and Right, whatever their ids.
+            for role, camera in zip(_LIVE_PAIR, (self._left_camera, self._right_camera)):
+                name = role if camera is None else camera.name
                 calibrated_as = match.calibrated.get(name)
-                if calibrated_as == name:
+                if calibrated_as == role:
                     continue
                 problems.append(
                     f"{name}: {match.reasons.get(name, NOT_IN_CALIBRATION)}" if calibrated_as is None
@@ -3086,7 +3108,7 @@ class AppModel(ObservableObject):
         calibration has no file for is derived into the library's .derived cache.
         """
         try:
-            match = match_cameras(index.cameras, self._configured_serials())
+            match = match_cameras(index.cameras, self._configured_serials(), self._configured_aliases())
             cap = self._read_live_3d_camera_cap()
             chosen, left_out = [], []
             ordered = [camera for camera in self._ordered_reach_cameras()
@@ -3128,6 +3150,92 @@ class AppModel(ObservableObject):
             self._calibration_problem(str(err), report=report)
             return None, str(err)
 
+    # --- the camera order: ids camera1..N, left to right from behind the mount -----------------
+
+    def _apply_camera_order(self, configuration: SystemConfiguration) -> None:
+        """Name the configuration's cameras by their ids, and warn (never block) when the
+        operator has not confirmed the order or the cameras changed since."""
+        self._camera_order_keys = list(configuration.camera_order)
+        self._camera_order = apply_camera_ids(configuration.cameras, configuration.camera_order)
+        configuration._camera_map = {}
+        warning = self._camera_order.warning()
+        if warning is not None:
+            message = (f"{warning}. Cameras are numbered camera1..N left to right as seen from behind the"
+                       " mount: check and confirm the order in Preferences → Cameras.")
+            logger.warning("camera order: %s", message)
+            self.on_error("Camera order", message)
+
+    @property
+    def camera_order_confirmed(self) -> bool:
+        return self._camera_order is not None and self._camera_order.confirmed
+
+    @property
+    def camera_order_warning(self) -> Optional[str]:
+        return None if self._camera_order is None else self._camera_order.warning()
+
+    def ordered_cameras(self) -> Tuple[VideoCaptureModel, ...]:
+        """Every configured camera, camera1 first."""
+        return tuple(sorted(self._cameras, key=lambda c: camera_order_position(c.name)))
+
+    def _camera_order_metadata(self) -> Dict[str, Any]:
+        cameras = self.ordered_cameras()
+        return {
+            "confirmed": self.camera_order_confirmed,
+            "leftToRight": [camera.name for camera in cameras],
+            "keys": [camera_key(camera.active_config) for camera in cameras],
+        }
+
+    def suggest_camera_order(self) -> Tuple[List[VideoCaptureModel], List[VideoCaptureModel]]:
+        """(the calibrated cameras left to right as the active calibration's fit places them,
+        the cameras it cannot place, in their current order).
+
+        A suggestion for the operator to confirm: it assumes the cameras are mounted image-upright.
+        """
+        folder, index = self._active_calibration_dir, self._active_calibration_index
+        cameras = list(self.ordered_cameras())
+        if folder is None or index is None:
+            return [], cameras
+        try:
+            fit = load_sensor_fit(folder)
+        except Exception as err:
+            logger.warning("no camera order suggestion from %s: %s", folder, err)
+            return [], cameras
+        match = self._camera_match()
+        by_calibration = {cal: camera for camera in cameras for name, cal in match.calibrated.items()
+                          if name == camera.name}
+        poses = {cal: (m.rvec, m.tvec) for cal, m in fit.cameras.items() if cal in by_calibration}
+        placed = [by_calibration[cal] for cal in suggest_left_to_right(poses)]
+        return placed, [camera for camera in cameras if camera not in placed]
+
+    @_serialized_session_configuration
+    def set_camera_order(self, left_to_right: Sequence[CameraId], nicknames: Mapping[CameraId, str]) -> None:
+        """Confirm the cameras' order (configuration slots, leftmost first, every configured camera
+        once) and their nicknames, save the configuration and load it again so every camera takes
+        its new id. Refused while a session is not Ready."""
+        self._require_session_ready_for_configuration("Changing the camera order")
+        if self._loaded_configuration is None or self._loaded_configuration_path is None:
+            raise RuntimeError("Cannot change the camera order before a system configuration is loaded")
+        configured = {camera.camera_id for camera in self._cameras}
+        if len(left_to_right) != len(set(left_to_right)) or set(left_to_right) != configured:
+            raise ValueError("the camera order must list every configured camera once")
+        configuration = self._create_configuration()
+        for conf in configuration.cameras:
+            nickname = str(nicknames.get(conf.id, conf.nickname) or "").strip()
+            conf.nickname = nickname or legacy_nickname(conf)
+        configuration.camera_order = order_keys(configuration.cameras, list(left_to_right))
+        configuration.save_file(self._loaded_configuration_path, as_yaml=True)
+        logger.notice("camera order confirmed, left to right: %s", ", ".join(
+            f"{conf.nickname} ({key})" for key, conf in zip(
+                configuration.camera_order,
+                sorted(configuration.cameras, key=lambda c: list(left_to_right).index(c.id)))))
+        self.load_configuration(self._loaded_configuration_path)
+
+    def _configured_aliases(self) -> Dict[str, str]:
+        """Each configured camera's id -> the label its slot had before ids (left, right, camera4;
+        the stimulation camera's nickname): what a calibration without serials named it."""
+        return {camera.name: (camera.nickname if camera.camera_id == CameraId.Camera3 else str(camera.camera_id))
+                for camera in self._cameras}
+
     def _configured_serials(self) -> Dict[str, Optional[str]]:
         """Each configured camera's name -> its serial (camera_serial), in camera order."""
         return {camera.name: camera_serial(camera.active_config) for camera in self._cameras}
@@ -3149,7 +3257,7 @@ class AppModel(ObservableObject):
         cameras = self._calibration_cameras()
         if cameras is None:
             return CameraMatch(reasons={name: NO_ACTIVE_CALIBRATION for name in configured})
-        return match_cameras(cameras, configured)
+        return match_cameras(cameras, configured, self._configured_aliases())
 
     @property
     def calibrated_cameras(self) -> Dict[str, str]:
@@ -3175,7 +3283,7 @@ class AppModel(ObservableObject):
         cameras = self._calibration_cameras()
         if cameras is None:
             return SetupDifference([], [], [], [])
-        match = match_cameras(cameras, self._configured_serials())
+        match = match_cameras(cameras, self._configured_serials(), self._configured_aliases())
         # The independent stimCam is never 3D-posed, so a calibration without it is no difference.
         never_posed = {camera.name for camera in self._cameras if self._is_independent_stim_camera(camera)}
         swapped = [name for name in selected if name in match.swapped]
@@ -3413,7 +3521,7 @@ class AppModel(ObservableObject):
                 relative = None
         cameras = self._calibration_cameras()
         difference = None if cameras is None else self.camera_setup_difference(self._recording_camera_names())
-        match = None if cameras is None else match_cameras(cameras, self._configured_serials())
+        match = None if cameras is None else match_cameras(cameras, self._configured_serials(), self._configured_aliases())
         # A calibration that did not load matches no recording, though its index names cameras.
         unreadable = self._calibration_unreadable is not None
         record = {
@@ -10592,6 +10700,8 @@ class AppModel(ObservableObject):
             logger.notice("Using random camera override for this run")
             self._apply_random_camera_override(configuration)
         self._ensure_optional_stim_camera(configuration)
+        # Every camera is named by its id, camera1..N left to right; the old labels become nicknames.
+        self._apply_camera_order(configuration)
 
         # The NI-DAQ plan first, before anything is applied. Built after the
         # lasers, as it was, a refused line - a duplicate pin, a PFI pin, a
@@ -12988,6 +13098,7 @@ class AppModel(ObservableObject):
             else self._nidaq_signal_monitor.save_configuration()
         )
         configuration = SystemConfiguration(cameras=cameras,
+                                            camera_order=list(self._camera_order_keys),
                                             hardware=hardware_configuration,
                                             inference=inference_configuration,
                                             laser=self._laser.save_configuration(),
@@ -13077,6 +13188,9 @@ class AppModel(ObservableObject):
             "cameraId": None if camera.camera_id is None else int(camera.camera_id),
             "inCalibration": camera.name in calibrated,
             "uncalibratedReason": None if camera.name in calibrated else reasons.get(camera.name),
+            # Display only; the camera is its id (the key) and its serial.
+            "nickname": camera.nickname,
+            "role": "stimulation" if camera.camera_id == CameraId.Camera3 else "reach",
         }
 
     def _save_metadata(
@@ -13155,6 +13269,8 @@ class AppModel(ObservableObject):
                 }
                 for camera in self._cameras
             },
+            # Left to right as seen from behind the mount, and whether the operator confirmed it.
+            "cameraOrder": self._camera_order_metadata(),
             # Beside the cameras, not in them: the calibration is the stereo pair's.
             "calibration3d": self._calibration3d_metadata(),
         }

@@ -23,6 +23,7 @@ from reachaq.core import clear_queue, FixedArrayQueue, FixedArrayMultiQueue, Obs
     CameraConfiguration, CameraId, NotificationCenter, TriggerNotification, Notification, get_verbose_logger, \
     get_perf_now
 from reachaq.core.multiproc import get_mp_ctx
+from reachaq.core.configuration.camera_order import is_camera_id_name, legacy_nickname
 from reachaq.core.logging import log_hardware_initialization
 from reachaq.core.project import ProjectInfo, ProjectDependentProtocol
 from reachaq.video import VideoCapture, VideoRecordProperties, VideoRecordMode, VideoManager, \
@@ -180,6 +181,7 @@ class VideoCaptureModel(ObservableObject, ProjectDependentProtocol):
         self._id = cam_id
 
         self._name = name
+        self._nickname = ""
         self._preferences = preferences
         self._camera_index = camera_index
         self._synced_cam_recording = synced_cam_recording
@@ -290,6 +292,17 @@ class VideoCaptureModel(ObservableObject, ProjectDependentProtocol):
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def nickname(self) -> str:
+        """Free text for display only (CameraConfiguration.nickname)."""
+        return self._nickname or self._name
+
+    @property
+    def display_name(self) -> str:
+        """"camera2 · camera4": the id, then the nickname when it says something else."""
+        nickname = self.nickname
+        return self._name if nickname == self._name else f"{self._name} · {nickname}"
 
     @property
     def camera_list(self) -> List[CaptureCameraAttrs]:
@@ -700,7 +713,10 @@ class VideoCaptureModel(ObservableObject, ProjectDependentProtocol):
         runtime_mode: bool = False,
     ):
         self._id = conf.id
-        self._name = conf.name if conf.id == CameraId.Camera3 and conf.name else str(conf.id)
+        # The camera's id (camera1..N), set by the configuration load (camera_order.apply_camera_ids).
+        # A configuration that has none yet keeps the name its slot gave it.
+        self._name = conf.name if is_camera_id_name(conf.name) else legacy_nickname(conf)
+        self._nickname = conf.nickname or legacy_nickname(conf)
         if not runtime_mode:
             self._operator_conf = copy.deepcopy(conf)
         self._runtime_stim_mode_active = bool(runtime_mode)
@@ -849,7 +865,7 @@ class VideoCaptureModel(ObservableObject, ProjectDependentProtocol):
 
         conf = self._cur_conf
 
-        return CameraConfiguration(id=self._id, name=self._name, is_enabled=self._is_enabled,
+        return CameraConfiguration(id=self._id, name=self._name, nickname=self.nickname, is_enabled=self._is_enabled,
                                    is_record_enabled=self._is_recording_enabled,
                                    record_mode=self._record_mode.value,
                                    is_still_image_capture_enabled=self._is_still_capture_enabled,

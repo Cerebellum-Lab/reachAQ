@@ -51,6 +51,23 @@ _CALIB_DIR_HINT = "pass --calib-dir to choose the calibration folder"
 # about whether the calibration fits the session, so offline 3D does not refuse it.
 LIVE_3D_OFF = "live 3D is off"
 _LIVE_PAIR = ("left", "right")
+
+
+def session_pair_names(metadata: dict) -> Tuple[str, str]:
+    """The recorded names of a legacy or format-2 calibration's pair: the cameras the session
+    configured in slots Left (0) and Right (1). Their names were left and right before cameras
+    were numbered camera1..N; since, they are whatever ids those cameras had."""
+    cameras = ((metadata.get("configuration") or {}).get("cameras")) or []
+    by_slot = {}
+    for camera in cameras:
+        if isinstance(camera, dict) and camera.get("name"):
+            try:
+                by_slot.setdefault(int(camera.get("id")), str(camera["name"]))
+            except (TypeError, ValueError):
+                continue
+    if 0 in by_slot and 1 in by_slot:
+        return by_slot[0], by_slot[1]
+    return _LIVE_PAIR
 # Where offline 3D derives the TOMLs of a calibration outside the library (--calib-dir), in
 # the session folder: never in the operator's library.
 OFFLINE_DERIVED_DIR = ".offline3d_derived"
@@ -267,7 +284,7 @@ def _refuse_uncalibrated_pair(metadata: dict, folder: Path, project: ProjectInfo
         return
     problems = [
         f"{name}: {cameras[name].get('uncalibratedReason') or 'not in the calibration'}"
-        for name in _LIVE_PAIR
+        for name in session_pair_names(metadata)
         if isinstance(cameras.get(name), dict) and cameras[name].get("inCalibration") is False
     ]
     if problems:
@@ -285,10 +302,11 @@ def _recorded_pair_geometry(metadata: dict, project: ProjectInfo) -> Optional[Pr
     """
     cameras = ((metadata.get("configuration") or {}).get("cameras")) or []
     params = {c.get("name"): c.get("params") or {} for c in cameras if isinstance(c, dict)}
-    if not all(name in params for name in _LIVE_PAIR):
+    pair = session_pair_names(metadata)
+    if not all(name in params for name in pair):
         return None
     try:
-        geometries = {recorded_geometry(params[name]) for name in _LIVE_PAIR}
+        geometries = {recorded_geometry(params[name]) for name in pair}
     except ValueError as error:
         raise CalibrationGeometryError(
             f"session {project.short_id} was recorded with live 3D off and names no preset, and the recorded"
@@ -436,9 +454,10 @@ def intersession_process(
                 location, vid_tag, dlc_seg, calib_src_dir.as_posix(), center_method,
                 frame_rate=frame_rate,
                 preset=preset,
+                pair_names=session_pair_names(_session_metadata(project)),
             )
-            # The pair path reads the videos named left and right, in that order.
-            df_lr = dict(zip(_LIVE_PAIR, df_pair))
+            # The pair path reads the pair's videos, left first.
+            df_lr = dict(zip(session_pair_names(_session_metadata(project)), df_pair))
     except Exception as error:
         # The left-right step failed or was refused (no left-right pair, a swapped left, ...):
         # offline 3D from the cameras that do match still runs, then the failure stands.

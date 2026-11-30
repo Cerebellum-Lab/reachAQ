@@ -1183,7 +1183,8 @@ class MainWindow(QMainWindow):
             index = load_index(library.entry_path(root, calibration_id))
         except (ValueError, CalibrationResolutionError) as err:
             return f"This calibration cannot take reference images: {err}. Make a new calibration instead."
-        match = match_cameras(index.cameras, {c.name: camera_serial(c.active_config) for c in app_model.cameras})
+        match = match_cameras(index.cameras, {c.name: camera_serial(c.active_config) for c in app_model.cameras},
+                              app_model._configured_aliases())
         chosen = reference_capture_cameras(app_model.cameras, match.calibrated)
         if isinstance(chosen, str):
             return chosen

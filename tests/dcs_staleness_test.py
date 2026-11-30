@@ -241,7 +241,8 @@ def test_stale_hides_config_from_consumers(app_model, stale):
         app_model.refresh_dcs_state()
         app_model.reload_calib(folder)
         assert app_model.load_configuration() is True
-    again.assert_not_called()
+    # Only the unconfirmed camera order speaks on a configuration load.
+    assert [call.args[0] for call in again.call_args_list] in ([], ["Camera order"])
     assert app_model.dcs_state is DcsState.STALE
 
 
