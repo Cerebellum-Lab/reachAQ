@@ -45,6 +45,18 @@ waypoints), in true mm from the board's squares; its origin is a gauge that the 
 - The stage's own mm (`_MM_PER_TURN`, the measured motor_scale 0.9854 on christielab10) are out
   of scope here: feat/stage-scale.
 
+## 2b. Camera ids (Ben, 2026-11-30)
+
+Cameras are `camera1..N`, left to right as seen from behind the mount, from the serial-keyed
+`SystemConfiguration.camera_order` (v60) that the operator confirms in Preferences → Cameras; the
+old label is a display-only nickname. Files, metadata (schema 4) and logic use the id. An
+unconfirmed or changed order warns, never blocks Record; removal renumbers 1..N; the stimulation
+camera is numbered by position, its role from its slot. Calibrations match by serial (serial-less
+ones by the slot's old label); the legacy and format-2 pair is the cameras in slots Left and Right.
+Implementation: `core/configuration/camera_order.py`, `AppModel._apply_camera_order`,
+`app/view/camera_order_widget.py`. ReachX: `docs/design/reachx-handoff.md`. christielab10:
+`docs/rigs/christielab10-camera-ids-migration.md`.
+
 ## 3. Live 3D for N cameras (with the live-pair binding fix)
 
 - **Live set.** The live inference queue's cameras (enabled reach cameras, primary first, no

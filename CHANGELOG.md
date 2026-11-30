@@ -6,6 +6,17 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Cameras are named camera1..N**, left to right as seen from behind the camera
+  mount, from a serial-keyed `cameraOrder` in the system configuration (version
+  60; version 59 still loads). Files, timing columns, metadata keys and all logic
+  use the id; the old label becomes a display-only `nickname` ("camera2 ·
+  camera4"). Preferences → Cameras confirms the order (and can suggest it from
+  the active 3D calibration); an unconfirmed or changed order warns and never
+  blocks Record. Session metadata is schema 4. ReachX v1.1.0 does not find
+  sessions recorded after this change. See docs/rigs/christielab10-camera-ids-migration.md.
+
 ### Added
 
 - Live 3D over any 2 to 6 calibrated cameras of a format-3 calibration, whatever
