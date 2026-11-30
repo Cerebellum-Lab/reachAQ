@@ -22,6 +22,10 @@ All notable changes to reachAQ are recorded here. The format follows
   Animal pellet positions saved in DCS are not migrated. After the DCS redo, each
   one lands about 1.5 % of its distance from the DCS reference away from where it
   used to: about 0.15 mm at 10 mm on christielab10.
+- The 3D calibration capture defaults to 35 fps at 3000 µs exposure. These are the
+  settings christielab10's calibration 758099ae was captured with. camera4 refuses the
+  old 40 fps at full sensor (its maximum is 38.6 fps), so a capture that included it
+  stopped at camera start.
 
 ## [4.1.0] - 2026-11-25
 

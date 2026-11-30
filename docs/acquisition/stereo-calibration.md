@@ -41,7 +41,7 @@ used, see
    press **Start** (see
    [Choosing cameras, the library, and the recording warning](#choosing-cameras-the-library-and-the-recording-warning)).
 3. Wait while the stage runs. The cameras record the full sensor (1440 x 1080,
-   binning 1, gain 1.0 dB, gamma off, 4500 µs exposure, 40 fps) while the stage
+   binning 1, gain 1.0 dB, gamma off, 3000 µs exposure, 35 fps) while the stage
    homes, goes to the start position, and then visits **37 positions**. Waypoint
    0 is the start and the other 36 are single-axis moves; one move repeats the
    previous position, so 36 are distinct. At each position the app commands the
