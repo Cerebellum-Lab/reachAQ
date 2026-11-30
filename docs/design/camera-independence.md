@@ -83,8 +83,8 @@ Per-rig setting `liveSeen` in `<library>/settings.yaml`:
 | `camera:<name>` | the named camera saw it; an unknown name falls back to `all` with a warning |
 
 `PoseResponse` carries the queue's camera names and the policy, so the properties need no
-global state. `star/diamond/triangle_seen` become "any live camera" (equal to today at 2
-cameras; today they ignore a third camera).
+global state. `star/diamond/triangle_seen` keep today's rule exactly: either of the first two
+live-queue cameras (a third posed camera, such as christielab10's camera4, does not count).
 
 ## 5. Offline and intersession 3D for N cameras (reach detection, shift)
 

@@ -133,7 +133,8 @@ def presence_column(timing_columns: Sequence[str], camera_name: str, position: i
     """The timing column that says which of the primary's frames `camera_name` has.
 
     frame_present_<camera> when the session has it; otherwise the role column of its
-    position (primary first), which is all a session recorded before per-camera columns has.
+    `position` among the session's recording cameras (project.camera_names, primary first),
+    which is all a session recorded before per-camera columns has.
     """
     own = f"frame_present_{timing_field_name(camera_name)}"
     if own in timing_columns:
@@ -141,6 +142,14 @@ def presence_column(timing_columns: Sequence[str], camera_name: str, position: i
     if position < 2:
         return ("frame_present_primary", "frame_present_secondary")[position]
     raise ValueError(f"the timing file has no {own} column, and {camera_name} is not the primary or the second camera")
+
+
+def presence_columns(timing_columns: Sequence[str], names: Sequence[str], recording: Sequence[str]) -> List[str]:
+    """presence_column of each of `names`, by its position among the `recording` cameras, not among
+    `names`: a left-out primary must not hand its role column to the next camera."""
+    recording = list(recording)
+    return [presence_column(timing_columns, name, recording.index(name) if name in recording else len(recording))
+            for name in names]
 
 
 def _long_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
@@ -219,7 +228,7 @@ def session_reach_3d(
     video_paths = [os.path.join(location, Path(project.get_intersession_pose_path(name)).name[:-len("_raw2D.h5")]
                                 + vid_tag) for name in cameras.names]
     timing_columns = list(pd.read_csv(project.get_frame_timing_path(), nrows=0, skipinitialspace=True).columns)
-    presence = [presence_column(timing_columns, name, i) for i, name in enumerate(cameras.names)]
+    presence = presence_columns(timing_columns, cameras.names, project.camera_names)
     df_by_camera, bpts = extract_tracking_data(project, video_paths, dlc_seg, p_thresh, frame_rate,
                                                presence_columns=presence)
     if len(df_by_camera) != len(cameras.names):

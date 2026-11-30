@@ -143,3 +143,13 @@ def test_intersession_inference_writes_every_posed_recording_camera(tmp_path):
         df = pd.read_hdf(project.get_intersession_pose_path(name))
         assert (df[("Pellet", "x")] == slot).all() and len(df) == frames
     assert not Path(project.get_intersession_pose_path("stimCam")).exists()
+
+
+def test_role_columns_follow_the_recording_order_not_the_cameras_used():
+    from reachaq.inference.analysis.session_3d import presence_columns
+
+    old = ["frame_present_primary", "frame_present_secondary"]
+    # The primary A was left out: B is still the secondary, and C has no role column.
+    assert presence_columns(old, ["B"], ["A", "B", "C"]) == ["frame_present_secondary"]
+    with pytest.raises(ValueError, match="frame_present_c"):
+        presence_columns(old, ["B", "C"], ["A", "B", "C"])

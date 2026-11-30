@@ -809,7 +809,8 @@ calibrations/
   the setting existed): every live camera sees it in one frame. `any`: at least
   one does. `majority`: more than half do. `camera:<name>`: that live camera
   does; a name that is not live reads as `all`, with a warning once. Star,
-  Diamond and Triangle are seen when any live camera sees them. Both settings
+  Diamond and Triangle are seen, as before, when either of the first two
+  live-queue cameras sees them. Both settings
   are read at each calibration load (a configuration load, a DCS run, an
   install, switching live 3D).
 - The session metadata's `calibration3d` adds `live3dCameras` (the live

@@ -44,6 +44,15 @@ SEEN_CAMERA_PREFIX = "camera:"  # "camera:<live camera name>"
 DEFAULT_SEEN_POLICY = SEEN_ALL
 
 
+def _pair_role(name: str) -> str:
+    """left or right for a pair camera name: a legacy calibration names its pair by its source
+    videos' stems (<prefix>left, <prefix>right), a format-2 one by left and right."""
+    for role in ("left", "right"):
+        if name == role or name.endswith(role):
+            return role
+    return name
+
+
 def parse_seen_policy(value) -> Tuple[str, Optional[str]]:
     """(the seen policy `value` names, None) or (DEFAULT_SEEN_POLICY, why `value` was not one)."""
     if value is None:
@@ -142,7 +151,7 @@ class PoseResponse:
 
     @property
     def star_seen(self):
-        """Seen by any live camera."""
+        """Seen by either of the first two live-queue cameras."""
         return self._any_camera(SceneElement.Star)
 
     @property
@@ -159,7 +168,8 @@ class PoseResponse:
         return self._any_camera(SceneElement.Triangle)
 
     def _any_camera(self, part: str) -> bool:
-        return any(flags.get(part, False) for flags in self.parts_flags[:-1])
+        # The first two live-queue cameras, as before live 3D took more than a pair.
+        return any(flags.get(part, False) for flags in self.parts_flags[:-1][:2])
 
     @property
     def lh_grab_seen(self):
@@ -697,7 +707,7 @@ class PoseAlgorithm:
         if self._live_cameras:
             return self._live_cameras_3d(per_cam_detection, camera_names)
         if (self._stereo_params is not None and camera_names and self._cam_names
-                and tuple(camera_names[:2]) != tuple(self._cam_names[:2])):
+                and tuple(camera_names[:2]) != tuple(_pair_role(name) for name in self._cam_names[:2])):
             self._warn_once(
                 "pair", "no live 3D: the live queue's first two cameras are %s, but the calibration's pair is %s",
                 list(camera_names[:2]), list(self._cam_names[:2]))
