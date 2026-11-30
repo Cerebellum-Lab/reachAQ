@@ -776,12 +776,45 @@ calibrations/
   serial X, now Y` (a new body under a calibrated camera's name), the
   calibration's own reason for a camera it could not calibrate, or `no active 3D
   calibration`. The reasons are recorded per camera in the session metadata.
-- **Live 3D is still the left-right pair.** It runs when the configured left and
-  right are the calibration's left and right, both calibrated, at the same
-  geometry, and the calibration holds that pair at it; the preset comes through
-  `load_preset_set(...).stereo`. Otherwise live 3D is off with the reason, for
-  example "live 3D needs left and right calibrated as left and right: left:
-  swapped: calibrated serial 21000001, now 21000099". 2D pose is unaffected.
+- **Live 3D uses any calibrated cameras, whatever they are called.** With a
+  format-3 calibration, the live cameras are the reach cameras in live-queue
+  order (enabled ones first, primary first; never the stimulation-mode stimCam)
+  that the calibration calibrated, matched by serial, up to `live3dCameras` of
+  them. Each is bound to its calibration data by its queue name, so the queue's
+  order, a renamed camera and cameras at different geometries all work. A
+  geometry the calibration has no stored preset for is derived from its sensor
+  fit into the library's `.derived` cache, never substituted. Fewer than 2 such
+  cameras turn live 3D off with the reason, for example "live 3D needs 2
+  calibrated live cameras; left: swapped: calibrated serial 21000001, now
+  21000099". Per part, every camera at or above the confidence gate is a view,
+  and 2 views are needed; the views are triangulated by N-view DLT in the motor
+  frame. 2D pose is unaffected. A legacy or format-2 calibration keeps the
+  left-right pair, and refuses live 3D (with a warning once) when the live
+  queue's first two cameras are not that pair.
+- **The 3D reference frame.** `raw` 3D (what DCS measures the Diamond in, and
+  what `camera_offsets.pkl` holds) is the rectified left-camera frame of left
+  and right when the calibration has cameras with those names, exactly the
+  frame the left-right pair used, so existing offsets and DCS configurations
+  stay valid. A calibration without both is in the motor frame; activating one
+  makes the DCS out of date, as any new calibration does, and the redone DCS
+  writes its offsets in that frame. The oriented frame is the same either way:
+  `diag(signs) (X_motor - offsets)` in mm.
+- **`live3dCameras`** in `calibrations/settings.yaml`: how many live cameras
+  live 3D uses, 2 to 6, default 2 (left and right on a rig that has them, as
+  before). Above 3 the app logs a warning: live latency has been measured with
+  at most 3 posed cameras on the T1000. Every enabled reach camera is posed
+  whatever the setting; it only limits triangulation.
+- **`liveSeen`** in `calibrations/settings.yaml`: how `pellet_seen` and
+  `mouse_seen` combine the live cameras. `all` (default, the behaviour before
+  the setting existed): every live camera sees it in one frame. `any`: at least
+  one does. `majority`: more than half do. `camera:<name>`: that live camera
+  does; a name that is not live reads as `all`, with a warning once. Star,
+  Diamond and Triangle are seen when any live camera sees them. Both settings
+  are read at each calibration load (a configuration load, a DCS run, an
+  install, switching live 3D).
+- The session metadata's `calibration3d` adds `live3dCameras` (the live
+  cameras' names) and `live3dFrame` (`left-right` or `motor`). `preset` names
+  the live cameras' geometry when they share one, and is null otherwise.
 - **Live 3D is a setting** (**Preferences → Behavior → Live 3D**), on by default, so
   nothing changes unless you switch it off. It is stored as `live3d: true` or
   `false` in `calibrations/settings.yaml`; a missing, empty or corrupt file
@@ -902,14 +935,16 @@ Each preset holds intrinsics in that preset's exact pixels and the same
 extrinsics. A different base gives different presets; the base binning must be
 a multiple of 4.
 
-**Live inference** picks the preset by the left and right cameras'
-configurations, which must give the same geometry. Live frames reach inference
-pooled to the base capture whatever the capture-binning preset, so the base
-geometry (binning, size, ROI offset, as saved, with SpinCam's defaults for
-anything left out) is the pixel space live 3D works in. The preset whose
-geometry equals it is loaded. If there is none, or left and right differ, live
-3D stays off, the operator is told why, and 2D pose keeps running. Another
-preset is never substituted, because its pixels are not the frames' pixels.
+**Live inference** reads each live camera at its own configuration. Live
+frames reach inference pooled to the base capture whatever the capture-binning
+preset, so each camera's base geometry (binning, size, ROI offset, as saved,
+with SpinCam's defaults for anything left out) is the pixel space live 3D works
+in. A format-3 calibration serves any such geometry: a stored preset set when
+one matches, else one derived from the sensor fit. A geometry that cannot be
+read (unequal horizontal and vertical binning, say) turns live 3D off with the
+reason, and 2D pose keeps running. A format-2 calibration still needs left and
+right at one geometry it has a preset for. Another preset is never
+substituted, because its pixels are not the frames' pixels.
 
 **Offline analysis** resolves the calibration a session used from its metadata,
 `hardware.configured.calibration3d`:
@@ -929,8 +964,19 @@ preset is never substituted, because its pixels are not the frames' pixels.
   as usual; only a left or right camera recorded as not in the calibration (a
   swapped body), or a left and right configuration that cannot be read, refuses
   it.
+- With a format-3 calibration, reach detection (and so the shift) uses every
+  camera the session recorded that the calibration calibrated, matched by
+  serial, recorded at one frame rate and with a `_raw2D.h5` pose file; 2 or
+  more are needed. Each camera's dropped frames come from its own
+  `frame_present_<camera>` timing column (the primary and secondary role
+  columns for sessions recorded before those existed). A part is confident
+  unless fewer than 2 cameras pass the threshold for 10 frames in a row, or a
+  camera dropped the frame: the left-right rule, which it equals at two
+  cameras. The reach-event file has one column group per camera plus `3d`.
+  The session's `preset` is not needed: each camera is read at the geometry it
+  recorded at. Legacy and format-2 calibrations keep the left-right step.
 - With a format-3 calibration, offline 3D from every calibrated camera follows,
-  whether or not the left-right step could run; see [Offline 3D](offline-3d.md).
+  whether or not reach detection could run; see [Offline 3D](offline-3d.md).
 - A session older than every kept calibration is refused too, with
   "pass --calib-dir", the session's time and when the calibration it would have
   landed on was made: the calibration it was recorded with is gone, and the
@@ -1075,6 +1121,32 @@ lists the geometries.
   `diamond_to_motor` is unchanged. It replaces the earlier reorientation from
   hand-entered camera angles and the square-size scaling. The origin comes from
   DCS, through `camera_offsets.pkl`.
+
+### ReachX
+
+`reachaq-export-reachx <unit> <YYYYMMDD> <session> --data-dir <data> --out <root>`
+writes two cameras of the session's format-3 calibration as a ReachX v1.1.0
+calibration folder: `camera_matrix/stereo_params.pickle` (one pair, the eight
+float64 arrays ReachX reads and `rot_cor` 0.0, protocol 5),
+`calibration_userset.yaml` (every camera angle 0), `camera_offsets.pkl` (the
+session's DCS offsets) and `reachaq_export.json` (calibration id, cameras,
+geometries; ReachX ignores it). The folder is named `1mm_1r_1c`, so ReachX's
+scale is 1. The pickle's R and P are built so that ReachX's own undistortion,
+triangulation and axis map return reachAQ's oriented frame in mm exactly, for
+any board and any two calibrated cameras.
+
+- The cameras are the session's first two calibrated ones (the primary first),
+  or `--cameras A B` (ReachX's camera 1 first). A camera at another frame rate,
+  such as a stimulation-mode stimCam, is never chosen.
+- Folders: `<root>/_reachaq/<calibration id>/<A>-<B>/<geometry A>_<geometry B>/1mm_1r_1c/`
+  always; with `--dated --rig <rig>` also `<root>/<rig>/<YYYYMMDD>/1mm_1r_1c/`,
+  which ReachX v1.1.0 picks for trials on or after that day until a later
+  folder. Export every session of a rig so each day has its own.
+- An export already there is left as it is; one with other content (a rig-day
+  with two calibrations, say) is refused and nothing is written.
+- ReachX v1.1.0 still finds a trial's videos as `<prefix>left.mp4` and
+  `<prefix>right.mp4`; a pair named otherwise needs the videos under those
+  names until ReachX picks by calibration id and camera name.
 
 ## Known rig facts and limits
 

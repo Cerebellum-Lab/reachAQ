@@ -65,7 +65,11 @@ possible later as a one-function change plus a DCS redo.
   refused with a reason unless queue slots 0 and 1 are the stereo key's cameras.
 - **Camera count setting** `live3dCameras` in `<library>/settings.yaml`: 2..6, default 2.
   Default 2 keeps christielab10's live 3D on left and right, as today. Above 3 the app logs a
-  warning and Preferences shows one (latency measured only up to 3 posed cameras on the T1000).
+  warning (latency measured only up to 3 posed cameras on the T1000). It limits triangulation
+  only: every enabled reach camera is posed, as before. No Preferences control yet.
+- **Any geometry.** Each live camera is read at its own configured geometry; one the calibration
+  has no preset for is derived from the sensor fit (`load_preset_set`), as offline 3D already
+  does. Left and right at different geometries, or a moved ROI, no longer turn live 3D off.
 
 ## 4. Live seen policy (`pellet_seen`, `mouse_seen`)
 
@@ -133,7 +137,8 @@ v1.1.0 date layout for the unchanged ReachX.
 5. ReachX export. Tests: ReachX's arithmetic re-implemented returns reachAQ's oriented points
    within 1e-6 mm; restricted-unpickler rules; improper-R case.
 
-Not in this branch: the R1/R2 ReachX changes, a motor-frame switch for left-right rigs, a
+Not in this branch: a hard-link video view tree for ReachX v1.1.0 when the exported pair is not
+named left and right (ReachX finds trials by `<prefix>left.mp4`/`right.mp4`), the R1/R2 ReachX changes, a motor-frame switch for left-right rigs, a
 `role: stim` field, a rig latency run with 4-6 posed cameras.
 
 ## 8. Risks

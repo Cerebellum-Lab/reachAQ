@@ -6,6 +6,25 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Live 3D over any 2 to 6 calibrated cameras of a format-3 calibration, whatever
+  they are called and at any geometry, bound to the live queue by name. New
+  per-rig settings in `calibrations/settings.yaml`: `live3dCameras` (2-6, default
+  2, warning above 3) and `liveSeen` (`all`, `any`, `majority` or
+  `camera:<name>`; default `all`, the previous behaviour).
+- Reach detection, and so the pellet shift, from every calibrated camera a
+  session recorded, with a format-3 calibration: no cameras named left and right
+  needed.
+- `reachaq-export-reachx`: two cameras of any format-3 calibration as a ReachX
+  calibration folder, exact in reachAQ's oriented frame.
+
+### Fixed
+
+- Live 3D with a legacy or format-2 calibration no longer triangulates the wrong
+  cameras when the live queue's first two are not left and right; it is refused
+  with a warning.
+
 ## [4.1.0] - 2026-11-25
 
 ### Added
