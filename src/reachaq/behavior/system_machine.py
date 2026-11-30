@@ -579,30 +579,30 @@ class SystemMachine(StateMachine):
         if not algo.intersession_pellet_shift_enabled:
             logger.debug("intersession_pellet_shift_enabled False")
             return "the intersession shift is disabled"
-        # flips are at the moment statics, but handle possible custom flips ; defensive:
+        # The shift is in DCS (true mm); set_x/y/z take motor (commanded) mm. With no DCS
+        # the class gives the axis flips and no stage scale, though no shift reaches here
+        # then: a session without a DCS send position skips its trial results.
         cfg = algo.diamond_triangle_config
         if cfg is None:
-            cfg = DiamondTriangleOffsetConfig
+            delta = Offset3DTuple(*(val * flip for val, flip in zip(shift, DiamondTriangleOffsetConfig.flips_motor_diamond)))
+        else:
+            delta = cfg.motor_delta(shift)
         # All axes or none: a shift applied on some axes only would present at a position
         # neither the old one nor the shifted one.
-        delta = Offset3DTuple(*(val * flip for val, flip in zip(shift, cfg.flips_motor_diamond)))
         if dev.refuse_shift_outside_travel(delta):
             logger.error("Not applying the pellet send_position shift %s: a shifted axis would leave "
                          "the configured travel, so no axis is shifted", shift.round(1))
             return "a shifted axis would leave the configured travel"
-        logger.notice("applying pellet send_position shift: %s", shift.round(1))
+        logger.notice("applying pellet send_position shift: %s (motor %s)", shift.round(1), delta.round(2))
         not_queued = []
-        # NB: dev.set_x/y/z is in motor coordinate system,
-        # but we want the shifts to be in inference system :
-        for idx, (val, meth) in enumerate((
-            (shift[0], dev.set_x),
-            (shift[1], dev.set_y),
-            (shift[2], dev.set_z),
+        for idx, (dcs_val, val, meth) in enumerate((
+            (shift[0], delta[0], dev.set_x),
+            (shift[1], delta[1], dev.set_y),
+            (shift[2], delta[2], dev.set_z),
         )):
             coord = "XYZ"[idx]
-            if val != 0:
-                logger.debug("applying shift-%s with: %.1f", coord, val)
-                val *= cfg.flips_motor_diamond[idx]
+            if dcs_val != 0:
+                logger.debug("applying shift-%s with: %.1f (motor %.2f)", coord, dcs_val, val)
                 token = meth(val, absolute=False, sender="processed_shift_xyz")
                 if token is None:
                     logger.error("Could not apply shift-%s ; command not successfully sent", coord)

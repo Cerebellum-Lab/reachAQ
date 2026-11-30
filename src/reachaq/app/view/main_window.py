@@ -54,7 +54,7 @@ from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingS
 from reachaq.app.model.calibration_install import decide_install, install_calibration, override_record
 from reachaq.app.model.calibration_reminder import (
     MAKE_CALIBRATION_MENU_PATH, calibration_due, due_label_text, reminder_text)
-from reachaq.app.model.dcs_state import DcsState
+from reachaq.app.model.dcs_state import DcsState, stage_scale_of
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
 from reachaq.app.model.nidaq_discovery import discover_nidaq_devices
@@ -783,6 +783,8 @@ class MainWindow(QMainWindow):
             raw_diamond_coord=avg_rawdia_loc3,
             version=DiamondTriangleOffsetConfig.current_config_version,
             calibration_id=None if calibration_index is None else calibration_index.id,
+            # DCS is in true mm, the motor in commanded mm: the calibration's measured stage scale converts.
+            stage_scale=Offset3DTuple(*stage_scale_of(calibration_index)),
         )
         logger.success("Saving new config %s to %s", new_cfg, save_path.as_posix())
         new_cfg.to_file(save_path)

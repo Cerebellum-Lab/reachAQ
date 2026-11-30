@@ -1,0 +1,183 @@
+"""The stage scale: DCS and 3D values are true mm, motor positions commanded mm.
+
+A calibration measures motor_scale, the true mm the stage moves per commanded mm. The DCS
+records it (stage_scale) and every conversion between DCS and the motor goes through it:
+the animal's base position, the intersession shift and the drift monitor. A DCS without
+it converts by the axis flips alone, exactly as before. See docs/design/stage-scale.md.
+"""
+import math
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import yaml
+
+from reachaq.app.model.dcs_state import stage_scale_of
+from reachaq.behavior import PelletDeviceProtocol, SystemMachine
+from reachaq.core import Offset3DTuple
+from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
+
+S = 0.9853698555515615  # christielab10, calibration 758099ae
+USED = Offset3DTuple(0.48, 19.01, 5.98)
+OFFSET = Offset3DTuple(-7.2, 16.1, -8.2)
+
+
+def _dcs(scale=(S, S, S)):
+    return DiamondTriangleOffsetConfig(
+        used_position=USED,
+        measured_offset=OFFSET,
+        diamond_coord=Offset3DTuple(0, 0, 0),
+        raw_diamond_coord=Offset3DTuple(10.5, -0.9, 24.9),
+        version=DiamondTriangleOffsetConfig.current_config_version,
+        calibration_id="758099aeed5f49f49ab9e161fc2a72e7",
+        stage_scale=Offset3DTuple(*scale),
+    )
+
+
+def _close(a, b, tol=1e-9):
+    return all(math.isclose(x, y, abs_tol=tol) for x, y in zip(a, b))
+
+
+def test_a_30_mm_dcs_move_commands_30_over_s_on_each_axis():
+    dcs = _dcs()
+    flips = dcs.flips_motor_diamond
+    for axis in range(3):
+        target = list(OFFSET)
+        target[axis] += 30.0
+        motor = dcs.diamond_to_motor(Offset3DTuple(*target))
+        expected = list(USED)
+        expected[axis] += flips[axis] * 30.0 / S
+        assert _close(motor, expected)
+        # The stage then moves s * 30 / s = 30 true mm.
+        assert math.isclose(abs(motor[axis] - USED[axis]) * S, 30.0)
+
+
+def test_motor_to_diamond_is_the_inverse_and_reports_true_mm():
+    dcs = _dcs(scale=(0.98, 1.01, 0.995))
+    for motor in [(0, 0, 0), (12.5, 3.0, 40.0), (-3, 25, 7)]:
+        motor = Offset3DTuple(*motor)
+        d = dcs.motor_to_diamond(motor)
+        assert _close(dcs.diamond_to_motor(d), motor)
+        assert _close(d - OFFSET, dcs.flips_motor_diamond * dcs.stage_scale * (motor - USED))
+
+
+def test_per_axis_conversion_matches_the_full_conversion():
+    # set_dcs_x/y/z and the capture's _dcs_axis_to_motor convert one axis with zeros elsewhere.
+    dcs = _dcs(scale=(0.98, 1.01, 0.995))
+    full = dcs.diamond_to_motor(Offset3DTuple(4.0, -6.0, 9.0))
+    assert math.isclose(dcs.diamond_to_motor(Offset3DTuple(4.0, 0, 0)).x, full.x)
+    assert math.isclose(dcs.diamond_to_motor(Offset3DTuple(0, -6.0, 0)).y, full.y)
+    assert math.isclose(dcs.diamond_to_motor(Offset3DTuple(0, 0, 9.0)).z, full.z)
+
+
+def test_inference_to_diamond_does_not_depend_on_the_scale():
+    # 3D to DCS is true mm to true mm (the misplaced-pellet monitor).
+    point = Offset3DTuple(3.0, -2.0, 11.0)
+    assert _close(_dcs().inference_to_diamond(point), _dcs(scale=(1, 1, 1)).inference_to_diamond(point))
+    dcs = _dcs(scale=(0.98, 1.01, 0.995))
+    assert _close(dcs.inference_to_motor(dcs.motor_to_inference(USED + 5)), USED + 5)
+
+
+def test_motor_delta_is_the_difference_of_two_conversions():
+    dcs = _dcs(scale=(0.98, 1.01, 0.995))
+    shift = Offset3DTuple(1.0, -2.0, 0.5)
+    a = Offset3DTuple(2.0, 3.0, -1.0)
+    assert _close(dcs.motor_delta(shift), dcs.diamond_to_motor(a + shift) - dcs.diamond_to_motor(a))
+
+
+def test_unit_scale_is_exactly_the_flips_conversion():
+    dcs = _dcs(scale=(1, 1, 1))
+    d = Offset3DTuple(1.25, -3.5, 7.0)
+    assert dcs.diamond_to_motor(d) == USED + dcs.flips_motor_diamond * (d - OFFSET)
+    assert dcs.motor_to_diamond(USED + 2) == dcs.flips_motor_diamond * Offset3DTuple(2, 2, 2) + OFFSET
+
+
+@pytest.mark.parametrize("bad", [(0, 1, 1), (1, -1, 1), (1, math.nan, 1), (math.inf, 1, 1)])
+def test_a_scale_that_is_not_positive_and_finite_is_refused(bad):
+    with pytest.raises(ValueError, match="stage_scale"):
+        _dcs(scale=bad)
+
+
+def test_the_file_round_trips_the_scale(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    _dcs().to_file(path)
+    assert yaml.safe_load(path.read_text())["stage_scale"] == [S, S, S]
+    loaded = DiamondTriangleOffsetConfig.from_file(path)
+    assert tuple(loaded.stage_scale) == (S, S, S)
+    assert loaded.fully_valid
+
+
+def test_a_file_without_the_key_reads_as_unit_and_is_saved_without_it(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    _dcs(scale=(1, 1, 1)).to_file(path)
+    assert "stage_scale" not in yaml.safe_load(path.read_text())
+    loaded = DiamondTriangleOffsetConfig.from_file(path)
+    assert tuple(loaded.stage_scale) == (1.0, 1.0, 1.0)
+    assert loaded.fully_valid
+
+
+# Where the DCS gets it: the active calibration's index.
+
+def test_stage_scale_of_a_legacy_calibration_is_unit():
+    assert stage_scale_of(None) == (1.0, 1.0, 1.0)
+
+
+def test_stage_scale_of_an_index_is_its_motor_scale_on_every_axis():
+    assert stage_scale_of(SimpleNamespace(id="a", motor_scale=S, stage_axis_scale=None)) == (S, S, S)
+
+
+def test_stage_scale_of_an_index_with_per_axis_scales_uses_them():
+    index = SimpleNamespace(id="a", motor_scale=0.99, stage_axis_scale=(0.98, 1.0, 0.99))
+    assert stage_scale_of(index) == (0.98, 1.0, 0.99)
+
+
+@pytest.mark.parametrize("scale", [0.0, -1.0, math.nan])
+def test_stage_scale_of_a_bad_index_raises(scale):
+    with pytest.raises(ValueError, match="stage scale"):
+        stage_scale_of(SimpleNamespace(id="a", motor_scale=scale, stage_axis_scale=None))
+
+
+# The intersession shift (DCS, true mm) becomes relative SETs (commanded mm).
+
+def _machine(dcs):
+    device = mock.create_autospec(PelletDeviceProtocol)
+    device.refuse_shift_outside_travel.return_value = False
+    algo = SimpleNamespace(intersession_pellet_shift_enabled=True, diamond_triangle_config=dcs)
+    return SimpleNamespace(_algorithm=algo, _pellet_device=device), device
+
+
+def test_the_shift_is_sent_divided_by_the_stage_scale():
+    machine, device = _machine(_dcs())
+    shift = Offset3DTuple(1.0, 6.0, 0.0)
+    assert SystemMachine._apply_processed_shift_xyz(machine, shift) is None
+    flips = DiamondTriangleOffsetConfig.flips_motor_diamond
+    (delta,), _ = device.refuse_shift_outside_travel.call_args
+    assert _close(delta, (flips[0] / S, 6.0 * flips[1] / S, 0.0))
+    (x,), _ = device.set_x.call_args
+    (y,), _ = device.set_y.call_args
+    assert math.isclose(x, flips[0] / S) and math.isclose(y, 6.0 * flips[1] / S)
+    device.set_z.assert_not_called()
+
+
+def test_the_shift_with_a_unit_dcs_is_sent_as_before():
+    machine, device = _machine(_dcs(scale=(1, 1, 1)))
+    assert SystemMachine._apply_processed_shift_xyz(machine, Offset3DTuple(1.0, 6.0, 0.0)) is None
+    flips = DiamondTriangleOffsetConfig.flips_motor_diamond
+    device.set_x.assert_called_once_with(1.0 * flips[0], absolute=False, sender="processed_shift_xyz")
+    device.set_y.assert_called_once_with(6.0 * flips[1], absolute=False, sender="processed_shift_xyz")
+
+
+# Drift: the triangle - diamond offset (true mm) against the motor position (commanded mm).
+
+def test_no_drift_when_the_stage_moved_s_true_mm_per_commanded_mm():
+    dcs = _dcs()
+    flips = dcs.flips_motor_diamond
+    commanded = Offset3DTuple(5.0, -8.0, 12.0)
+    motor = USED + commanded
+    # What the cameras see: the triangle moved s * commanded along each axis, signed into DCS.
+    offset = OFFSET + flips * commanded * S
+    assert _close(dcs.diamond_to_motor(offset) - motor, (0, 0, 0))
+    # The flips-only conversion called the same stage 1.5 % short.
+    unit = _dcs(scale=(1, 1, 1))
+    drift = unit.diamond_to_motor(offset) - motor
+    assert _close(drift, commanded * (S - 1), tol=1e-9)

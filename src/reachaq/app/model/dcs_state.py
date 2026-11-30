@@ -13,8 +13,9 @@ images now" has a new id but its parent's fit (library.fit_lineage), so a DCS me
 against any id of that lineage fits it.
 """
 
+import math
 from enum import Enum
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Tuple
 
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 from reachaq.inference.multires_calibration.store import CalibrationIndex
@@ -27,6 +28,22 @@ STALE_RECORDING_BLOCKER = (
 )
 #: What the operator is told once, as DCS becomes stale.
 STALE_NOTICE = f"{STALE_RECORDING_BLOCKER} before running sessions."
+
+
+def stage_scale_of(index: Optional[CalibrationIndex]) -> Tuple[float, float, float]:
+    """The stage scale a DCS measured against the calibration with `index` records: true mm per
+    commanded mm along each motor axis. That is the index's stage_axis_scale when it has one
+    (a per-axis placement fit), else its motor_scale on every axis; (1, 1, 1) for a legacy
+    calibration (None), whose frame was scaled by the board alone and never measured the
+    stage. Raises ValueError for a scale that is not positive and finite: moves converted
+    with it would go anywhere."""
+    if index is None:
+        return (1.0, 1.0, 1.0)
+    per_axis = getattr(index, "stage_axis_scale", None)
+    scale = tuple(float(v) for v in per_axis) if per_axis is not None else (float(index.motor_scale),) * 3
+    if len(scale) != 3 or not all(math.isfinite(v) and v > 0 for v in scale):
+        raise ValueError(f"calibration {index.id}: stage scale {scale} is not three positive finite numbers")
+    return scale
 
 
 class DcsState(Enum):

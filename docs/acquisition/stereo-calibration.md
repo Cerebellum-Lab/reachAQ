@@ -626,6 +626,39 @@ DCS without one is accepted with it, but a DCS that records an id was measured
 in a format-2 calibration's frame and is out of date under a legacy one, for
 example after rolling back to a legacy backup.
 
+### Stage scale: true mm and commanded mm
+
+3D and DCS values are in true mm, because the board's squares set the scale. Motor
+positions are in commanded mm, the controller's nominal unit (48/19.7 mm per turn).
+The calibration measures how far the stage really moves per commanded mm: that is
+`motor_scale` in calibration.yaml, plus `stage_axis_scale` per axis from a per-view
+fit. christielab10's 758099ae measures 0.9854, so the stage moves 1.5 % short of the
+commanded distance.
+
+DCS records that scale as `stage_scale` in `diamond_triangle_offset.yaml` when it is
+measured. Every DCS-to-motor conversion divides by it, so a DCS move of 30 mm moves the
+stage 30 true mm:
+- the animal's pellet position;
+- protocol lane offsets;
+- moves given in DCS;
+- the intersession shift;
+- drift monitoring.
+
+The DCS readouts show true mm.
+
+These stay in commanded mm:
+- Set, Send and Move in motor coordinates;
+- the travel limits;
+- the move_config sequences;
+- the calibration waypoints.
+
+A DCS file without `stage_scale` converts by the axis signs alone, as before. Only
+redoing DCS records the scale. Animal positions saved in DCS keep their values, so after
+the redo a position d mm from the DCS reference lands about d·1.5 % from where it did.
+That is about 0.15 mm at 10 mm on christielab10. Shear between the stage axes (axis
+angles other than 90°) is not corrected; the quality report warns about it. Design:
+`docs/design/stage-scale.md`.
+
 ## The monthly reminder
 
 When the active calibration is 30 days old or more, or there is none, or its

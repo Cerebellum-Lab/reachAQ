@@ -6,6 +6,16 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Moves given in true mm now move the stage by that distance. This covers DCS moves,
+  the animal's pellet position, lane offsets, the intersession shift and drift
+  monitoring. Each one divides by the stage scale that the 3D calibration measured,
+  which DCS records as `stage_scale` when it is measured. Before, the stage moved
+  `motor_scale` times the distance: 1.5 % short on christielab10. A DCS file without
+  `stage_scale` converts as before, so redo DCS to apply the correction. New
+  calibrations record the per-axis `stage_axis_scale` from a per-view fit.
+
 ## [4.1.0] - 2026-11-25
 
 ### Added

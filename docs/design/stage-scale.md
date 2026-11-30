@@ -1,0 +1,106 @@
+# Stage scale: moving the stage in true mm
+
+Status: design, 2026-11-30. Branch `feat/stage-scale`, off feature-dev dc1634be.
+
+## Problem
+
+`stepper_motor._MM_PER_TURN = 48 / 19.7` turns a commanded mm into motor turns on every
+axis. Calling that unit "mm" is only nominal. The format-2 and format-3 calibrations
+measure what it really is: `motor_scale` is the number of true mm the stage moves per
+commanded mm. On christielab10, calibration 758099ae is a per_view similarity fit with
+s = 0.98537 on all three axes, axes 90.00° apart and placement RMS 0.19 mm.
+
+The live 3D frame is in true mm, because the board's squares set the scale. Its oriented
+axes are the stage's own axes as the cameras observed them:
+`oriented = diag(signs) · s · Δm`. Every value that goes from 3D to the motor currently
+divides by 1 where it should divide by s, so the stage moves about 1.5 % short:
+
+| Path | Where | 3D → motor today |
+|---|---|---|
+| DCS → motor (animal base position, protocol lanes, UI DCS sets, pellet-delivery app) | `DiamondTriangleOffsetConfig.diamond_to_motor` | flips only |
+| motor → DCS (displayed DCS position, stored animal DCS, `dcs_send_position`, scout plan) | `motor_to_diamond` | flips only |
+| Intersession shift (DCS/oriented mm) → relative SETs, and its travel pre-check | `system_machine._apply_processed_shift_xyz` | `flips_motor_diamond` only |
+| Drift monitor: oriented triangle−diamond offset → motor | `behavior_algorithm.handle_diamond_triangle_offset` → `diamond_to_motor` | flips only |
+| Misplaced-pellet monitor: oriented → DCS | `inference_to_diamond` = `motor_to_diamond ∘ inference_to_motor` | 3D → 3D, no scale either way |
+
+## Spaces
+
+- **Commanded mm (motor space).** These are the controller's units: `mm_to_turns`, the
+  travel limits in motor_config, the move_config sequences (load and cover arm, send to
+  limits), the operator's manual Set/Send and Move in motor coordinates, the stored
+  `used_position`, `send_position`, and calibration waypoints (`m_v`). Nothing here changes.
+- **True mm (3D and DCS space).** These are live and offline 3D (raw and oriented), DCS
+  values (`measured_offset`, animal `is_pellet_dcs` positions, lane offsets, shift limits),
+  intersession shifts and the drift offset.
+
+There is one crossing point: `DiamondTriangleOffsetConfig`. The shift's relative SET is the
+only conversion outside it, and it moves onto the same per-axis factor.
+
+## Design
+
+1. `DiamondTriangleOffsetConfig` gains `stage_scale: (sx, sy, sz)`, the true mm per
+   commanded mm along each motor axis. It defaults to (1, 1, 1), which is exactly today's
+   behaviour.
+   - `motor_to_diamond(m) = flips · k · (m − used) + offset`
+   - `diamond_to_motor(d) = used + flips · (d − offset) / k`
+   - `inference_to_motor` and `motor_to_inference` are scaled the same way, so
+     `inference_to_diamond` stays scale-free.
+   - The map stays per axis (diagonal), so `set_dcs_x/y/z` and `_dcs_axis_to_motor`
+     still convert one axis at a time.
+   - A helper, `motor_delta(dcs_delta) = flips · dcs_delta / k`, converts relative moves.
+2. **Source and storage.** The DCS file records `stage_scale` when DCS is measured
+   (`main_window`), taken from the active calibration index. The DCS is then
+   self-contained: the pellet-delivery app and offline readers get the same numbers, and
+   for as long as that DCS is in use, a stored animal DCS position reads back through the
+   scale it was saved under.
+   - A file without the key loads as (1, 1, 1) and is saved back without it.
+   - DCS staleness already ties a DCS to its calibration's fit (same id or the same fit
+     lineage, so the same s). No new staleness rule is needed.
+3. **Per-axis (affine) placement.** An affine fit's per-axis scales are not stored today:
+   calibration.yaml holds only `motor_scale` = ∛det A.
+   - New calibrations write `stage_axis_scale: [sx, sy, sz]` (`placement.axis_scale`, the
+     column norms of A) to calibration.yaml. It is an optional key, so older readers
+     ignore it, and a similarity fit writes [s, s, s].
+   - DCS measurement uses `stage_axis_scale` when present, otherwise `motor_scale` on all
+     three axes. A legacy calibration (no index) gives (1, 1, 1).
+   - Shear (axis angles ≠ 90°) is not corrected, because a per-axis DCS cannot represent
+     it. The quality report already warns about it. christielab10 measures 90.00°.
+4. **Shift.** `_apply_processed_shift_xyz` computes the per-axis delta with
+   `cfg.motor_delta(shift)` and uses it for both `refuse_shift_outside_travel` and the
+   relative `set_x/y/z`. With no DCS (the class fallback) it keeps flips only. That case
+   cannot shift in practice: with no DCS there is no `dcs_send_position`, so the trial
+   result is skipped.
+5. **Calibration capture** (`plan_waypoints`, `scout_plan`) keeps converting through the
+   DCS. With a scaled DCS the hand-written DCS move list lands 1/s further from
+   `used_position`, which is correct in true mm. The recorded waypoints stay commanded
+   positions, so the fit is unaffected.
+
+## Effects on a rig
+
+- christielab10's DCS file has no calibration_id, so it is already STALE against 758099ae
+  and must be redone. The redo writes `stage_scale: [0.98537, 0.98537, 0.98537]`
+  (and `frame: motor` once camera independence lands).
+- Animal DCS positions saved under the old, unscaled DCS are read through the new one
+  after the redo. A position Δ commanded mm from `used_position` moves by Δ·(1/s − 1),
+  about 0.15 mm at 10 mm. The DCS redo already re-homes those positions, so this adds a
+  small term and no new rule. No migration is proposed.
+- The drift monitor's numbers grow by 1/s (now correct), and its 3.5 mm and 5 mm log
+  thresholds are unchanged.
+
+## Not changed
+
+- `_MM_PER_TURN`, the CAN conversions, the travel limits and the move_config sequences.
+  Correcting the constant itself would turn every limit and tuned arm position into a
+  1.5 % different physical place, and would change what the commanded waypoints of
+  existing calibrations mean.
+- The calibration fit and its motor_scale_dev report line.
+
+## Verification
+
+- Unit tests: the DCS round trips with k ≠ 1; `inference_to_diamond` is independent of k;
+  a DCS file round trip with and without the key; the shift delta and its travel check
+  use 1/k; drift is zero for a stage that moves s·Δ true mm; DCS measurement records
+  `stage_axis_scale` or `motor_scale`; the store writes and reads `stage_axis_scale`.
+- Rig, on Ben's go: redo DCS on 758099ae, command 30 mm DCS moves per axis, and measure
+  the true displacement with the cameras (ChArUco or triangle) or calipers. The expected
+  residual falls from about 1.5 % (0.44 mm) to the noise (about 0.1 mm slack RMS).
