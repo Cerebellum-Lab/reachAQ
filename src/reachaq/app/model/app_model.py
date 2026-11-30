@@ -2608,7 +2608,7 @@ class AppModel(ObservableObject):
         self._live_3d_setting = self._read_live_3d_setting()
         if enabled == self._live_3d_setting:
             return
-        update_settings(self.calibration_library_root, **{_LIVE_3D_SETTING: enabled})
+        self._write_library_settings(RuntimeError, **{_LIVE_3D_SETTING: enabled})
         self._live_3d_setting = enabled
         logger.notice("live 3D is now %s", "on" if enabled else "off")
         self._reload_calib_guarded(self._active_calibration_dir, report=True)
@@ -3153,9 +3153,19 @@ class AppModel(ObservableObject):
     def reference_image_check_enabled(self, enabled: bool) -> None:
         """Switch the reference-image check on or off, keeping its limits and every other setting."""
         root = self.calibration_library_root
-        update_settings(root, **{reference_image_check.CHECKS_KEY: reference_image_check.with_enabled(
+        self._write_library_settings(OSError, **{reference_image_check.CHECKS_KEY: reference_image_check.with_enabled(
             read_settings(root), enabled)})
         logger.notice("the reference-image check is now %s", "on" if enabled else "off")
+
+    def _write_library_settings(self, error: type, **changes) -> None:
+        """update_settings, refused with `error` (the type the caller's UI shows) when
+        settings.yaml exists but cannot be read: update_settings would replace it with the
+        changes alone, losing every other key, stage_axis_scale included."""
+        path = settings_path(self.calibration_library_root)
+        unreadable = _unreadable_settings(path)
+        if unreadable:
+            raise error(f"{path} cannot be read ({unreadable}); fix it first, so no other setting in it is lost")
+        update_settings(self.calibration_library_root, **changes)
 
     def library_settings(self) -> Dict[str, Any]:
         """<library>/settings.yaml as it is now ({} when missing or unreadable), read afresh."""
@@ -3171,7 +3181,7 @@ class AppModel(ObservableObject):
         section = dict(section) if isinstance(section, Mapping) else {}
         section.update(values)
         checks[check] = section
-        update_settings(root, **{reference_image_check.CHECKS_KEY: checks})
+        self._write_library_settings(OSError, **{reference_image_check.CHECKS_KEY: checks})
         logger.notice("checks.%s: %s", check, ", ".join(f"{key} = {value!r}" for key, value in values.items()))
 
     def check_reference_images(

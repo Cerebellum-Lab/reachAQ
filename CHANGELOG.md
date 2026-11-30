@@ -22,6 +22,9 @@ All notable changes to reachAQ are recorded here. The format follows
   from a per-view fit. A per-axis scale measured on the rig, `stage_axis_scale: [x, y, z]`
   in `calibrations/settings.yaml`, replaces the calibration's. christielab10's stage is
   1.5 % short on x and z but true on y, so its single calibration scale would over-drive y.
+  An unreadable `calibrations/settings.yaml` now holds the DCS out of date, which blocks
+  Record, instead of silently falling back to the calibration's scale. The app also
+  refuses to write settings over such a file.
   Animal pellet positions saved in DCS are not migrated. After the DCS redo, each
   one lands about 1.5 % of its distance from the DCS reference away from where it
   used to: about 0.15 mm at 10 mm on christielab10.

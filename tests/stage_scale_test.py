@@ -337,3 +337,16 @@ def test_the_app_reads_the_scale_with_the_calibration_and_marks_an_unreadable_fi
     path.write_text("stage_axis_scale: [0.98, 1.0\n")
     app_model.reload_calib(app_model.active_calibration_dir)
     assert SETTINGS_UNREADABLE in app_model.stage_scale_settings
+
+
+def test_settings_writes_refuse_an_unreadable_file_instead_of_erasing_it(app_model):
+    from reachaq.inference.multires_calibration.library import settings_path
+
+    path = settings_path(app_model.calibration_library_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt = "stage_axis_scale: [0.98, 1.0
+"
+    path.write_text(corrupt)
+    with pytest.raises(OSError, match="cannot be read"):
+        app_model.update_moved_camera_check("reference_image", enabled=True)
+    assert path.read_text() == corrupt
