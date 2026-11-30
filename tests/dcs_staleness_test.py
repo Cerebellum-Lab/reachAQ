@@ -134,6 +134,24 @@ def test_stale_blocks_recording_with_reason(app_model, stale):
     assert STALE_BLOCKER in app_model.recording_blockers
 
 
+
+def test_a_stale_dcs_does_not_block_recording_with_live_3d_off(app_model, stale):
+    # A rig whose DCS predates the calibration library, with live 3D switched off because
+    # the network is not good enough to redo DCS yet. The DCS is held off either way.
+    assert STALE_BLOCKER in app_model.recording_blockers
+    with mock.patch.object(app_model, "property_changed", wraps=app_model.property_changed) as changed:
+        app_model.live_3d_enabled = False
+    assert app_model.dcs_state is DcsState.STALE
+    assert STALE_BLOCKER not in app_model.recording_blockers
+    assert app_model.behavior.algorithm.diamond_triangle_config is None
+    assert app_model._hardware._dcs_unavailable_reason == "live 3D is off"
+    told = [call.args[1] for call in changed.call_args_list if call.args[0] == app_model.Props.RECORDING_BLOCKERS]
+    assert told and STALE_BLOCKER not in told[-1], "the record button is told"
+
+    app_model.live_3d_enabled = True
+    assert app_model.dcs_state is DcsState.STALE
+    assert STALE_BLOCKER in app_model.recording_blockers
+
 def test_an_id_stamped_dcs_under_a_legacy_calibration_is_stale_and_blocks_recording(
         app_model, dcs_path, system_config):
     # The DCS was measured against a format-2 calibration; then the legacy folder is active
