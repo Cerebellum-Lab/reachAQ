@@ -117,6 +117,10 @@ class SubsystemStatusRegistry:
     def get(self, subsystem_id: str) -> Optional[SubsystemStatus]:
         return self._statuses.get(_subsystem_key(subsystem_id))
 
+    def discard(self, subsystem_id: str) -> None:
+        """Forget a subsystem, as a camera's old name after it was renamed by the camera order."""
+        self._statuses.pop(_subsystem_key(subsystem_id), None)
+
     def ensure(
         self,
         subsystem_id: str,

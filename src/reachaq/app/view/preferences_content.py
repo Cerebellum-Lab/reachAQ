@@ -34,6 +34,7 @@ from reachaq.app.model.animal_sources.config import (
     load_source_configuration,
 )
 from reachaq.app.view.animal_source_setup_dialog import AnimalSourceSetupDialog
+from reachaq.app.view.camera_order_widget import CameraOrderWidget
 from reachaq.app.view.moved_camera_checks import REFERENCE_CHECK, MovedCameraChecks
 
 logger = get_verbose_logger(__name__)
@@ -75,6 +76,10 @@ class PreferencesContent(QWidget):
 
         self._animal_metadata_tab = self._create_animal_metadata_tab()
         tabs.addTab(self._animal_metadata_tab, "Animal metadata")
+
+        # The camera order, camera1..N left to right from behind the mount, and nicknames.
+        self._cameras_tab = CameraOrderWidget(app_model)
+        tabs.addTab(self._cameras_tab, "Cameras")
 
         self._advanced_tab = self._create_advanced_tab()
         tabs.addTab(self._advanced_tab, "Advanced")

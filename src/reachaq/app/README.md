@@ -88,14 +88,35 @@ YAML immediately; enabling runtime hardware queues one combined refresh after
 the submenu closes. The Hardware Status panel remains a compact, read-only view
 of live subsystem health.
 
-The current production schema is system-configuration version 59. Older and
-newer versions, unknown fields, retired load-cell/tunnel fields, and obsolete
-NI recording controls are rejected instead of being silently migrated. Start
+The current production schema is system-configuration version 60 (60 adds the
+camera order and camera nicknames). A version-59 file still loads, with no
+camera order yet, and is saved as 60. Other versions, unknown fields, retired
+load-cell/tunnel fields, and obsolete NI recording controls are rejected instead
+of being silently migrated. Start
 from the maintained example at
 [`src/reachaq/hardware/reachaq_system_configuration.example.yaml`](../hardware/reachaq_system_configuration.example.yaml)
 when converting a rig configuration.
 
 ## Cameras
+
+**Camera ids.** Every camera is named by its id, `camera1`, `camera2`, ... from
+left to right as seen from behind the camera mount. The id is the key of its
+video and pose files, its timing columns, the session metadata and every
+setting. The order is `cameraOrder` in the system configuration: the cameras'
+serials (or `slot<n>` for a camera without one), leftmost first, which
+**Preferences → Cameras** shows and saves. There **Suggest from calibration**
+orders the calibrated cameras as the active 3D calibration's fit places them
+(it assumes image-upright cameras), and **Confirm order** saves the order and
+nicknames and reloads the configuration. Until the order lists exactly the
+configured cameras, the app warns on each configuration load (it never blocks
+Record), and ids follow the configuration slots. Removing a camera renumbers
+the cameras to its right. A camera's `nickname` (by default its old label:
+`left`, `right`, `stimCam`, `camera4`) is shown beside the id, "camera2 ·
+camera4", and is used for nothing else. The stimulation camera is numbered by
+its position like any camera; its role comes from its configuration slot
+(`id: 3`) and its stimulation settings. A legacy or format-2 3D calibration's
+left-right pair is the cameras in configuration slots `id: 0` and `id: 1`,
+whatever their ids.
 
 Reach cameras are configured as `CameraConfiguration` entries. The left and
 right cameras are the normal two-camera reachAQ setup. A third `stimCam`

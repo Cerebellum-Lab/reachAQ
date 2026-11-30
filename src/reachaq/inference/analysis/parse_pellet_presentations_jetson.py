@@ -5,7 +5,8 @@ import glob
 import pickle
 import time
 from collections import OrderedDict
-from typing import Tuple, Dict, Union, List
+from pathlib import Path
+from typing import Tuple, Dict, Mapping, Union, List
 
 import numpy as np
 import pandas as pd
@@ -69,17 +70,16 @@ def segment_reaches(
     }
     if df_3d is None:
         return results_dict
+    # {camera name: its filtered 2D}; a list is the pair path's left and right.
+    if not isinstance(df_lr, Mapping):
+        df_lr = dict(zip(("left", "right"), df_lr))
 
     # Find video files
     mp4_list = os.path.join(session, f"*.{project_info.video_write_ext}")
     videoList = glob.glob(mp4_list)
 
-    # Extract relevant video paths in order
-    videoOrder = [
-        project_info.camera_names[0],  # primary camera
-        project_info.camera_names[1],  # secondary camera
-    ]
-    video_paths = [video for key in videoOrder for video in videoList if key in video]
+    # The 3D's cameras' videos, primary first, matched by the camera name ending the file name.
+    video_paths = [video for key in df_lr for video in videoList if Path(video).stem.endswith(key)]
     if not video_paths:
         logger.warning('No Videos found!')
         return results_dict
@@ -133,7 +133,7 @@ def segment_reaches(
         reach_df.to_hdf(reach_event_h5_path, key="reach", mode="w")  # use mode='w' for first write,
         # subsequent writes to it will be with mode='a'
 
-        column_names = ("left", "right", "3d")
+        column_names = (*df_lr, "3d")
         index_labels = ("x", "y", "z")
         columns = pd.MultiIndex.from_product(
             [column_names, index_labels],
@@ -144,26 +144,20 @@ def segment_reaches(
         for reach in reach_events:
             r_end = reach['end']
             r_init = reach['init']
-            l = df_lr[0]['R_Hand'][['x', 'y']].assign(z=0).iloc[r_init:r_end].reset_index(drop=True)
-            r = df_lr[1]['R_Hand'][['x', 'y']].assign(z=0).iloc[r_init:r_end].reset_index(drop=True)
-            three_d = df_3d['R_Hand'][['x', 'y', 'z']].iloc[r_init:r_end].reset_index(drop=True)
+            views = [
+                (name, df['R_Hand'][['x', 'y']].assign(z=0).iloc[r_init:r_end].reset_index(drop=True))
+                for name, df in df_lr.items()
+            ] + [("3d", df_3d['R_Hand'][['x', 'y', 'z']].iloc[r_init:r_end].reset_index(drop=True))]
             reaches_dfs.append(pd.DataFrame(
-                {
-                    (w, c): o[c]
-                    for c in 'xyz'
-                    for w, o in (("left", l), ("right", r), ("3d", three_d))
-                },
+                {(w, c): o[c] for c in 'xyz' for w, o in views},
                 columns=columns,
             ))
-            l = df_lr[0]['Pellet'][['x', 'y']].assign(z=0).iloc[r_init:r_end].reset_index(drop=True)
-            r = df_lr[1]['Pellet'][['x', 'y']].assign(z=0).iloc[r_init:r_end].reset_index(drop=True)
-            three_d = df_3d['Pellet'][['x', 'y', 'z']].iloc[r_init:r_end].reset_index(drop=True)
+            views = [
+                (name, df['Pellet'][['x', 'y']].assign(z=0).iloc[r_init:r_end].reset_index(drop=True))
+                for name, df in df_lr.items()
+            ] + [("3d", df_3d['Pellet'][['x', 'y', 'z']].iloc[r_init:r_end].reset_index(drop=True))]
             pellet_dfs.append(pd.DataFrame(
-                {
-                    (w, c): [o[c].loc[:30].mean()]
-                    for c in 'xyz'
-                    for w, o in (("left", l), ("right", r), ("3d", three_d))
-                },
+                {(w, c): [o[c].loc[:30].mean()] for c in 'xyz' for w, o in views},
                 columns=columns,
             ))
 

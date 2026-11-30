@@ -60,13 +60,14 @@ from reachaq.core.logging import get_verbose_logger
 from reachaq.inference.multires_calibration.geometry import PresetGeometry
 from reachaq.inference.multires_calibration.library import derived_root, read_settings
 from reachaq.inference.multires_calibration.store import load_index, load_preset_set
+# Re-exported: these lived here before the live path shared them.
+from reachaq.inference.triangulation import MIN_VIEWS, triangulate_dlt, undistort_normalised  # noqa: F401
 
 logger = get_verbose_logger(__name__)
 
 POINTS3D_FILE = "points3d.h5"
 REPROJECTIONS_FILE = "reprojections.h5"
 REPORT_FILE = "offline3d_report.json"
-MIN_VIEWS = 2
 NOT_IN_CALIBRATION = "not in the session's calibration"
 NO_POSE_FILE = "no 2D pose file"
 
@@ -86,8 +87,6 @@ SPINCAM_DEFAULT_GEOMETRY = dict(hbin=4, width=256, height=256, offsetx=52, offse
 BLOCK_FRAMES = 20_000
 # Frames per HDF5 chunk of the outputs.
 _H5_CHUNK_FRAMES = 1_000
-# Points triangulated per batch: the DLT matrices of a batch take 64 * cameras bytes each.
-_CHUNK = 50_000
 
 # The residual histograms: confidence in hundredths (rows) by residual (columns). The residual
 # bins are [0, 1e-4) px, 400 per decade from 1e-4 to 1e4 px, and [1e4, inf).
@@ -133,56 +132,6 @@ def load_anipose_toml(path: Path) -> Tuple[Optional[str], List[TomlCamera]]:
 
 
 # --- triangulation ------------------------------------------------------------------------
-
-def undistort_normalised(points: np.ndarray, camera: TomlCamera) -> np.ndarray:
-    """(..., 2) pixels to normalised coordinates, undistorted; NaN stays NaN."""
-    points = np.asarray(points, float)
-    flat = points.reshape(-1, 2)
-    finite = np.isfinite(flat).all(axis=1)
-    out = np.full_like(flat, np.nan)
-    if finite.any():
-        # The iterative form, run to convergence: the default 5 iterations leave
-        # hundredths of a pixel near the image edge at the rig's distortion.
-        criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 50, 1e-12)
-        out[finite] = cv2.undistortPointsIter(
-            flat[finite].reshape(-1, 1, 2), camera.matrix, camera.distortions, None, None, criteria
-        ).reshape(-1, 2)
-    return out.reshape(points.shape)
-
-
-def triangulate_dlt(points: np.ndarray, projections: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    """N-view DLT: (n_cams, n_frames, n_kp, 2) points and (n_cams, 3, 4) projections -> (n_frames, n_kp, 3).
-
-    A view counts where `mask` (n_cams, n_frames, n_kp) is true and its point is finite. Each
-    view gives the two rows x * P[2] - P[0] and y * P[2] - P[1]; a view that does not count
-    gives zero rows, which leave the solution unchanged. The point is the right singular
-    vector of the smallest singular value, dehomogenised. NaN where fewer than 2 views count.
-    """
-    points = np.asarray(points, float)
-    projections = np.asarray(projections, float)
-    n_cams, n_frames, n_kp, _ = points.shape
-    if projections.shape != (n_cams, 3, 4):
-        raise ValueError(f"expected {n_cams} projections of shape (3, 4), got {projections.shape}")
-    valid = (np.asarray(mask, bool) & np.isfinite(points).all(axis=-1)).reshape(n_cams, -1)
-    flat = np.where(valid[..., None], points.reshape(n_cams, -1, 2), 0.0)
-    out = np.full((flat.shape[1], 3), np.nan)
-    for start in range(0, flat.shape[1], _CHUNK):
-        x = flat[:, start:start + _CHUNK]  # (C, N, 2)
-        w = valid[:, start:start + _CHUNK]
-        enough = w.sum(axis=0) >= MIN_VIEWS
-        if not enough.any():
-            continue
-        rows = x[..., :, None] * projections[:, None, 2:3, :] - projections[:, None, :2, :]  # (C, N, 2, 4)
-        rows = rows * w[..., None, None]
-        A = rows.transpose(1, 0, 2, 3).reshape(x.shape[1], 2 * n_cams, 4)[enough]
-        homogeneous = np.linalg.svd(A)[2][:, -1, :]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            xyz = homogeneous[:, :3] / homogeneous[:, 3:]
-        block = out[start:start + _CHUNK]
-        block[enough] = xyz
-    out[~np.isfinite(out).all(axis=1)] = np.nan
-    return out.reshape(n_frames, n_kp, 3)
-
 
 def project(points3d: np.ndarray, camera: TomlCamera) -> np.ndarray:
     """(..., 3) motor-frame points to (..., 2) pixels of `camera`, with its distortion; NaN stays NaN."""

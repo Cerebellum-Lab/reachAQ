@@ -699,10 +699,29 @@ def test_intersession_live_3d_switched_off_is_not_refused(tmp_path, monkeypatch)
     _write_metadata(project, _metadata(IN_SECOND_WINDOW, id=index.id, preset="512x512_bin2",
                                        live3dDisabledReason=LIVE_3D_OFF,
                                        live3d={"enabled": False, "disabledReason": LIVE_3D_OFF}))
-    seen = _capture_process_raw_data(monkeypatch)
+    seen = _capture_session_reach_3d(monkeypatch)
     with pytest.raises(_Stop):
         intersession_process(project, calib_root=root)
-    assert seen["preset"].geometry == PRESETS[1]
+    assert seen["folder"] == folder
+
+
+def _capture_session_reach_3d(monkeypatch) -> dict:
+    """Stand in for the every-camera reach 3D: record what it was handed, then stop the run."""
+    seen = {}
+
+    def fake(project, location, folder, metadata, **kwargs):
+        seen.update(folder=folder, metadata=metadata)
+        raise _Stop
+
+    monkeypatch.setattr(intersession_module, "session_reach_3d", fake)
+    return seen
+
+
+def _touch_pose_files(project, names):
+    for name in names:
+        path = Path(project.get_intersession_pose_path(name))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
 
 
 def test_intersession_live_3d_off_without_a_preset_reads_the_recorded_geometry(tmp_path, monkeypatch):
@@ -713,10 +732,13 @@ def test_intersession_live_3d_off_without_a_preset_reads_the_recorded_geometry(t
     data = _metadata(IN_SECOND_WINDOW, id=index.id, preset=None, live3dDisabledReason=LIVE_3D_OFF)
     data["configuration"] = {"cameras": [{"name": cam, "params": _params(PRESETS[1])} for cam in ("left", "right")]}
     _write_metadata(project, data)
-    seen = _capture_process_raw_data(monkeypatch)
+    seen = _capture_session_reach_3d(monkeypatch)
     with pytest.raises(_Stop):
         intersession_process(project, calib_root=root)
-    assert seen["preset"].geometry == PRESETS[1]
+    from reachaq.inference.analysis.session_3d import session_cameras
+    _touch_pose_files(project, ("left", "right"))
+    project.camera_names = ["left", "right"]
+    assert session_cameras(project, seen["folder"], seen["metadata"]).geometries == (PRESETS[1], PRESETS[1])
 
 
 def test_intersession_live_3d_off_with_a_swapped_left_is_refused(tmp_path, monkeypatch):
@@ -730,10 +752,10 @@ def test_intersession_live_3d_off_with_a_swapped_left_is_refused(tmp_path, monke
         "right": {"serial": "21000002", "inCalibration": True, "uncalibratedReason": None},
     }
     _write_metadata(project, data)
-    seen = _capture_process_raw_data(monkeypatch)
-    with pytest.raises(CalibrationResolutionError, match="left: swapped"):
+    _touch_pose_files(project, ("left", "right"))
+    # Left is left out with its reason; right alone cannot give 3D.
+    with pytest.raises(CalibrationGeometryError, match="left: swapped"):
         intersession_process(project, calib_root=root)
-    assert seen == {}
 
 
 def test_intersession_live_3d_off_with_unreadable_recorded_params_is_refused(tmp_path, monkeypatch):
@@ -744,11 +766,10 @@ def test_intersession_live_3d_off_with_unreadable_recorded_params_is_refused(tmp
     data["configuration"] = {"cameras": [{"name": "left", "params": {"hbin": 2, "vbin": 4}},
                                          {"name": "right", "params": _params(PRESETS[1])}]}
     _write_metadata(project, data)
-    seen = _capture_process_raw_data(monkeypatch)
-    # Never read at the live set or the base preset as a guess.
-    with pytest.raises(CalibrationGeometryError, match="recorded geometry of left and right is unknown"):
+    _touch_pose_files(project, ("left", "right"))
+    # Never read at the live set or the base preset as a guess: left is left out, with why.
+    with pytest.raises(CalibrationGeometryError, match="left: its recorded camera geometry cannot be read"):
         intersession_process(project, calib_root=root)
-    assert seen == {}
 
 
 def test_offline_3d_runs_for_a_session_without_a_left_right_pair(tmp_path, caplog):
@@ -759,8 +780,8 @@ def test_offline_3d_runs_for_a_session_without_a_left_right_pair(tmp_path, caplo
     project, session, metadata = _recorded_session(
         tmp_path, entry, {"a": "31000001", "b": "31000002", "c": "31000003"}, X, rig=rig, live=LIVE_ABC)
     _write_metadata(project, metadata)
-    # The left-right step has no pair to read: it is refused, and offline 3D runs regardless.
-    with caplog.at_level(logging.WARNING), pytest.raises(CalibrationGeometryError, match="left and right"):
+    # Reach 3D has no offline 2D pose files to read: it is refused, and offline 3D runs regardless.
+    with caplog.at_level(logging.WARNING), pytest.raises(CalibrationGeometryError, match="fewer than 2"):
         intersession_process(project, calib_root=config)
     assert "the earlier analysis step of session" in caplog.text and "runs regardless" in caplog.text
     assert "the left-right 3D of session" not in caplog.text, "a segmentation failure is not a left-right failure"
@@ -781,7 +802,7 @@ def test_offline_3d_of_a_calibration_outside_the_library_derives_into_the_sessio
                                                    geometries={"camera4": PresetGeometry(2, 300, 200, 12, 40)})
     metadata["hardware"]["configured"]["calibration3d"]["preset"] = BASE.name
     _write_metadata(project, metadata)
-    monkeypatch.setattr(intersession_module, "process_raw_data", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(intersession_module, "session_reach_3d", lambda *args, **kwargs: (None, None))
 
     def stop(**kwargs):
         raise _Stop
@@ -806,7 +827,7 @@ def test_intersession_runs_offline_3d_after_2d_processing(tmp_path, monkeypatch)
     metadata["boundary"] = {"startWallTime": IN_SECOND_WINDOW.timestamp()}
     _write_metadata(project, metadata)
     calls = []
-    monkeypatch.setattr(intersession_module, "process_raw_data",
+    monkeypatch.setattr(intersession_module, "session_reach_3d",
                         lambda *args, **kwargs: calls.append("2d") or (None, None))
     monkeypatch.setattr(intersession_module, "session_offline_3d",
                         lambda project, folder, data, *, library_dir, derived_dir: calls.append(
@@ -830,7 +851,7 @@ def _recorded_order(tmp_path, monkeypatch):
     project = _project(tmp_path)
     _write_metadata(project, _metadata(IN_SECOND_WINDOW, id=entry.name, preset=BASE.name))
     calls = []
-    monkeypatch.setattr(intersession_module, "process_raw_data",
+    monkeypatch.setattr(intersession_module, "session_reach_3d",
                         lambda *args, **kwargs: calls.append("2d") or (None, None))
     monkeypatch.setattr(intersession_module, "segment_reaches", lambda **kwargs: calls.append("segment") or {
         "pellets_consumed": 0, "reach_events": [], "other_events": []})
@@ -865,7 +886,7 @@ def test_intersession_offline_3d_failure_does_not_stop_the_session(tmp_path, mon
     entry = _entry(config)
     project = _project(tmp_path)
     _write_metadata(project, _metadata(IN_SECOND_WINDOW, id=entry.name, preset=BASE.name))
-    monkeypatch.setattr(intersession_module, "process_raw_data", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(intersession_module, "session_reach_3d", lambda *args, **kwargs: (None, None))
 
     def broken(*args, **kwargs):
         raise ValueError("a broken pose file")

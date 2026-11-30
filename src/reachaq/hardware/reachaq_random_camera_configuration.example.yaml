@@ -2,7 +2,7 @@
 # Use this when you want the app to start without physical camera hardware.
 
 !SystemConfiguration
-version: 59
+version: 60
 cameras:
 - !CameraConfiguration
   id: 0

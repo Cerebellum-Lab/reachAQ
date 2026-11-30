@@ -114,3 +114,18 @@ def test_a_new_body_under_a_calibrated_name_is_swapped_unless_the_old_body_is_el
     # left's calibrated body is now configured as camera4: left is a new camera, not a swap.
     moved = match_cameras(calibration, {"left": "9", "right": "2", "camera4": "1"})
     assert moved.reasons == {"left": NOT_IN_CALIBRATION} and moved.calibrated == {"right": "right", "camera4": "left"}
+
+
+def test_without_serials_cameras_named_by_id_match_by_slot_then_by_the_slot_s_old_label():
+    # A calibration made before ids: left, right and camera4, no serials, no recorded slots.
+    old = [_cal("left", None), _cal("right", None), _cal("camera4", None)]
+    # christielab10's ids: camera2 is slot 4 (once "camera4"), camera3 slot 0 (left), camera4 slot 1 (right).
+    configured = {"camera2": None, "camera3": None, "camera4": None}
+    slots = {"camera2": 4, "camera3": 0, "camera4": 1}
+    match = match_cameras(old, configured, slots)
+    # Never "camera4" the id against "camera4" the old label of another slot.
+    assert match.calibrated == {"camera2": "camera4", "camera3": "left", "camera4": "right"}
+    # A calibration that recorded its slots is matched by them, whatever the names.
+    recorded = [dict(_cal("camera1", None), camera_id=4), dict(_cal("camera2", None), camera_id=0)]
+    match = match_cameras(recorded, {"camera2": None, "camera3": None}, {"camera2": 4, "camera3": 0})
+    assert match.calibrated == {"camera2": "camera1", "camera3": "camera2"}
