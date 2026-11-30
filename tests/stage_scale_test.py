@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 import yaml
 
-from reachaq.app.model.dcs_state import stage_scale_of
+from reachaq.app.model.dcs_state import DcsState, dcs_state, stage_scale_of
 from reachaq.behavior import PelletDeviceProtocol, SystemMachine
 from reachaq.core import Offset3DTuple
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
@@ -131,10 +131,55 @@ def test_stage_scale_of_an_index_with_per_axis_scales_uses_them():
     assert stage_scale_of(index) == (0.98, 1.0, 0.99)
 
 
-@pytest.mark.parametrize("scale", [0.0, -1.0, math.nan])
-def test_stage_scale_of_a_bad_index_raises(scale):
+@pytest.mark.parametrize("scale", [0.0, -1.0, math.nan, math.inf, 0.2, 0.89, 1.11, 5.0])
+def test_stage_scale_of_a_bad_or_implausible_index_raises(scale):
     with pytest.raises(ValueError, match="stage scale"):
         stage_scale_of(SimpleNamespace(id="a", motor_scale=scale, stage_axis_scale=None))
+
+
+@pytest.mark.parametrize("per_axis", [(0.98, 1.0), (0.98, math.nan, 1.0), (0.98, 1.0, 1.0, 1.0), (0.98, 1.0, 0.5)])
+def test_stage_scale_of_a_bad_per_axis_scale_raises(per_axis):
+    with pytest.raises(ValueError, match="stage scale"):
+        stage_scale_of(SimpleNamespace(id="a", motor_scale=0.99, stage_axis_scale=per_axis))
+
+
+def test_stage_scale_of_an_affine_calibration_without_per_axis_scales_warns(caplog):
+    index = SimpleNamespace(id="a", motor_scale=0.99, stage_axis_scale=None, capture={"placement": "affine"})
+    with caplog.at_level("WARNING"):
+        assert stage_scale_of(index) == (0.99, 0.99, 0.99)
+    assert "affine" in caplog.text
+
+
+# A DCS whose recorded scale is not the active calibration's is stale: one saved before the
+# scale was recorded would otherwise stay valid and move the stage 1.5 % short.
+
+ACTIVE = SimpleNamespace(id="758099aeed5f49f49ab9e161fc2a72e7", motor_scale=S, stage_axis_scale=None, capture={})
+
+
+def test_a_dcs_recording_the_active_scale_is_valid():
+    assert dcs_state(_dcs(), ACTIVE) is DcsState.VALID
+
+
+def test_a_dcs_saved_before_the_scale_was_recorded_is_stale():
+    assert dcs_state(_dcs(scale=(1, 1, 1)), ACTIVE) is DcsState.STALE
+
+
+def test_a_unit_dcs_is_valid_under_a_calibration_measuring_unit_scale():
+    assert dcs_state(_dcs(scale=(1, 1, 1)), SimpleNamespace(**{**vars(ACTIVE), "motor_scale": 1.0})) is DcsState.VALID
+
+
+def test_any_dcs_is_stale_when_the_active_scale_is_unusable():
+    assert dcs_state(_dcs(), SimpleNamespace(**{**vars(ACTIVE), "motor_scale": 0.5})) is DcsState.STALE
+
+
+def test_a_file_with_an_unusable_scale_does_not_load(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    _dcs().to_file(path)
+    data = yaml.safe_load(path.read_text())
+    data["stage_scale"] = [0.0, 1.0, 1.0]
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="stage_scale"):
+        DiamondTriangleOffsetConfig.from_file(path)
 
 
 # The intersession shift (DCS, true mm) becomes relative SETs (commanded mm).
@@ -157,6 +202,15 @@ def test_the_shift_is_sent_divided_by_the_stage_scale():
     (y,), _ = device.set_y.call_args
     assert math.isclose(x, flips[0] / S) and math.isclose(y, 6.0 * flips[1] / S)
     device.set_z.assert_not_called()
+
+
+def test_the_shift_is_refused_without_a_dcs():
+    # The DCS is held off (stale, or live 3D off) after the session's send position was taken.
+    machine, device = _machine(None)
+    assert "no coordinate system" in SystemMachine._apply_processed_shift_xyz(machine, Offset3DTuple(1.0, 6.0, 0.0))
+    device.refuse_shift_outside_travel.assert_not_called()
+    device.set_x.assert_not_called()
+    device.set_y.assert_not_called()
 
 
 def test_the_shift_with_a_unit_dcs_is_sent_as_before():

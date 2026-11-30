@@ -652,9 +652,15 @@ These stay in commanded mm:
 - the move_config sequences;
 - the calibration waypoints.
 
-A DCS file without `stage_scale` converts by the axis signs alone, as before. Only
-redoing DCS records the scale. Animal positions saved in DCS keep their values, so after
-the redo a position d mm from the DCS reference lands about d·1.5 % from where it did.
+A DCS whose recorded `stage_scale` is not the active calibration's scale is out of
+date. That includes a DCS saved before the scale was recorded, under any calibration that
+measures a scale other than 1. Record is blocked until DCS is redone, as for a DCS
+measured against another calibration. A legacy calibration has scale 1, so its DCS is
+unaffected. A calibration whose scale is more than 10 % from 1 on any axis is refused
+for DCS, because its stage fit is not usable for moves. With no usable DCS, the
+intersession shift is refused, not sent by the axis signs alone. Animal positions and
+shift y-limits saved in DCS keep their values, so after the redo a position d mm from
+the DCS reference lands about d·1.5 % from where it did.
 That is about 0.15 mm at 10 mm on christielab10. Shear between the stage axes (axis
 angles other than 90°) is not corrected; the quality report warns about it. Design:
 `docs/design/stage-scale.md`.

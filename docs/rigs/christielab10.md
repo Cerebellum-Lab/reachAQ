@@ -116,7 +116,13 @@ Deploy steps:
 2. Redo Tools → Calibrate Coordinate System.
 3. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.98537, 0.98537, 0.98537]`.
 
-Animal pellet positions saved in DCS are not migrated. After the redo each one lands
-about 1.5 % of its distance from the DCS reference away from before, which is about
-0.15 mm at 10 mm, and is re-tuned in normal use. Manual Set/Send in motor coordinates,
+Animal pellet positions saved in DCS are not migrated, and neither are the animal's
+shift y-limits (`target_y_limit`). After the redo each one lands about 1.5 % of its
+distance from the DCS reference away from before, which is about 0.15 mm at 10 mm, and
+is re-tuned in normal use.
+
+**Rollback:** code from before the correction (v4.1.0 or earlier) cannot read a DCS file
+that holds `stage_scale`. Loading the configuration fails with a TypeError. Before
+rolling back, restore the DCS backup taken before the redo, or delete the `stage_scale`
+line and redo DCS after the rollback. Manual Set/Send in motor coordinates,
 the travel limits and the arm sequences stay in commanded mm.

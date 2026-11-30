@@ -11,7 +11,6 @@ from reachaq.core.analysis import ReachAnalysis
 from reachaq.core.logging import get_verbose_logger
 from reachaq.core.interfaces import (CaptureAnalysisResult, RecordingEndingReason)
 from reachaq.core.pose_elements import SceneElement, AllHandsParts
-from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 
 from reachaq.inference import PoseResponse, InferenceCommandMessageKind
 from reachaq.inference.analysis import IntersessionResponse
@@ -579,14 +578,15 @@ class SystemMachine(StateMachine):
         if not algo.intersession_pellet_shift_enabled:
             logger.debug("intersession_pellet_shift_enabled False")
             return "the intersession shift is disabled"
-        # The shift is in DCS (true mm); set_x/y/z take motor (commanded) mm. With no DCS
-        # the class gives the axis flips and no stage scale, though no shift reaches here
-        # then: a session without a DCS send position skips its trial results.
+        # The shift is in DCS (true mm); set_x/y/z take motor (commanded) mm, and only the
+        # DCS converts between them. It is None while held off (stale, or live 3D off), which
+        # can happen after the session's DCS send position was taken: the shift is refused.
         cfg = algo.diamond_triangle_config
         if cfg is None:
-            delta = Offset3DTuple(*(val * flip for val, flip in zip(shift, DiamondTriangleOffsetConfig.flips_motor_diamond)))
-        else:
-            delta = cfg.motor_delta(shift)
+            logger.error("Not applying the pellet send_position shift %s: no coordinate system (DCS) "
+                         "to convert it to motor coordinates", shift.round(1))
+            return "no coordinate system to convert the shift"
+        delta = cfg.motor_delta(shift)
         # All axes or none: a shift applied on some axes only would present at a position
         # neither the old one nor the shifted one.
         if dev.refuse_shift_outside_travel(delta):

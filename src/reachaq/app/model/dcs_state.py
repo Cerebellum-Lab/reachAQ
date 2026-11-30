@@ -18,7 +18,15 @@ from enum import Enum
 from typing import Iterable, Optional, Tuple
 
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
+from reachaq.core.logging import get_verbose_logger
 from reachaq.inference.multires_calibration.store import CalibrationIndex
+
+logger = get_verbose_logger(__name__)
+
+#: The largest stage-scale error a calibration may claim, per axis (|scale - 1|). A real
+#: stage is within a few percent of its nominal 48/19.7 mm per turn; a scale beyond this
+#: is a degenerate fit, and DCS moves divided by it would go far from where they should.
+STAGE_SCALE_BOUND = 0.1
 
 #: Why DCS-space coordinates are unusable while DCS is stale, whichever calibration is active:
 #: the reason Record is blocked.
@@ -35,20 +43,28 @@ def stage_scale_of(index: Optional[CalibrationIndex]) -> Tuple[float, float, flo
     commanded mm along each motor axis. That is the index's stage_axis_scale when it has one
     (a per-axis placement fit), else its motor_scale on every axis; (1, 1, 1) for a legacy
     calibration (None), whose frame was scaled by the board alone and never measured the
-    stage. Raises ValueError for a scale that is not positive and finite: moves converted
-    with it would go anywhere."""
+    stage. Raises ValueError for a scale that is not three finite numbers within
+    STAGE_SCALE_BOUND of 1: moves converted with it would go far from where they should."""
     if index is None:
         return (1.0, 1.0, 1.0)
     per_axis = getattr(index, "stage_axis_scale", None)
+    if per_axis is None and (getattr(index, "capture", None) or {}).get("placement") == "affine":
+        # Written before the per-axis scale was recorded: motor_scale is the geometric mean
+        # of the axes, wrong on each by the fit's anisotropy.
+        logger.warning("calibration %s has an affine stage placement but no per-axis scale; "
+                       "using motor_scale %s on every axis", index.id, index.motor_scale)
     scale = tuple(float(v) for v in per_axis) if per_axis is not None else (float(index.motor_scale),) * 3
-    if len(scale) != 3 or not all(math.isfinite(v) and v > 0 for v in scale):
-        raise ValueError(f"calibration {index.id}: stage scale {scale} is not three positive finite numbers")
+    if len(scale) != 3 or not all(math.isfinite(v) and abs(v - 1.0) <= STAGE_SCALE_BOUND for v in scale):
+        raise ValueError(f"calibration {index.id}: stage scale {scale} is not three numbers within "
+                         f"{STAGE_SCALE_BOUND} of 1 (true mm per commanded mm); its stage fit is not usable for moves")
     return scale
 
 
 class DcsState(Enum):
     VALID = "valid"
-    STALE = "stale"  # measured against another 3D calibration than the active one
+    # measured against another 3D calibration than the active one, or recorded another
+    # stage scale than the active one measures (a DCS saved before the scale was recorded)
+    STALE = "stale"
     MISSING = "missing"  # none loaded, or not fully valid
 
 
@@ -60,11 +76,27 @@ def dcs_state(
     """The state of `cfg` against the active calibration, whose index is None for a legacy one.
 
     `same_fit_ids` are other ids with the active calibration's fit (library.fit_lineage); a
-    DCS measured against any of them is as valid as one measured against the active id."""
+    DCS measured against any of them is as valid as one measured against the active id.
+
+    A DCS that fits by id must also record the stage scale the active calibration measures
+    (stage_scale_of): one saved before the scale was recorded reads as (1, 1, 1) and would
+    move the stage motor_scale short, so it is stale until redone. So is any DCS when the
+    active calibration's scale is unusable."""
     if cfg is None or not cfg.fully_valid:
         return DcsState.MISSING
     if active_index is None:
         # A recorded id means a format-2 frame, which a legacy calibration is not.
         return DcsState.STALE if cfg.calibration_id is not None else DcsState.VALID
     fits = cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)
-    return DcsState.VALID if fits else DcsState.STALE
+    if not fits:
+        return DcsState.STALE
+    try:
+        expected = stage_scale_of(active_index)
+    except ValueError as error:
+        logger.error("coordinate system unusable: %s", error)
+        return DcsState.STALE
+    if not all(math.isclose(a, b, rel_tol=1e-9) for a, b in zip(cfg.stage_scale, expected)):
+        logger.warning("coordinate system records stage scale %s, the active calibration measures %s: redo it",
+                       tuple(cfg.stage_scale), expected)
+        return DcsState.STALE
+    return DcsState.VALID

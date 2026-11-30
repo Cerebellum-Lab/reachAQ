@@ -734,6 +734,14 @@ class MainWindow(QMainWindow):
             logger.error("%s", refusal)
             QMessageBox.warning(self, "Calibrate Coordinate System", refusal)
             return
+        try:
+            # Checked before anything says it succeeded; recorded below with the calibration id.
+            stage_scale_of(app_model.active_calibration_index)
+        except ValueError as error:
+            self._post_api_event(ApiEventKind.calibrationDcsFailed, dict(reason="StageScale"))
+            logger.error("Coordinate-system calibration failed: %s", error)
+            QMessageBox.warning(self, "Calibrate Coordinate System", str(error))
+            return
         # success
         self._post_api_event(ApiEventKind.calibrationDcsCompleted)
         algo = app_model.behavior.algorithm

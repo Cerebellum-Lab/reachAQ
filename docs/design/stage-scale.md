@@ -55,7 +55,12 @@ only conversion outside it, and it moves onto the same per-axis factor.
    scale it was saved under.
    - A file without the key loads as (1, 1, 1) and is saved back without it.
    - DCS staleness already ties a DCS to its calibration's fit (same id or the same fit
-     lineage, so the same s). No new staleness rule is needed.
+     lineage, so the same s). On top of that, a DCS whose recorded scale differs from
+     `stage_scale_of(active index)` is STALE. Without this rule, a DCS saved before the
+     scale was recorded would stay VALID and still move 1.5 % short.
+   - `stage_scale_of` refuses a scale more than 0.1 from 1 on any axis
+     (`STAGE_SCALE_BOUND`), a degenerate fit. It warns when an affine calibration has
+     no per-axis scale. DCS measurement checks the scale before reporting success.
 3. **Per-axis (affine) placement.** An affine fit's per-axis scales are not stored today:
    calibration.yaml holds only `motor_scale` = ∛det A.
    - New calibrations write `stage_axis_scale: [sx, sy, sz]` (`placement.axis_scale`, the
@@ -67,9 +72,9 @@ only conversion outside it, and it moves onto the same per-axis factor.
      it. The quality report already warns about it. christielab10 measures 90.00°.
 4. **Shift.** `_apply_processed_shift_xyz` computes the per-axis delta with
    `cfg.motor_delta(shift)` and uses it for both `refuse_shift_outside_travel` and the
-   relative `set_x/y/z`. With no DCS (the class fallback) it keeps flips only. That case
-   cannot shift in practice: with no DCS there is no `dcs_send_position`, so the trial
-   result is skipped.
+   relative `set_x/y/z`. With no DCS the shift is refused. This can happen when the
+   DCS is held off (stale, or live 3D off) after the session's DCS send position was
+   taken.
 5. **Calibration capture** (`plan_waypoints`, `scout_plan`) keeps converting through the
    DCS. With a scaled DCS the hand-written DCS move list lands 1/s further from
    `used_position`, which is correct in true mm. The recorded waypoints stay commanded
@@ -80,7 +85,12 @@ only conversion outside it, and it moves onto the same per-axis factor.
 - christielab10's DCS file has no calibration_id, so it is already STALE against 758099ae
   and must be redone. The redo writes `stage_scale: [0.98537, 0.98537, 0.98537]`
   (and `frame: motor` once camera independence lands).
-- Animal DCS positions saved under the old, unscaled DCS are read through the new one
+- Rollback: older code raises TypeError on a DCS file that holds `stage_scale`, so a
+  rollback restores the pre-redo DCS backup (docs/rigs/christielab10.md).
+- Per-axis factor: `axis_scale` is the column norm of A, and the exact diagonal is
+  diag(RᵀA). The two agree for orthogonal axes and differ by about (δθ/2)² under shear,
+  about 8e-5 at 1°, which is ignored.
+- Animal DCS positions (and shift y-limits) saved under the old, unscaled DCS are read through the new one
   after the redo. A position Δ commanded mm from `used_position` moves by Δ·(1/s − 1),
   about 0.15 mm at 10 mm. The DCS redo already re-homes those positions, so this adds a
   small term and no new rule. No migration is proposed.
