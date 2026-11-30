@@ -130,7 +130,8 @@ Deploy steps:
 3. Redo Tools → Calibrate Coordinate System.
 4. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.9853, 0.9986, 0.9873]`.
 
-Changing `stage_axis_scale` later makes the DCS out of date until it is redone.
+The app reads `stage_axis_scale` when it loads the calibration, so restart it after an
+edit. A changed value makes the DCS out of date until it is redone.
 
 Animal pellet positions saved in DCS are not migrated, and neither are the animal's
 shift y-limits (`target_y_limit`). After the redo each one on x or z lands about 1.5 % of its

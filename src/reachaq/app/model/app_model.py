@@ -206,7 +206,9 @@ INTERTRIAL_ANALYSIS_BLOCK_NAME = "intertrial_analysis"
 # The name a training plan's between-trials pause holds the pellet send under.
 TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
-from reachaq.app.model.dcs_state import STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason
+from reachaq.app.model.dcs_state import (
+    STAGE_SCALE_SETTING, STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason,
+)
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
 from reachaq.app.model.hardware_model import HardwareModel
@@ -1239,6 +1241,9 @@ class AppModel(ObservableObject):
         self._active_calibration_format: Optional[Union[int, str]] = None
         self._calibration_unreadable: Optional[str] = None
         self._live_3d_setting: Optional[bool] = None
+        # The library settings' measured stage scale, read with the live 3D setting (once per
+        # calibration load and by the live 3D setter): {STAGE_SCALE_SETTING: value} when set.
+        self._stage_scale_settings: Dict[str, Any] = {}
         # {name, sha256} of the camera offsets file the active calibration loaded, None for zero offsets.
         self._active_offsets_file: Optional[Dict[str, str]] = None
         # What the operator confirmed (SetupDifference.confirmable), for one recording start:
@@ -2535,8 +2540,18 @@ class AppModel(ObservableObject):
         return library_root(Path(self._preferences.configuration_location).expanduser())
 
     def _read_live_3d_setting(self) -> bool:
-        value = read_settings(self.calibration_library_root).get(_LIVE_3D_SETTING, True)
+        settings = read_settings(self.calibration_library_root)
+        # Read here, so the stage scale follows the same once-per-load rule (stage_scale_settings).
+        self._stage_scale_settings = (
+            {STAGE_SCALE_SETTING: settings[STAGE_SCALE_SETTING]} if STAGE_SCALE_SETTING in settings else {})
+        value = settings.get(_LIVE_3D_SETTING, True)
         return value if isinstance(value, bool) else True
+
+    @property
+    def stage_scale_settings(self) -> Dict[str, Any]:
+        """The library settings' measured stage scale as the last calibration load read it
+        (dcs_state.stage_scale_of): what DCS records when measured and is checked against."""
+        return dict(self._stage_scale_settings)
 
     @property
     def live_3d_enabled(self) -> bool:
@@ -3221,7 +3236,7 @@ class AppModel(ObservableObject):
             algo = self._behavior.algorithm
             loaded = algo.loaded_diamond_triangle_config
             same_fit = self._same_fit_ids(loaded)
-            settings = self.library_settings()  # its stage_axis_scale, when measured on the rig
+            settings = self._stage_scale_settings  # read with the calibration, not here
             state = dcs_state(loaded, self._active_calibration_index, same_fit, settings)
             prev_reason = self._dcs_stale_reason
             self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit, settings)
