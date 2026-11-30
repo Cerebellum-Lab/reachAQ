@@ -120,3 +120,26 @@ def test_presence_column(columns, name, position, expected):
 def test_a_third_camera_needs_its_own_timing_column():
     with pytest.raises(ValueError, match="frame_present_camera4"):
         presence_column(["frame_present_primary", "frame_present_secondary"], "camera4", 2)
+
+
+def test_intersession_inference_writes_every_posed_recording_camera(tmp_path):
+    from datetime import datetime
+    from pathlib import Path
+
+    from reachaq.core import ProjectInfo
+    from reachaq.inference.analysis.intersession_inference import intersession_inference
+
+    project = ProjectInfo(root=(tmp_path / "Data").as_posix(), device_id="rig", when=datetime(2026, 11, 30), session=1)
+    project.camera_names = ["left", "right", "camera4", "stimCam"]
+    Path(project.get_intersession_pose_path("left")).parent.mkdir(parents=True, exist_ok=True)
+    queue = ["camera4", "left", "right"]  # posed, in queue order; the stimCam is not
+    parts = ["Pellet", "Nose"]
+    frames = 4
+    data = np.zeros((frames * len(queue), len(parts) * 3))
+    for slot in range(len(queue)):
+        data[slot::len(queue), 0] = slot  # Pellet x says which camera the row is
+    intersession_inference(data, parts, project, queue)
+    for slot, name in enumerate(queue):
+        df = pd.read_hdf(project.get_intersession_pose_path(name))
+        assert (df[("Pellet", "x")] == slot).all() and len(df) == frames
+    assert not Path(project.get_intersession_pose_path("stimCam")).exists()

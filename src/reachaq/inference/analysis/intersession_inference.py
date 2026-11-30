@@ -15,9 +15,10 @@ def intersession_inference(
     """
     Called once for pose data from all video frames passed to the pellet model.
 
-    Writes the pair it always has: the first two recording cameras in configuration
-    order (project.camera_names), here the first two of those that were posed. Each is
-    taken from its own slot in `camera_names`, never from slot positions 0 and 1.
+    Writes every posed recording camera's, in configuration order (project.camera_names):
+    reach detection with a format-3 calibration reads every calibrated camera, and the
+    left-right step reads left and right. Each is taken from its own slot in
+    `camera_names`, never from slot positions.
 
     :param pose_data: interleaved batch pose data from pellet model, one row per camera
         of `camera_names` in turn
@@ -27,7 +28,7 @@ def intersession_inference(
     :return: None
     """
     camera_names = list(camera_names)
-    pair = [name for name in project.camera_names if name in camera_names][:2]
+    pair = [name for name in project.camera_names if name in camera_names]
     if len(pair) < 2:
         raise ValueError(
             f"intersession inference needs two posed recording cameras; posed {camera_names},"
