@@ -632,8 +632,10 @@ example after rolling back to a legacy backup.
 positions are in commanded mm, the controller's nominal unit (48/19.7 mm per turn).
 The calibration measures how far the stage really moves per commanded mm: that is
 `motor_scale` in calibration.yaml, plus `stage_axis_scale` per axis from a per-view
-fit. christielab10's 758099ae measures 0.9854, so the stage moves 1.5 % short of the
-commanded distance.
+fit. A similarity fit forces one scale on all three axes. Where the stage is not
+uniform, a per-axis scale measured on the rig goes in `calibrations/settings.yaml` as
+`stage_axis_scale: [x, y, z]`, and it replaces the calibration's. christielab10 measures
+x 0.985, y 0.999 and z 0.987 (`docs/rigs/christielab10.md`).
 
 DCS records that scale as `stage_scale` in `diamond_triangle_offset.yaml` when it is
 measured. Every DCS-to-motor conversion divides by it, so a DCS move of 30 mm moves the

@@ -105,19 +105,35 @@ recorded here.
 
 ## Stage scale (calibration 758099ae)
 
-758099ae measures `motor_scale` 0.98537: the stage moves 1.5 % less than commanded on
-all three axes, with the axes 90.00° apart. Code with the stage-scale correction applies
-it once DCS is redone, and the redo records `stage_scale` in
-`diamond_triangle_offset.yaml`. The current DCS file has no `calibration_id`, so it is
-already out of date against 758099ae.
+758099ae's similarity fit gives one `motor_scale` of 0.98537 for all three axes. The
+stage is not uniform, though. A direct ChArUco measurement on 2026-11-30 (headless,
+14 verified waypoints, per-camera board pose) gave these true mm per commanded mm:
+
+| axis | 30 mm raw | 30 mm corrected | scale used |
+|---|---|---|---|
+| x | 0.9858 | 0.9848 | 0.9853 |
+| y | 1.0006 | 0.9966 | 0.9986 |
+| z (29 mm) | 0.9874 | 0.9872 | 0.9873 |
+
+x and z match a 48/20 lead against the host's 48/19.7 mm per turn (0.9850), and y is
+true. With 758099ae's single scale, y would be over-driven by about 1.1 %. The rig
+therefore sets the measured per-axis scale in `calibrations/settings.yaml`, which
+replaces the calibration's. Notes: side-session note `stage-scale-rig-check-20261130.md`.
+
+The current DCS file has no `calibration_id`, so it is already out of date against
+758099ae.
 
 Deploy steps:
 1. Deploy the code.
-2. Redo Tools → Calibrate Coordinate System.
-3. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.98537, 0.98537, 0.98537]`.
+2. Add `stage_axis_scale: [0.9853, 0.9986, 0.9873]` to `~/reachAQ/calibrations/settings.yaml`.
+   Older code ignores the key.
+3. Redo Tools → Calibrate Coordinate System.
+4. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.9853, 0.9986, 0.9873]`.
+
+Changing `stage_axis_scale` later makes the DCS out of date until it is redone.
 
 Animal pellet positions saved in DCS are not migrated, and neither are the animal's
-shift y-limits (`target_y_limit`). After the redo each one lands about 1.5 % of its
+shift y-limits (`target_y_limit`). After the redo each one on x or z lands about 1.5 % of its
 distance from the DCS reference away from before, which is about 0.15 mm at 10 mm, and
 is re-tuned in normal use.
 
