@@ -87,6 +87,16 @@ def triangulate_dlt(points: np.ndarray, projections: np.ndarray, mask: np.ndarra
 
 
 @dataclass(frozen=True)
+class LiveCamera:
+    """One camera of live 3D: its live-queue name, intrinsics at its live geometry and motor-frame pose."""
+
+    name: str
+    matrix: np.ndarray  # 3x3, in the camera's live pixels
+    distortions: np.ndarray  # 5
+    projection: np.ndarray  # 3x4 [R|t] to normalised coordinates, t in mm
+
+
+@dataclass(frozen=True)
 class ReferenceFrame:
     """raw = Q @ X_motor + q: the frame `raw` 3D points and the DCS offsets are in."""
 

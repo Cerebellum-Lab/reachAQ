@@ -96,7 +96,7 @@ def test_metadata_names_the_active_calibration(app_model, tmp_path):
     _configure_live_pair(app_model, **BASE_PARAMS)
     app_model.reload_calib(folder)
     index = app_model.active_calibration_index
-    assert index is not None and app_model._pose_algorithm.stereo_params is not None
+    assert index is not None and app_model._pose_algorithm.has_live_3d
 
     for session_scope in (True, False):
         calibration3d = _schema_2_view(_saved_calibration3d(app_model, tmp_path, session_scope=session_scope))
@@ -135,13 +135,13 @@ def test_metadata_names_a_legacy_calibration(app_model, calib_dir, tmp_path):
 
 def test_metadata_says_why_live_3d_was_off(app_model, tmp_path):
     folder = _write_multires(tmp_path / "reachAQ-calib" / DEFAULT_3D_CALIB_DIR_NAME)
-    # The operator moved the ROI: no preset of this calibration has these pixels.
-    _configure_live_pair(app_model, **{**BASE_PARAMS, "offsetx": 0, "offsety": 0})
+    # Unequal horizontal and vertical binning: no geometry of the calibration has these pixels.
+    _configure_live_pair(app_model, **{**BASE_PARAMS, "vbin": 2})
     with mock.patch.object(app_model, "on_error") as on_error:
         app_model.reload_calib(folder)
     (_, shown), = [call.args for call in on_error.call_args_list]
     index = app_model.active_calibration_index
-    assert app_model._pose_algorithm.stereo_params is None and index is not None
+    assert not app_model._pose_algorithm.has_live_3d and index is not None
 
     assert _schema_2_view(_saved_calibration3d(app_model, tmp_path)) == {
         "id": index.id,
