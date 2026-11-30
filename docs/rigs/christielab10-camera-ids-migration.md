@@ -26,6 +26,13 @@ ever activated again) is still the cameras in slots 0 and 1, now camera3 and cam
 
 ## 2. Deploy steps
 
+**First, a calibration that fits.** On 2026-11-30, 758099ae no longer fitted christielab10: the
+stage-scale capture triangulated the ChArUco board through it at about 16 px RMS (0.42 px when it
+was made on 2026-11-25), so a camera, lens or focus has changed. Ben: wait until the cameras are in
+their fully fixed position, then make a new 3-camera calibration and activate it. Do steps 5 and
+later (the DCS redo) only on that calibration; a DCS measured on 758099ae would go stale anyway when
+the new one is activated, and 3D through a calibration that does not fit means little.
+
 1. With the app closed, back up the configuration:
    `cp ~/reachAQ/system_configuration.yaml ~/reachAQ/system_configuration.yaml.bak-before-v60`
 2. Pull and install as for any release.
@@ -38,10 +45,15 @@ ever activated again) is still the cameras in slots 0 and 1, now camera3 and cam
    from calibration** gives camera4, left, right; put stimCam first by hand — and **Confirm order**).
 4. Start the app. No "Camera order" warning should appear; the camera panels read
    "camera1 · stimCam", "camera2 · camera4", "camera3 · left", "camera4 · right".
-5. **Redo the coordinate system** (Tools → Calibrate Coordinate System). Record is blocked until
-   then: the current `diamond_triangle_offset.yaml` records no calibration id and no frame, so it is
-   out of date under 758099ae. The redo writes `frame: motor` into the DCS configuration and the
-   offsets file (`~/reachAQ/calibrations/.offsets/758099ae…/camera_offsets-<UTC>.pkl`).
+5. **Switch live 3D on and redo the coordinate system.** christielab10 has `live3d: false` in
+   `~/reachAQ/calibrations/settings.yaml` today. Switch it on (Preferences → Behavior → Live 3D),
+   then run Tools → Calibrate Coordinate System. The current `diamond_triangle_offset.yaml` records
+   no calibration id and no frame, so under 758099ae it is out of date: while live 3D is on, Record
+   stays blocked until the redo (with live 3D off a stale DCS does not block Record, but the drift
+   monitor and DCS moves stay unavailable). The redo writes `frame: motor` into the DCS
+   configuration and the offsets file
+   (`~/reachAQ/calibrations/.offsets/758099ae…/camera_offsets-<UTC>.pkl`), and records the
+   calibration id.
 6. If a stimulation camera with a serial is attached to slot 3 later, its key changes from `slot3`
    to the serial: the app then warns that the order changed; confirm it again in Preferences.
 
