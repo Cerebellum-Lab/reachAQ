@@ -2571,6 +2571,9 @@ class AppModel(ObservableObject):
         logger.notice("live 3D is now %s", "on" if enabled else "off")
         self._reload_calib_guarded(self._active_calibration_dir, report=True)
         self.refresh_dcs_state()
+        # A stale DCS blocks Record only with live 3D on (recording_blockers), and stays stale
+        # through this switch, which refresh_dcs_state announces only when the state changes.
+        self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
 
     @_serialized_session_configuration
     def set_active_calibration(self, calibration_id: str, *, by: Optional[str] = None) -> Optional[str]:
@@ -4106,9 +4109,12 @@ class AppModel(ObservableObject):
                 "Live intertrial analysis requires live inference; enable live "
                 "inference or disable live intertrial analysis"
             )
-        if self._dcs_state is DcsState.STALE:
+        if self._dcs_state is DcsState.STALE and self.live_3d_enabled:
             # Its consumers are held off, and some (protocol positions) would use
             # DCS values as motor values instead; no session runs until DCS is redone.
+            # With live 3D switched off the DCS is held off anyway, stale or not, and
+            # moves given in DCS refuse with "live 3D is off" (_hand_dcs_to_hardware), as
+            # with a valid DCS and live 3D off, which records: a stale one need not block.
             blockers.append(STALE_RECORDING_BLOCKER)
         if self._protocol_runner.protocol_complete:
             blockers.append("Selected protocol is complete")
