@@ -119,6 +119,7 @@ from reachaq.inference.multires_calibration.library import (
     pointer_id,
     read_settings,
     set_active,
+    settings_path,
     update_settings,
     write_offsets,
 )
@@ -207,7 +208,7 @@ INTERTRIAL_ANALYSIS_BLOCK_NAME = "intertrial_analysis"
 TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
 from reachaq.app.model.dcs_state import (
-    STAGE_SCALE_SETTING, STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason,
+    SETTINGS_UNREADABLE, STAGE_SCALE_SETTING, STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason,
 )
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
@@ -677,6 +678,24 @@ def _load_camera_offsets(
     data = path_offsets.read_bytes()
     logger.info("live 3D camera offsets from %s", path_offsets)
     return pickle.loads(data), {"name": path_offsets.name, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _unreadable_settings(path: Path) -> Optional[str]:
+    """Why the library settings file at `path` cannot be read as a mapping; None when it is
+    missing, empty, or reads. read_settings gives {} for all of these alike."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as err:
+        return f"{type(err).__name__}: {err}"
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as err:
+        return f"YAML error: {' '.join(str(err).split())[:200]}"
+    if data is None or isinstance(data, dict):
+        return None
+    return f"not a mapping ({type(data).__name__})"
 
 
 def _readable_index(folder: Path) -> Optional[CalibrationIndex]:
@@ -2544,6 +2563,12 @@ class AppModel(ObservableObject):
         # Read here, so the stage scale follows the same once-per-load rule (stage_scale_settings).
         self._stage_scale_settings = (
             {STAGE_SCALE_SETTING: settings[STAGE_SCALE_SETTING]} if STAGE_SCALE_SETTING in settings else {})
+        if not settings:
+            # read_settings gives {} for a missing, empty or unreadable file alike; only the
+            # last hides a stage_axis_scale, and a DCS redo would then record the wrong scale.
+            unreadable = _unreadable_settings(settings_path(self.calibration_library_root))
+            if unreadable:
+                self._stage_scale_settings = {SETTINGS_UNREADABLE: unreadable}
         value = settings.get(_LIVE_3D_SETTING, True)
         return value if isinstance(value, bool) else True
 

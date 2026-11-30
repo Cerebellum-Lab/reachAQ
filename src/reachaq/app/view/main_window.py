@@ -734,9 +734,11 @@ class MainWindow(QMainWindow):
             logger.error("%s", refusal)
             QMessageBox.warning(self, "Calibrate Coordinate System", refusal)
             return
+        # The scale is decided here, before anything says it succeeded, and recorded below with
+        # the id of this same calibration.
+        checked_index = app_model.active_calibration_index
         try:
-            # Checked before anything says it succeeded; recorded below with the calibration id.
-            stage_scale_of(app_model.active_calibration_index, app_model.stage_scale_settings)
+            stage_scale = stage_scale_of(checked_index, app_model.stage_scale_settings)
         except ValueError as error:
             self._post_api_event(ApiEventKind.calibrationDcsFailed, dict(reason="StageScale"))
             logger.error("Coordinate-system calibration failed: %s", error)
@@ -781,6 +783,11 @@ class MainWindow(QMainWindow):
         # no id to record. There is an active folder: dcs_refusal said so above.
         calibration_index = app_model.active_calibration_index
         calib_dir = app_model.active_calibration_dir
+        if calibration_index is not checked_index:
+            message = "The active 3D calibration changed while the coordinate system was being saved; nothing was saved. Redo it."
+            logger.error("%s", message)
+            QMessageBox.warning(self, "Calibrate Coordinate System", message)
+            return
         new_cfg = DiamondTriangleOffsetConfig(
             used_position=avg_pos,
             measured_offset=avg_offset,
@@ -792,7 +799,7 @@ class MainWindow(QMainWindow):
             version=DiamondTriangleOffsetConfig.current_config_version,
             calibration_id=None if calibration_index is None else calibration_index.id,
             # DCS is in true mm, the motor in commanded mm: the calibration's measured stage scale converts.
-            stage_scale=Offset3DTuple(*stage_scale_of(calibration_index, app_model.stage_scale_settings)),
+            stage_scale=Offset3DTuple(*stage_scale),
         )
         logger.success("Saving new config %s to %s", new_cfg, save_path.as_posix())
         new_cfg.to_file(save_path)

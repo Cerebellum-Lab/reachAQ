@@ -116,7 +116,7 @@ stage is not uniform, though. A direct ChArUco measurement on 2026-11-30 (headle
 | z (29 mm) | 0.9874 | 0.9872 | 0.9873 |
 
 x and z match a 48/20 lead against the host's 48/19.7 mm per turn (0.9850), and y is
-true. With 758099ae's single scale, y would be over-driven by about 1.1 %. The rig
+true. With 758099ae's single scale, y would be over-driven by about 1.3 % (0.9986 / 0.98537). The rig
 therefore sets the measured per-axis scale in `calibrations/settings.yaml`, which
 replaces the calibration's. Notes: side-session note `stage-scale-rig-check-20261130.md`.
 

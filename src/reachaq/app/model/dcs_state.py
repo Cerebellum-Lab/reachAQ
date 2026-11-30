@@ -32,6 +32,10 @@ STAGE_SCALE_BOUND = 0.1
 #: every format-2/3 calibration: a similarity fit forces one scale on all three axes, and
 #: christielab10's stage is not uniform (2026-11-30: x 0.985, y 0.999, z 0.987).
 STAGE_SCALE_SETTING = "stage_axis_scale"
+#: Set in the settings stage_scale_of is given, instead of STAGE_SCALE_SETTING, when
+#: calibrations/settings.yaml exists but cannot be read: its stage_axis_scale is unknown, and
+#: falling back to the calibration's scale would record the wrong one at the next DCS.
+SETTINGS_UNREADABLE = "settings_unreadable"
 
 #: Why DCS-space coordinates are unusable while DCS is stale, whichever calibration is active:
 #: the reason Record is blocked.
@@ -65,6 +69,10 @@ def stage_scale_of(index: Optional[CalibrationIndex],
     they should."""
     if index is None:
         return (1.0, 1.0, 1.0)
+    unreadable = (settings or {}).get(SETTINGS_UNREADABLE)
+    if unreadable:
+        raise ValueError(f"calibrations/settings.yaml cannot be read ({unreadable}), so its {STAGE_SCALE_SETTING} "
+                         "is unknown; fix the file and restart")
     measured = (settings or {}).get(STAGE_SCALE_SETTING)
     if measured is not None:
         try:

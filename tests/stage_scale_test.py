@@ -302,3 +302,42 @@ def test_a_per_axis_scale_moves_each_axis_by_its_own_factor():
     delta = dcs.motor_delta(Offset3DTuple(30.0, 30.0, 29.0))
     flips = dcs.flips_motor_diamond
     assert _close(delta, (flips[0] * 30.0 / 0.9853, flips[1] * 30.0 / 0.9986, flips[2] * 29.0 / 0.9873))
+
+
+# An unreadable settings.yaml hides any stage_axis_scale: refused, never the calibration's scale.
+
+def test_unreadable_settings_refuse_the_scale_instead_of_falling_back():
+    with pytest.raises(ValueError, match="cannot be read"):
+        stage_scale_of(ACTIVE, {SETTINGS_UNREADABLE: "YAML error: x"})
+    assert stale_reason(_dcs(), ACTIVE, (), {SETTINGS_UNREADABLE: "YAML error: x"}).startswith(STAGE_SCALE_UNUSABLE)
+
+
+@pytest.mark.parametrize("text, unreadable", [
+    (None, False), ("", False), ("live3d: true
+", False),
+    ("stage_axis_scale: [0.98, 1.0
+", True), ("- a list
+", True),
+])
+def test_unreadable_settings_are_told_from_missing_or_empty(tmp_path, text, unreadable):
+    from reachaq.app.model.app_model import _unreadable_settings
+
+    path = tmp_path / "settings.yaml"
+    if text is not None:
+        path.write_text(text)
+    assert bool(_unreadable_settings(path)) is unreadable
+
+
+def test_the_app_reads_the_scale_with_the_calibration_and_marks_an_unreadable_file(app_model):
+    from reachaq.inference.multires_calibration.library import settings_path
+
+    path = settings_path(app_model.calibration_library_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("stage_axis_scale: [0.9853, 0.9986, 0.9873]
+")
+    app_model.reload_calib(app_model.active_calibration_dir)
+    assert app_model.stage_scale_settings == {"stage_axis_scale": [0.9853, 0.9986, 0.9873]}
+    path.write_text("stage_axis_scale: [0.98, 1.0
+")
+    app_model.reload_calib(app_model.active_calibration_dir)
+    assert SETTINGS_UNREADABLE in app_model.stage_scale_settings
