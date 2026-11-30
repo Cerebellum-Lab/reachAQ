@@ -1073,7 +1073,7 @@ class MainWindow(QMainWindow):
         if self._app_model.dcs_state is DcsState.STALE:
             self._show_msg_box(
                 "Coordinate system out of date",
-                "Redo Tools → Calibrate Coordinate System before running sessions.",
+                f"{self._app_model.dcs_stale_reason or 'Redo Tools → Calibrate Coordinate System'} before running sessions.",
                 QMessageBox.Icon.Warning)
 
     def _end_3d_calib(self, prev_status: AppModelStatus) -> None:
@@ -1262,7 +1262,7 @@ class MainWindow(QMainWindow):
         if app_model.dcs_state is DcsState.STALE:
             self._show_msg_box(
                 "Coordinate system out of date",
-                "Redo Tools → Calibrate Coordinate System before running sessions.",
+                f"{self._app_model.dcs_stale_reason or 'Redo Tools → Calibrate Coordinate System'} before running sessions.",
                 QMessageBox.Icon.Warning)
         return None
 

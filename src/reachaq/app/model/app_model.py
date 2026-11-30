@@ -206,7 +206,7 @@ INTERTRIAL_ANALYSIS_BLOCK_NAME = "intertrial_analysis"
 # The name a training plan's between-trials pause holds the pellet send under.
 TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
-from reachaq.app.model.dcs_state import STALE_NOTICE, STALE_RECORDING_BLOCKER, DcsState, dcs_state
+from reachaq.app.model.dcs_state import STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
 from reachaq.app.model.hardware_model import HardwareModel
@@ -1252,6 +1252,8 @@ class AppModel(ObservableObject):
         # No DCS configuration is loaded before the first configuration load, which
         # recomputes this (refresh_dcs_state), as every later calibration or DCS load does.
         self._dcs_state = DcsState.MISSING
+        # Why it is STALE, as the operator is told (dcs_state.stale_reason); None otherwise.
+        self._dcs_stale_reason: Optional[str] = None
         self._dcs_state_lock = threading.RLock()
         # A note about the 3D calibration for the operator, from a load that could not report it
         # (the constructor's): the next load that reports gives it (_load_calibration).
@@ -3201,6 +3203,11 @@ class AppModel(ObservableObject):
         """Whether the loaded DCS configuration fits the active 3D calibration (refresh_dcs_state)."""
         return self._dcs_state
 
+    @property
+    def dcs_stale_reason(self) -> Optional[str]:
+        """Why dcs_state is STALE, as the operator is told; None when it is not."""
+        return self._dcs_stale_reason
+
     def refresh_dcs_state(self) -> DcsState:
         """Recompute dcs_state from the loaded DCS configuration and the active 3D calibration.
 
@@ -3213,7 +3220,10 @@ class AppModel(ObservableObject):
         with self._dcs_state_lock:
             algo = self._behavior.algorithm
             loaded = algo.loaded_diamond_triangle_config
-            state = dcs_state(loaded, self._active_calibration_index, self._same_fit_ids(loaded))
+            same_fit = self._same_fit_ids(loaded)
+            state = dcs_state(loaded, self._active_calibration_index, same_fit)
+            prev_reason = self._dcs_stale_reason
+            self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit)
             prev, self._dcs_state = self._dcs_state, state
             # Held off while stale, and with live 3D off: there are no 3D offsets to measure against.
             algo.set_dcs_suppressed(state is DcsState.STALE or not self.live_3d_enabled)
@@ -3223,11 +3233,12 @@ class AppModel(ObservableObject):
             # Every calibration and configuration load ends here, so the cameras' "2D only"
             # tags follow them.
             self.property_changed(self.Props.CAMERA_CALIBRATION, self.uncalibrated_reasons, None)
-            if state is prev:
+            if state is prev and self._dcs_stale_reason == prev_reason:
                 return state
             logger.info("coordinate system (DCS) %s -> %s", prev.value, state.value)
             if state is DcsState.STALE:
-                self.on_error("Coordinate system", STALE_NOTICE)
+                logger.warning("coordinate system out of date: %s", self._dcs_stale_reason)
+                self.on_error("Coordinate system", f"{self._dcs_stale_reason or STALE_RECORDING_BLOCKER} before running sessions.")
             self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
             return state
 
@@ -3253,7 +3264,7 @@ class AppModel(ObservableObject):
         if cfg is None and not self.live_3d_enabled:
             reason = LIVE_3D_OFF
         elif cfg is None and self._dcs_state is DcsState.STALE:
-            reason = STALE_RECORDING_BLOCKER
+            reason = self._dcs_stale_reason or STALE_RECORDING_BLOCKER
         self._hardware.set_diamond_triangle_config(cfg, unavailable_reason=reason)
 
     def _calibration3d_metadata(self) -> Dict[str, Any]:
@@ -4109,7 +4120,7 @@ class AppModel(ObservableObject):
         if self._dcs_state is DcsState.STALE:
             # Its consumers are held off, and some (protocol positions) would use
             # DCS values as motor values instead; no session runs until DCS is redone.
-            blockers.append(STALE_RECORDING_BLOCKER)
+            blockers.append(self._dcs_stale_reason or STALE_RECORDING_BLOCKER)
         if self._protocol_runner.protocol_complete:
             blockers.append("Selected protocol is complete")
         if self._selected_protocol_requires_stim_camera():

@@ -36,6 +36,15 @@ STALE_RECORDING_BLOCKER = (
 )
 #: What the operator is told once, as DCS becomes stale.
 STALE_NOTICE = f"{STALE_RECORDING_BLOCKER} before running sessions."
+#: The reason when DCS was measured against the active calibration but records another stage
+#: scale than it measures: in practice, saved before the scale was recorded.
+STAGE_SCALE_RECORDING_BLOCKER = (
+    "Coordinate system out of date: it does not record the stage scale the active 3D "
+    "calibration measures. Redo Tools → Calibrate Coordinate System"
+)
+#: The reason when the active calibration's stage scale cannot be used for moves at all
+#: (redoing DCS is refused too); followed by the calibration's own error.
+STAGE_SCALE_UNUSABLE = "The active 3D calibration's stage scale is unusable; make or activate another 3D calibration"
 
 
 def stage_scale_of(index: Optional[CalibrationIndex]) -> Tuple[float, float, float]:
@@ -90,13 +99,30 @@ def dcs_state(
     fits = cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)
     if not fits:
         return DcsState.STALE
+    return DcsState.STALE if stage_scale_reason(cfg, active_index) else DcsState.VALID
+
+
+def stale_reason(
+    cfg: Optional[DiamondTriangleOffsetConfig],
+    active_index: Optional[CalibrationIndex],
+    same_fit_ids: Iterable[str] = (),
+) -> Optional[str]:
+    """Why dcs_state is STALE, for the operator (notice, Record blocker, refused moves); None
+    when it is not."""
+    if dcs_state(cfg, active_index, same_fit_ids) is not DcsState.STALE:
+        return None
+    if active_index is not None and (cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)):
+        return stage_scale_reason(cfg, active_index)
+    return STALE_RECORDING_BLOCKER
+
+
+def stage_scale_reason(cfg: DiamondTriangleOffsetConfig, active_index: CalibrationIndex) -> Optional[str]:
+    """Why `cfg`, measured against `active_index`'s fit, cannot convert moves with its stage
+    scale; None when it can."""
     try:
         expected = stage_scale_of(active_index)
     except ValueError as error:
-        logger.error("coordinate system unusable: %s", error)
-        return DcsState.STALE
+        return f"{STAGE_SCALE_UNUSABLE} ({error})"
     if not all(math.isclose(a, b, rel_tol=1e-9) for a, b in zip(cfg.stage_scale, expected)):
-        logger.warning("coordinate system records stage scale %s, the active calibration measures %s: redo it",
-                       tuple(cfg.stage_scale), expected)
-        return DcsState.STALE
-    return DcsState.VALID
+        return STAGE_SCALE_RECORDING_BLOCKER
+    return None

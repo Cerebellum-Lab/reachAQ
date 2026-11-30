@@ -12,7 +12,10 @@ from unittest import mock
 import pytest
 import yaml
 
-from reachaq.app.model.dcs_state import DcsState, dcs_state, stage_scale_of
+from reachaq.app.model.dcs_state import (
+    STAGE_SCALE_RECORDING_BLOCKER, STAGE_SCALE_UNUSABLE, STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason,
+    stage_scale_of,
+)
 from reachaq.behavior import PelletDeviceProtocol, SystemMachine
 from reachaq.core import Offset3DTuple
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
@@ -235,3 +238,30 @@ def test_no_drift_when_the_stage_moved_s_true_mm_per_commanded_mm():
     unit = _dcs(scale=(1, 1, 1))
     drift = unit.diamond_to_motor(offset) - motor
     assert _close(drift, commanded * (S - 1), tol=1e-9)
+
+
+def test_a_reference_copy_with_the_same_scale_keeps_the_dcs_valid():
+    # A copy duplicates its parent's index, scale included (fit_lineage ids).
+    copy = SimpleNamespace(**{**vars(ACTIVE), "id": "copy"})
+    assert dcs_state(_dcs(), copy, (ACTIVE.id,)) is DcsState.VALID
+
+
+# The operator is told the cause.
+
+def test_stale_reason_names_another_calibration():
+    other = SimpleNamespace(**{**vars(ACTIVE), "id": "other"})
+    assert stale_reason(_dcs(), other) == STALE_RECORDING_BLOCKER
+
+
+def test_stale_reason_names_the_missing_stage_scale():
+    assert stale_reason(_dcs(scale=(1, 1, 1)), ACTIVE) == STAGE_SCALE_RECORDING_BLOCKER
+
+
+def test_stale_reason_names_an_unusable_calibration_scale():
+    reason = stale_reason(_dcs(), SimpleNamespace(**{**vars(ACTIVE), "motor_scale": 0.5}))
+    assert reason.startswith(STAGE_SCALE_UNUSABLE) and "0.5" in reason
+
+
+def test_no_stale_reason_when_valid():
+    assert stale_reason(_dcs(), ACTIVE) is None
+    assert stale_reason(None, ACTIVE) is None

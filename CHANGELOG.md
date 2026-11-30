@@ -14,10 +14,11 @@ All notable changes to reachAQ are recorded here. The format follows
   which DCS records as `stage_scale` when it is measured. Before, the stage moved
   `motor_scale` times the distance: 1.5 % short on christielab10. A DCS file without
   `stage_scale` is out of date under a calibration that measures a scale, which blocks
-  Record until DCS is redone. A scale more than 10 % from 1 is refused, and with no
-  usable DCS the intersession shift is refused. Code before this cannot read a DCS that
-  holds `stage_scale`, so a rollback restores the pre-redo DCS. New
-  calibrations record the per-axis `stage_axis_scale` from a per-view fit.
+  Record until DCS is redone, and the notice says so. A calibration whose scale is
+  more than 10 % from 1 is refused for DCS and blocks Record until another 3D
+  calibration is made or activated. With no usable DCS the intersession shift is
+  refused. Code before this cannot read a DCS that holds `stage_scale`, so a rollback
+  restores the pre-redo DCS. New calibrations record the per-axis `stage_axis_scale` from a per-view fit.
   Animal pellet positions saved in DCS are not migrated. After the DCS redo, each
   one lands about 1.5 % of its distance from the DCS reference away from where it
   used to: about 0.15 mm at 10 mm on christielab10.
