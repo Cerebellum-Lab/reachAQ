@@ -313,11 +313,8 @@ def test_unreadable_settings_refuse_the_scale_instead_of_falling_back():
 
 
 @pytest.mark.parametrize("text, unreadable", [
-    (None, False), ("", False), ("live3d: true
-", False),
-    ("stage_axis_scale: [0.98, 1.0
-", True), ("- a list
-", True),
+    (None, False), ("", False), ("live3d: true\n", False),
+    ("stage_axis_scale: [0.98, 1.0\n", True), ("- a list\n", True),
 ])
 def test_unreadable_settings_are_told_from_missing_or_empty(tmp_path, text, unreadable):
     from reachaq.app.model.app_model import _unreadable_settings
@@ -333,11 +330,9 @@ def test_the_app_reads_the_scale_with_the_calibration_and_marks_an_unreadable_fi
 
     path = settings_path(app_model.calibration_library_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("stage_axis_scale: [0.9853, 0.9986, 0.9873]
-")
+    path.write_text("stage_axis_scale: [0.9853, 0.9986, 0.9873]\n")
     app_model.reload_calib(app_model.active_calibration_dir)
     assert app_model.stage_scale_settings == {"stage_axis_scale": [0.9853, 0.9986, 0.9873]}
-    path.write_text("stage_axis_scale: [0.98, 1.0
-")
+    path.write_text("stage_axis_scale: [0.98, 1.0\n")
     app_model.reload_calib(app_model.active_calibration_dir)
     assert SETTINGS_UNREADABLE in app_model.stage_scale_settings
