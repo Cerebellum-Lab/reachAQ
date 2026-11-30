@@ -28,10 +28,19 @@ ever activated again) is still the cameras in slots 0 and 1, now camera3 and cam
 
 **First, a calibration that fits.** On 2026-11-30, 758099ae no longer fitted christielab10: the
 stage-scale capture triangulated the ChArUco board through it at about 16 px RMS (0.42 px when it
-was made on 2026-11-25), so a camera, lens or focus has changed. Ben: wait until the cameras are in
-their fully fixed position, then make a new 3-camera calibration and activate it. Do steps 5 and
-later (the DCS redo) only on that calibration; a DCS measured on 758099ae would go stale anyway when
-the new one is activated, and 3D through a calibration that does not fit means little.
+was made on 2026-11-25). A static check found that the cameras moved (every pair by 0.25-0.65° and
+0.5-1.4 mm, likely a common ~1° turn of the camera assembly against the stage) while the intrinsics
+held. Order: tighten the camera mounts and stage base; recapture a 3-camera calibration and
+activate it; then this deploy. Do steps 5 and later (the DCS redo) only on that calibration; a DCS
+measured on 758099ae would go stale anyway when the new one is activated.
+
+**Before any stage motion** (the recapture and the DCS redo both move the stage): home every axis.
+The pellet board was migrated to its new boot chain on 2026-11-30 (pellet 2.4.0, capability bit 9,
+stepper motion safety), which wiped its stored settings once; reachAQ rewrites the motor
+configuration at connect. Its FIXED_XYZ (the send position) was not re-saved and reads about
+2.46 / 2.26 / 2.87, not the old operator X 0, Y 20, Z 0, so do not rely on Send landing at the old
+spot until it is set again. A STOP or timeout leaves the stopped axes needing a home; a FIXED_XYZ
+with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
 
 1. With the app closed, back up the configuration:
    `cp ~/reachAQ/system_configuration.yaml ~/reachAQ/system_configuration.yaml.bak-before-v60`
