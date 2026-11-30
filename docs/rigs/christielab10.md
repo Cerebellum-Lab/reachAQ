@@ -102,3 +102,21 @@ The calibration report's stage-accuracy block (`stage_slack_rms_mm`,
 
 The z speed and acceleration are being retuned. The chosen values will be
 recorded here.
+
+## Stage scale (calibration 758099ae)
+
+758099ae measures `motor_scale` 0.98537: the stage moves 1.5 % less than commanded on
+all three axes, with the axes 90.00° apart. Code with the stage-scale correction applies
+it once DCS is redone, and the redo records `stage_scale` in
+`diamond_triangle_offset.yaml`. The current DCS file has no `calibration_id`, so it is
+already out of date against 758099ae.
+
+Deploy steps:
+1. Deploy the code.
+2. Redo Tools → Calibrate Coordinate System.
+3. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.98537, 0.98537, 0.98537]`.
+
+Animal pellet positions saved in DCS are not migrated. After the redo each one lands
+about 1.5 % of its distance from the DCS reference away from before, which is about
+0.15 mm at 10 mm, and is re-tuned in normal use. Manual Set/Send in motor coordinates,
+the travel limits and the arm sequences stay in commanded mm.

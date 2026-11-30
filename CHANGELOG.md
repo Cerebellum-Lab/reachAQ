@@ -15,6 +15,9 @@ All notable changes to reachAQ are recorded here. The format follows
   `motor_scale` times the distance: 1.5 % short on christielab10. A DCS file without
   `stage_scale` converts as before, so redo DCS to apply the correction. New
   calibrations record the per-axis `stage_axis_scale` from a per-view fit.
+  Animal pellet positions saved in DCS are not migrated. After the DCS redo, each
+  one lands about 1.5 % of its distance from the DCS reference away from where it
+  used to: about 0.15 mm at 10 mm on christielab10.
 
 ## [4.1.0] - 2026-11-25
 
