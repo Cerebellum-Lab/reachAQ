@@ -138,7 +138,8 @@ from reachaq.inference.multires_calibration.store import (
 from reachaq.inference.multires_calibration.products import motor_to_inference_signs
 from reachaq.inference.analysis.offline_3d import load_anipose_toml
 from reachaq.inference.pose_algorithm import parse_seen_policy
-from reachaq.inference.triangulation import LiveCamera, oriented_transform, reference_frame
+from reachaq.inference.triangulation import (
+    MIN_VIEWS_SETTING, LiveCamera, oriented_transform, parse_min_views, reference_frame)
 
 from reachaq.core.capture import CaptureProcessStatus
 
@@ -2971,6 +2972,7 @@ class AppModel(ObservableObject):
             live_cameras=live_cameras,
             reference_frame=reference_frame,
             seen_policy=self._read_seen_policy(),
+            min_views=self._read_min_3d_cameras(),
             # Per backend, then per model. The TensorFlow engine saturates
             # its likelihood at 1.0 while the PyTorch engine reports a real
             # distribution, so a single constant cannot gate both - and the
@@ -3058,6 +3060,14 @@ class AppModel(ObservableObject):
         if value > _LIVE_3D_CAMERAS_WARN_ABOVE:
             logger.warning("%s is %d: live 3D above %d cameras is unmeasured for latency on this GPU",
                            _LIVE_3D_CAMERAS_SETTING, value, _LIVE_3D_CAMERAS_WARN_ABOVE)
+        return value
+
+    def _read_min_3d_cameras(self) -> int:
+        """<library>/settings.yaml `min3dCameras`, as the calibration load read it: the cameras a
+        live 3D point needs, 2 to 6, default 2."""
+        value, problem = parse_min_views(self._live_settings.get(MIN_VIEWS_SETTING))
+        if problem is not None:
+            logger.warning(problem)
         return value
 
     def _read_seen_policy(self) -> str:

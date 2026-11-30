@@ -237,3 +237,28 @@ def test_process_frames_carries_the_queue_names_and_policy(rig):
                                         camera_names=_THREE)
     assert response.camera_names == _THREE and response.seen_policy == "any"
     assert response.round().seen_policy == "any"
+
+
+def test_a_minimum_of_three_cameras_drops_parts_two_see(rig):
+    ref = reference_frame({n: (m.rvec, m.tvec) for n, m in rig.truth.cameras.items()})
+    algorithm = PoseAlgorithm(live_cameras=_live_cameras(rig.truth, _THREE), reference_frame=ref,
+                              frame_transform=oriented_transform(ref, motor_to_inference_signs()),
+                              cam_offsets=dict(_OFFSETS), min_views=3)
+    algorithm.initialize(_MODEL_PARTS)
+    X = _points_in_view(rig, len(_MODEL_PARTS))
+    pixels = _pixels(rig.truth, X, _THREE)
+    n = len(X)
+    every = algorithm.process_frames(*_frames(pixels, _THREE), pairs_3d_offsets=(), camera_names=_THREE)
+    _check_frame(algorithm, every, X)
+    one_hidden = {"left": numpy.ones(n), "right": numpy.zeros(n), "camera4": numpy.ones(n)}
+    response = algorithm.process_frames(*_frames(pixels, _THREE, one_hidden), pairs_3d_offsets=(),
+                                        camera_names=_THREE)
+    assert response.locations_3d == {}
+
+
+@pytest.mark.parametrize("value, expected, refused", [
+    (None, 2, False), (3, 3, False), (6, 6, False), (1, 2, True), (7, 2, True), (True, 2, True), ("3", 2, True)])
+def test_parse_min_views(value, expected, refused):
+    from reachaq.inference.triangulation import parse_min_views
+    views, problem = parse_min_views(value)
+    assert views == expected and (problem is not None) is refused

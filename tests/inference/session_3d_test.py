@@ -153,3 +153,17 @@ def test_role_columns_follow_the_recording_order_not_the_cameras_used():
     assert presence_columns(old, ["B"], ["A", "B", "C"]) == ["frame_present_secondary"]
     with pytest.raises(ValueError, match="frame_present_c"):
         presence_columns(old, ["B", "C"], ["A", "B", "C"])
+
+
+def test_a_minimum_of_three_cameras_is_not_met_by_two(tmp_path):
+    names = ("left", "right", "camera4")
+    rig, folder = _calibration(tmp_path, names)
+    motor = _trajectories(rig, names)
+    hidden = np.zeros((FRAMES, len(BPTS)))
+    dfs = [_df(rig, motor, "left"), _df(rig, motor, "right", hidden), _df(rig, motor, "camera4")]
+    cameras = _toml_cameras(folder, tmp_path, names)
+    _, confident = triangulate_session(dfs, cameras, BPTS, p_thresh=0.9, min_cluster=10, min_views=3)
+    assert not confident.any()
+    points, confident = triangulate_session(dfs[:1] + dfs[2:], cameras[:1] + cameras[2:], BPTS,
+                                            p_thresh=0.9, min_cluster=10, min_views=2)
+    assert confident.all()

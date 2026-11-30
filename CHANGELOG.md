@@ -12,7 +12,9 @@ All notable changes to reachAQ are recorded here. The format follows
   they are called and at any geometry, bound to the live queue by name. New
   per-rig settings in `calibrations/settings.yaml`: `live3dCameras` (2-6, default
   2, warning above 3) and `liveSeen` (`all`, `any`, `majority` or
-  `camera:<name>`; default `all`, the previous behaviour).
+  `camera:<name>`; default `all`, the previous behaviour), and `min3dCameras`
+  (cameras a 3D point needs, 2-6, default 2; `--min-cameras` for offline
+  analysis).
 - Reach detection, and so the pellet shift, from every calibrated camera a
   session recorded, with a format-3 calibration: no cameras named left and right
   needed.

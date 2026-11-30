@@ -33,6 +33,9 @@ def main():
     parser.add_argument("--log-level", type=lambda val: int(val) if val.isdigit() else val,
                         default=logging.WARNING)
     parser.add_argument("--analysis-debug-level", type=int, help="integer", default=0)
+    parser.add_argument("--min-cameras", type=int, default=None,
+                        help="cameras a 3D point needs (format-3 calibrations); default: min3dCameras"
+                             " in the calibration library's settings.yaml, else 2")
     args = parser.parse_args()
     logging.root.setLevel(args.log_level)
     get_console_handler().setLevel(args.log_level)
@@ -48,6 +51,7 @@ def main():
         calib_dir=args.calib_dir,
         calib_root=args.calib_root,
         debug_level=args.analysis_debug_level,
+        min_cameras=args.min_cameras,
     )
     sess_path = project_info.get_session_path()
     print(f"{sess_path.prefix}: {result.humanize()}")

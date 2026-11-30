@@ -19,7 +19,9 @@ from reachaq.inference.analysis.prepare_jetson_data import process_raw_data
 from reachaq.inference.analysis.parse_pellet_presentations_jetson import segment_reaches
 from reachaq.inference.analysis.session_3d import session_reach_3d
 from reachaq.inference.multires_calibration.geometry import PresetGeometry
-from reachaq.inference.multires_calibration.library import derived_root, entry_library, is_legacy_entry, library_root
+from reachaq.inference.multires_calibration.library import (
+    derived_root, entry_library, is_legacy_entry, library_root, read_settings)
+from reachaq.inference.triangulation import MIN_VIEWS_SETTING, parse_min_views
 from reachaq.inference.multires_calibration.products import stereo_pair_geometry
 from reachaq.inference.multires_calibration.store import (
     INDEX_FILE,
@@ -306,6 +308,17 @@ def _is_format_3(folder: Path) -> bool:
         return False  # unreadable: the format-2 path refuses it with its own reason
 
 
+def _min_cameras(folder: Path, given: Optional[int]) -> int:
+    """`given`, else min3dCameras in the settings.yaml of the library `folder` is in (default 2)."""
+    if given is None:
+        library_dir = entry_library(folder)
+        given = read_settings(library_dir).get(MIN_VIEWS_SETTING) if library_dir is not None else None
+    value, problem = parse_min_views(given)
+    if problem is not None:
+        logger.warning(problem)
+    return value
+
+
 def _derived_dir(folder: Path, location, calib_root: Optional[Path]) -> Path:
     """Where a geometry the calibration has no file for is derived: the library's .derived cache, or
     the session folder's OFFLINE_DERIVED_DIR for a calibration outside the library (--calib-dir)."""
@@ -369,6 +382,7 @@ def intersession_process(
     frame_rate: int = 150,
     debug_level: int = _segment_reach_debug,
     offline_3d: bool = True,
+    min_cameras: Optional[int] = None,
 ) -> IntersessionResponse:
     """
     Called after pose processing for intersession analysis.
@@ -383,6 +397,8 @@ def intersession_process(
         resolved under calib_root with resolve_session_calibration.
     :param calib_root: where the calibration and its backups are, DEFAULT_CONFIG_DIR when None.
     :param debug_level: integer debug level.
+    :param min_cameras: the cameras a 3D point needs with a format-3 calibration; None reads
+        min3dCameras from the calibration's library settings.yaml (default 2).
     :param offline_3d: False leaves offline 3D to the caller (intersession_offline_3d), which
         then hands the response on without waiting for it.
     :return: information required to update behavior for future sessions
@@ -405,6 +421,7 @@ def intersession_process(
                 project, location, calib_src_dir, _session_metadata(project),
                 center_method=center_method, frame_rate=frame_rate, vid_tag=vid_tag, dlc_seg=dlc_seg,
                 derived_dir=_derived_dir(calib_src_dir, location, calib_root),
+                min_views=_min_cameras(calib_src_dir, min_cameras),
             )
         else:
             if calib_src_dir.joinpath(INDEX_FILE).exists() and not is_legacy_entry(calib_src_dir):

@@ -813,6 +813,10 @@ calibrations/
   live-queue cameras sees them. Both settings
   are read at each calibration load (a configuration load, a DCS run, an
   install, switching live 3D).
+- **`min3dCameras`** in `calibrations/settings.yaml`: how many cameras must see a
+  part (at or above the confidence gate) for its 3D point, 2 to 6, default 2.
+  Live 3D and reach detection both use it; offline analysis can override it
+  with `--min-cameras`. Fewer live or recorded cameras than this give no 3D.
 - The session metadata's `calibration3d` adds `live3dCameras` (the live
   cameras' names) and `live3dFrame` (`left-right` or `motor`). `preset` names
   the live cameras' geometry when they share one, and is null otherwise.

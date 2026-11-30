@@ -27,6 +27,9 @@ import cv2
 import numpy as np
 
 MIN_VIEWS = 2
+MAX_VIEWS = 6
+# The per-rig setting (calibrations/settings.yaml) for the views a 3D point needs.
+MIN_VIEWS_SETTING = "min3dCameras"
 # Points triangulated per batch: the DLT matrices of a batch take 64 * cameras bytes each.
 _CHUNK = 50_000
 # The cameras whose rectified-left frame is the compatibility reference frame.
@@ -52,13 +55,24 @@ def undistort_normalised(points: np.ndarray, camera) -> np.ndarray:
     return out.reshape(points.shape)
 
 
-def triangulate_dlt(points: np.ndarray, projections: np.ndarray, mask: np.ndarray) -> np.ndarray:
+def parse_min_views(value) -> Tuple[int, Optional[str]]:
+    """(the views a 3D point needs that `value` names, None), or (MIN_VIEWS, why `value` is not one)."""
+    if value is None:
+        return MIN_VIEWS, None
+    if isinstance(value, int) and not isinstance(value, bool) and MIN_VIEWS <= value <= MAX_VIEWS:
+        return value, None
+    return MIN_VIEWS, (f"{MIN_VIEWS_SETTING} {value!r} is not a whole number from {MIN_VIEWS} to {MAX_VIEWS};"
+                       f" using {MIN_VIEWS}")
+
+
+def triangulate_dlt(points: np.ndarray, projections: np.ndarray, mask: np.ndarray, *,
+                    min_views: int = MIN_VIEWS) -> np.ndarray:
     """N-view DLT: (n_cams, n_frames, n_kp, 2) points and (n_cams, 3, 4) projections -> (n_frames, n_kp, 3).
 
     A view counts where `mask` (n_cams, n_frames, n_kp) is true and its point is finite. Each
     view gives the two rows x * P[2] - P[0] and y * P[2] - P[1]; a view that does not count
     gives zero rows, which leave the solution unchanged. The point is the right singular
-    vector of the smallest singular value, dehomogenised. NaN where fewer than 2 views count.
+    vector of the smallest singular value, dehomogenised. NaN where fewer than `min_views` count.
     """
     points = np.asarray(points, float)
     projections = np.asarray(projections, float)
@@ -71,7 +85,7 @@ def triangulate_dlt(points: np.ndarray, projections: np.ndarray, mask: np.ndarra
     for start in range(0, flat.shape[1], _CHUNK):
         x = flat[:, start:start + _CHUNK]  # (C, N, 2)
         w = valid[:, start:start + _CHUNK]
-        enough = w.sum(axis=0) >= MIN_VIEWS
+        enough = w.sum(axis=0) >= max(MIN_VIEWS, min_views)
         if not enough.any():
             continue
         rows = x[..., :, None] * projections[:, None, 2:3, :] - projections[:, None, :2, :]  # (C, N, 2, 4)

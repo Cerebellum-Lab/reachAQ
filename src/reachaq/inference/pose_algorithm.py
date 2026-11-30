@@ -269,6 +269,7 @@ class PoseAlgorithm:
         live_cameras: Tuple[LiveCamera, ...] = (),
         reference_frame: Optional[ReferenceFrame] = None,
         seen_policy: str = DEFAULT_SEEN_POLICY,
+        min_views: int = MIN_VIEWS,
     ):
         """`live_cameras` (2 or more) with `reference_frame` and `frame_transform` select the
         N-camera live 3D of a format-3 calibration (see _compute_3d_locations); stereo_params,
@@ -281,6 +282,8 @@ class PoseAlgorithm:
             raise ValueError("N-camera live 3D needs 2 or more cameras, a reference frame and a frame transform")
         self._reference_frame = reference_frame
         self._seen_policy = seen_policy
+        # The views an N-camera live 3D point needs (min3dCameras).
+        self._min_views = max(MIN_VIEWS, int(min_views))
         self._warned_binding: set = set()
         # None keeps the class defaults, so every existing caller and test is
         # unaffected and only a backend-aware caller changes behaviour.
@@ -425,6 +428,10 @@ class PoseAlgorithm:
     @property
     def seen_policy(self) -> str:
         return self._seen_policy
+
+    @property
+    def min_views(self) -> int:
+        return self._min_views
 
     @property
     def has_live_3d(self) -> bool:
@@ -750,7 +757,7 @@ class PoseAlgorithm:
 
         Per part, the frame with the highest likelihood summed over the cameras is taken (at
         one frame per camera, the only one), and every camera at or above the confidence gate
-        there is a view. A part needs MIN_VIEWS views; at two cameras that is today's rule of
+        there is a view. A part needs min_views views (default 2); at two cameras that is today's rule of
         both confident.
         """
         if not camera_names:
@@ -764,7 +771,7 @@ class PoseAlgorithm:
             else:
                 self._warn_once(f"missing:{camera.name}", "live 3D camera %s is not in the live queue %s",
                                 camera.name, list(camera_names))
-        if len(cameras) < MIN_VIEWS or 1.0 < self._present_threshold:
+        if len(cameras) < self._min_views or 1.0 < self._present_threshold:
             return {}, {}
         detections = numpy.asarray([per_cam_detection[slot] for slot in slots], dtype=float)
         frames = detections.shape[1]
@@ -773,7 +780,7 @@ class PoseAlgorithm:
         best_frame = frames - 1 - numpy.argmax(combined[::-1], axis=0)
         selected = detections[:, best_frame, numpy.arange(detections.shape[2]), :]  # (cams, parts, 3)
         valid = selected[:, :, 2] >= self._present_threshold
-        enough = valid.sum(axis=0) >= MIN_VIEWS
+        enough = valid.sum(axis=0) >= self._min_views
         order = [column for column in self._measure_offset_level_order if enough[column]]
         if not order:
             return {}, {}
@@ -782,7 +789,8 @@ class PoseAlgorithm:
         normalised = numpy.stack([
             undistort_normalised(selected[i, order, :2], camera) for i, camera in enumerate(cameras)])
         projections = numpy.stack([camera.projection for camera in cameras])
-        motor = triangulate_dlt(normalised[:, None], projections, valid[:, order][:, None])[0]
+        motor = triangulate_dlt(normalised[:, None], projections, valid[:, order][:, None],
+                                min_views=self._min_views)[0]
         raw = self._reference_frame.from_motor(motor)
         offsets = numpy.array([self._cam_offsets[k] for k in ("x_off", "y_off", "z_off")], dtype=float) \
             if self._cam_offsets else numpy.zeros(3)

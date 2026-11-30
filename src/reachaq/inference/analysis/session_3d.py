@@ -173,11 +173,13 @@ def _long_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
 
 def triangulate_session(
     dfs: Sequence[pd.DataFrame], cameras: Sequence, bpts: Sequence[str], *, p_thresh: float, min_cluster: int,
+    min_views: int = MIN_VIEWS,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """((frames, parts, 3) motor-frame points, (frames, parts) confidence 0/1) of filtered 2D `dfs`.
 
     `cameras` (TomlCamera, parallel to `dfs`) are at the pixels of each df. See the module doc
-    for the confidence rule and which views a point is triangulated from.
+    for the confidence rule and which views a point is triangulated from; `min_views` (default 2)
+    replaces 2 in it.
     """
     frames = min(len(df) for df in dfs)
     arrays = []
@@ -187,13 +189,13 @@ def triangulate_session(
     data = np.stack(arrays)  # (cams, frames, parts, 3)
     likelihood = data[..., 2]
     visible = likelihood >= p_thresh
-    enough = visible.sum(axis=0) >= MIN_VIEWS
+    enough = visible.sum(axis=0) >= min_views
     has_drops = (likelihood == -1).any(axis=0)
     confident = ~_long_runs(~enough, min_cluster) & ~has_drops
     views = np.where(enough[None], visible, np.isfinite(data[..., :2]).all(axis=-1))
     normalised = np.stack([undistort_normalised(data[i, ..., :2], camera) for i, camera in enumerate(cameras)])
     projections = np.stack([camera.projection for camera in cameras])
-    return triangulate_dlt(normalised, projections, views), confident
+    return triangulate_dlt(normalised, projections, views, min_views=min_views), confident
 
 
 def session_reach_3d(
@@ -209,19 +211,20 @@ def session_reach_3d(
     dlc_seg: str = "_raw2D",
     p_thresh: float = 0.9,
     min_cluster: int = 10,
+    min_views: int = MIN_VIEWS,
 ) -> Tuple[Dict[str, pd.DataFrame], pd.DataFrame]:
     """({camera: its filtered 2D}, the centred 3D) of the session, from every calibrated camera.
 
-    Raises CalibrationGeometryError, naming the cameras left out and why, with fewer than 2.
+    Raises CalibrationGeometryError, naming the cameras left out and why, with fewer than `min_views`.
     """
     folder = Path(folder)
     cameras = session_cameras(project, folder, metadata, dlc_seg=dlc_seg)
     for name, reason in cameras.excluded.items():
         logger.warning("3D of session %s leaves out %s: %s", project.short_id, name, reason)
-    if len(cameras.names) < MIN_VIEWS:
+    if len(cameras.names) < min_views:
         left_out = "; ".join(f"{name}: {why}" for name, why in cameras.excluded.items())
         raise CalibrationGeometryError(
-            f"session {project.short_id} has fewer than {MIN_VIEWS} calibrated cameras for 3D"
+            f"session {project.short_id} has fewer than {min_views} calibrated cameras for 3D"
             f" ({', '.join(cameras.names) or 'none'}){f'; {left_out}' if left_out else ''}")
     logger.info("3D of session %s from %s", project.short_id,
                 ", ".join(f"{n} (calibration {c})" for n, c in zip(cameras.names, cameras.calibration_names)))
@@ -242,7 +245,7 @@ def session_reach_3d(
     by_name = {camera.name: camera for camera in load_anipose_toml(loaded.toml_path)[1]}
     motor, confident = triangulate_session(
         df_by_camera, [by_name[name] for name in cameras.calibration_names], bpts,
-        p_thresh=p_thresh, min_cluster=min_cluster)
+        p_thresh=p_thresh, min_cluster=min_cluster, min_views=min_views)
     fit = load_sensor_fit(folder)
     frame = reference_frame({name: (m.rvec, m.tvec) for name, m in fit.cameras.items()})
     raw = frame.from_motor(motor)
