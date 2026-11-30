@@ -344,8 +344,7 @@ def test_settings_writes_refuse_an_unreadable_file_instead_of_erasing_it(app_mod
 
     path = settings_path(app_model.calibration_library_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    corrupt = "stage_axis_scale: [0.98, 1.0
-"
+    corrupt = "stage_axis_scale: [0.98, 1.0\n"
     path.write_text(corrupt)
     with pytest.raises(OSError, match="cannot be read"):
         app_model.update_moved_camera_check("reference_image", enabled=True)
