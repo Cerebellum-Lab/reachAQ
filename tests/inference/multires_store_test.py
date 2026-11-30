@@ -828,3 +828,26 @@ def test_a_format_2_previous_is_compared_with_a_format_3_calibration_on_the_came
     compared = {m.camera for m in report.metrics if m.name in CHANGE_METRICS}
     assert compared == {"left", "right", "left-right"}
     assert any(note.startswith("camera4: not in the previous calibration") for note in report.notes)
+
+
+# The stage's per-axis scale (docs/design/stage-scale.md): written from a per-view fit's
+# placement, absent from an index without one, as every index before it was recorded.
+
+def test_an_index_from_a_fit_without_placement_has_no_stage_axis_scale(tmp_path, report):
+    folder = tmp_path / NAME
+    write(folder, report)
+    assert load_index(folder).stage_axis_scale is None
+    assert "stage_axis_scale" not in (folder / "calibration.yaml").read_text()
+
+
+def test_a_per_view_fit_records_its_placement_axis_scale(tmp_path, report):
+    from reachaq.inference.multires_calibration.fit import MotorPlacement
+
+    placement = MotorPlacement(scale=0.99, rms_mm=0.1, residual_mm={}, tilt_deg={}, outliers=[],
+                               axis_scale=(0.98, 1.0, 0.99), axis_angle_deg=(90.0, 90.0, 90.0))
+    folder = tmp_path / NAME
+    written = write_calibration(folder, fit=dataclasses.replace(FIT, placement=placement), presets=PRESETS,
+                                board=RIG.board, report=report, capture=CAPTURE)
+    index = load_index(folder)
+    assert index == written
+    assert index.stage_axis_scale == (0.98, 1.0, 0.99)

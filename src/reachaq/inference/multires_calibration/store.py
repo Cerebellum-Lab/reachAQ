@@ -4,7 +4,8 @@ One folder per calibration, at format 3, for any 2 to 6 cameras:
 
     calibration.yaml        the index, written last: format, id, created, board, cameras
                             (name, serial, camera_id, calibrated, reason), preset_sets,
-                            verdict, override, motor_scale and capture
+                            verdict, override, motor_scale, capture and, from a
+                            per-view fit, stage_axis_scale
     sensor/fit.yaml         the full motor-frame fit in sensor pixels, as plain lists
     calibration.toml        the anipose export of every calibrated camera, in sensor pixels
     presets/<set.name>/     one per preset set (geometry.PresetSet), e.g. presets/live/
@@ -155,6 +156,11 @@ class CalibrationIndex:
     cameras: List[dict] = field(default_factory=list)
     # {name, cameras: {camera: {binning, width, height, offset_x, offset_y}}}, the calibrated cameras only.
     preset_sets: List[dict] = field(default_factory=list)
+    # True mm per commanded mm along each motor axis (x, y, z): the per-view fit's placement
+    # axis_scale, which an affine placement fits per axis and a similarity gives as
+    # motor_scale on all three. None for a calibration written before it was recorded, or by
+    # the motor-frame fit; the stage scale is then motor_scale (dcs_state.stage_scale_of).
+    stage_axis_scale: Optional[Tuple[float, float, float]] = None
 
 
 @dataclass(frozen=True)
@@ -255,6 +261,7 @@ def write_calibration(
         verdict=report.verdict,
         override=_plain(report.override),
         motor_scale=float(fit.motor_scale),
+        stage_axis_scale=_stage_axis_scale(fit),
         capture=_plain(dict(capture)),
         format=CALIBRATION_FORMAT,
         cameras=camera_list,
@@ -359,6 +366,8 @@ def _index_from_data(data: dict) -> CalibrationIndex:
         verdict=str(data["verdict"]),
         override=data.get("override"),
         motor_scale=float(data["motor_scale"]),
+        stage_axis_scale=(None if data.get("stage_axis_scale") is None
+                          else tuple(float(v) for v in data["stage_axis_scale"])),
         capture=dict(data.get("capture") or {}),
         format=fmt,
         cameras=cameras,
@@ -772,7 +781,7 @@ def _is_within(path: Path, folder: Path) -> bool:
 
 
 def _index_to_plain(index: CalibrationIndex) -> dict:
-    return {
+    plain = {
         "format": index.format,
         "id": index.id,
         # A string, so the file reads the same whatever YAML loader opens it.
@@ -785,6 +794,19 @@ def _index_to_plain(index: CalibrationIndex) -> dict:
         "motor_scale": index.motor_scale,
         "capture": index.capture,
     }
+    if index.stage_axis_scale is not None:
+        # Only when there is one, so an index without it is written as before it existed.
+        plain["stage_axis_scale"] = [float(v) for v in index.stage_axis_scale]
+    return plain
+
+
+def _stage_axis_scale(fit: MotorFrameFit) -> Optional[Tuple[float, float, float]]:
+    """The fit's per-axis stage scale (MotorPlacement.axis_scale), or None when it has no
+    placement (the motor-frame fit) or the placement has none."""
+    placement = fit.placement
+    if placement is None or placement.axis_scale is None:
+        return None
+    return tuple(float(v) for v in placement.axis_scale)
 
 
 def _board_to_plain(board: BoardSpec) -> dict:
