@@ -17,8 +17,9 @@ from reachaq.core.config_directory import DEFAULT_CONFIG_DIR
 from reachaq.inference.analysis.offline_3d import recorded_geometry, session_offline_3d
 from reachaq.inference.analysis.prepare_jetson_data import process_raw_data
 from reachaq.inference.analysis.parse_pellet_presentations_jetson import segment_reaches
+from reachaq.inference.analysis.session_3d import session_reach_3d
 from reachaq.inference.multires_calibration.geometry import PresetGeometry
-from reachaq.inference.multires_calibration.library import entry_library, is_legacy_entry, library_root
+from reachaq.inference.multires_calibration.library import derived_root, entry_library, is_legacy_entry, library_root
 from reachaq.inference.multires_calibration.products import stereo_pair_geometry
 from reachaq.inference.multires_calibration.store import (
     INDEX_FILE,
@@ -188,12 +189,7 @@ def _session_preset(folder: Path, metadata: dict, project: ProjectInfo) -> Loade
     index = load_index(folder)
     calibration3d = _calibration3d(metadata)
     switched_off = _live_3d_switched_off(calibration3d)
-    if "live3dDisabledReason" in calibration3d and not switched_off:
-        raise CalibrationResolutionError(
-            f"session {project.short_id} was recorded with live 3D off"
-            f" ({calibration3d['live3dDisabledReason']}), so no preset of the calibration in {folder}"
-            f" is known to match its 2D points; {_CALIB_DIR_HINT}"
-        )
+    _refuse_failed_live_3d(calibration3d, folder, project)
     if switched_off:
         _refuse_uncalibrated_pair(metadata, folder, project)
     name = calibration3d.get("preset")
@@ -244,6 +240,16 @@ def _session_preset(folder: Path, metadata: dict, project: ProjectInfo) -> Loade
     return load_preset(folder, geometry)
 
 
+def _refuse_failed_live_3d(calibration3d: dict, folder: Path, project: ProjectInfo) -> None:
+    """Raise CalibrationResolutionError for a session whose live 3D could not run (not switched off)."""
+    if "live3dDisabledReason" in calibration3d and not _live_3d_switched_off(calibration3d):
+        raise CalibrationResolutionError(
+            f"session {project.short_id} was recorded with live 3D off"
+            f" ({calibration3d['live3dDisabledReason']}), so no preset of the calibration in {folder}"
+            f" is known to match its 2D points; {_CALIB_DIR_HINT}"
+        )
+
+
 def _live_3d_switched_off(calibration3d: dict) -> bool:
     """Whether the operator had switched live 3D off (schema 3's live3d.enabled, or its reason)."""
     live3d = calibration3d.get("live3d")
@@ -288,6 +294,25 @@ def _recorded_pair_geometry(metadata: dict, project: ProjectInfo) -> Optional[Pr
             f" {_CALIB_DIR_HINT}"
         ) from error
     return geometries.pop() if len(geometries) == 1 else None
+
+
+def _is_format_3(folder: Path) -> bool:
+    """Whether `folder` holds a format-3 calibration: reach 3D then uses every calibrated camera."""
+    if not folder.joinpath(INDEX_FILE).exists() or is_legacy_entry(folder):
+        return False
+    try:
+        return load_index(folder).format >= 3
+    except (OSError, ValueError):
+        return False  # unreadable: the format-2 path refuses it with its own reason
+
+
+def _derived_dir(folder: Path, location, calib_root: Optional[Path]) -> Path:
+    """Where a geometry the calibration has no file for is derived: the library's .derived cache, or
+    the session folder's OFFLINE_DERIVED_DIR for a calibration outside the library (--calib-dir)."""
+    library_dir = entry_library(folder)
+    if library_dir is not None:
+        return derived_root(library_dir)
+    return Path(location) / OFFLINE_DERIVED_DIR
 
 
 def _offline_3d(project: ProjectInfo, location: str, folder: Path, calib_root: Optional[Path],
@@ -373,19 +398,30 @@ def intersession_process(
         # A folder with a calibration.yaml is format 2 or 3, whether or not it reads: a legacy folder
         # never has one, so it is never read the legacy way (which would also fail obscurely). The
         # library's copy of a legacy folder has a generated one, marked format "legacy".
-        if calib_src_dir.joinpath(INDEX_FILE).exists() and not is_legacy_entry(calib_src_dir):
-            preset = _session_preset(calib_src_dir, _session_metadata(project), project)
+        if _is_format_3(calib_src_dir):
+            # Every calibrated camera, whatever it is called; no left-right pair needed.
+            _refuse_failed_live_3d(_calibration3d(_session_metadata(project)), calib_src_dir, project)
+            df_lr, centered_df_3d = session_reach_3d(
+                project, location, calib_src_dir, _session_metadata(project),
+                center_method=center_method, frame_rate=frame_rate, vid_tag=vid_tag, dlc_seg=dlc_seg,
+                derived_dir=_derived_dir(calib_src_dir, location, calib_root),
+            )
         else:
-            preset = None
-            if not calib_src_dir.is_dir():
-                logger.warning("calib_src_dir %s is not a directory",  calib_src_dir)
-        #
-        df_lr, centered_df_3d = process_raw_data(
-            project,
-            location, vid_tag, dlc_seg, calib_src_dir.as_posix(), center_method,
-            frame_rate=frame_rate,
-            preset=preset,
-        )
+            if calib_src_dir.joinpath(INDEX_FILE).exists() and not is_legacy_entry(calib_src_dir):
+                preset = _session_preset(calib_src_dir, _session_metadata(project), project)
+            else:
+                preset = None
+                if not calib_src_dir.is_dir():
+                    logger.warning("calib_src_dir %s is not a directory",  calib_src_dir)
+            #
+            df_pair, centered_df_3d = process_raw_data(
+                project,
+                location, vid_tag, dlc_seg, calib_src_dir.as_posix(), center_method,
+                frame_rate=frame_rate,
+                preset=preset,
+            )
+            # The pair path reads the videos named left and right, in that order.
+            df_lr = dict(zip(_LIVE_PAIR, df_pair))
     except Exception as error:
         # The left-right step failed or was refused (no left-right pair, a swapped left, ...):
         # offline 3D from the cameras that do match still runs, then the failure stands.
