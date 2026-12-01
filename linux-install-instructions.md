@@ -6,8 +6,9 @@ are separated into focused guides.
 
 Supported platforms are listed in
 [supported platforms](docs/linux-install/supported-platforms.md) (today Ubuntu
-22.04 x86_64, NVIDIA driver 570.26+, compute capability 7.5-12.0, Spinnaker
-3.2). The installer checks the host first; on one that is not on the list it
+22.04 or 24.04 x86_64, NVIDIA driver 570.26+, compute capability 7.5-12.0,
+Spinnaker 3.2; 24.04 is not yet validated on a rig and needs a newer Spinnaker,
+see that page). The installer checks the host first; on one that is not on the list it
 installs anyway, untested, and the report carries a WARN saying what is outside
 it.
 

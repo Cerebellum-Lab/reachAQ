@@ -57,11 +57,26 @@ def test_the_reference_rig_is_supported():
     ]
 
 
+def test_ubuntu_24_04_is_supported_and_says_it_is_not_yet_validated():
+    os_release = platform_check.parse_os_release(
+        'ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\n')
+
+    ok, text = platform_check.check_os(SPEC, os_release)
+
+    assert ok
+    assert text.startswith("operating system Ubuntu 24.04.1 LTS (not yet validated on a rig: ")
+    assert "Spinnaker 3.2 has no Ubuntu 24.04 package" in text
+
+
+SUPPORTED_NAMES = "Ubuntu 22.04 LTS, Ubuntu 24.04 LTS"
+
+
 @pytest.mark.parametrize("os_release,expected", [
-    ('ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\n',
-     "operating system Ubuntu 24.04.1 LTS; supported: Ubuntu 22.04 LTS"),
-    ('ID=debian\nVERSION_ID="12"\n', "operating system debian 12; supported: Ubuntu 22.04 LTS"),
-    ("", "operating system unknown; supported: Ubuntu 22.04 LTS"),
+    ('ID=ubuntu\nVERSION_ID="20.04"\nPRETTY_NAME="Ubuntu 20.04.6 LTS"\n',
+     f"operating system Ubuntu 20.04.6 LTS; supported: {SUPPORTED_NAMES}"),
+    ('ID=ubuntu\nVERSION_ID="26.04"\n', f"operating system ubuntu 26.04; supported: {SUPPORTED_NAMES}"),
+    ('ID=debian\nVERSION_ID="12"\n', f"operating system debian 12; supported: {SUPPORTED_NAMES}"),
+    ("", f"operating system unknown; supported: {SUPPORTED_NAMES}"),
 ])
 def test_another_os_is_named_with_the_supported_ones(os_release, expected):
     ok, text = platform_check.check_os(SPEC, platform_check.parse_os_release(os_release))
@@ -151,8 +166,11 @@ def test_the_check_exits_1_for_unsupported_and_2_for_a_broken_list(tmp_path):
 def test_the_platform_list_is_data_with_a_reason_for_each_limit():
     raw = json.loads(SPEC_FILE.read_text())
 
-    assert raw["operating_systems"] == [
-        {"id": "ubuntu", "version_id": "22.04", "name": "Ubuntu 22.04 LTS"}]
+    assert [(entry["id"], entry["version_id"]) for entry in raw["operating_systems"]] == [
+        ("ubuntu", "22.04"), ("ubuntu", "24.04")]
+    # 22.04 is the reference rig's; 24.04 is supported but no rig has run it.
+    assert "unvalidated" not in raw["operating_systems"][0]
+    assert "Spinnaker 3.2" in raw["operating_systems"][1]["unvalidated"]
     assert raw["nvidia"]["why"] and raw["spinnaker"]["why"]
     # The compute capability range is the one the torch pin's comment
     # records for torch 2.7 on CUDA 12.8.

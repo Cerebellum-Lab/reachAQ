@@ -75,6 +75,12 @@ def check_os(spec: dict, os_release: dict) -> Finding:
     supported = spec["operating_systems"]
     for entry in supported:
         if entry["id"] == found_id and entry["version_id"] == found_version:
+            # A release on the list that no rig has run yet is said so, without
+            # a warning: it is supported, and what still needs confirming is
+            # in its "unvalidated" note.
+            note = entry.get("unvalidated")
+            if note:
+                return True, f"operating system {found} (not yet validated on a rig: {note})"
             return True, f"operating system {found}"
     names = ", ".join(entry["name"] for entry in supported)
     return False, f"operating system {found}; supported: {names}"
