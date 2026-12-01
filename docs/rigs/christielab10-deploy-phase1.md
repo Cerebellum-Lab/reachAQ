@@ -76,9 +76,10 @@ on were not part of it. Its report is kept outside the repository.
 
 4. Have the release ready: `feature-dev` merged into `develop` with an annotated tag,
    and `origin/devel` fast-forwarded to it. This is the same path as v3.0.1. Pushing and
-   tagging are Ben's call. `devel` and `develop` are not ancestors of `feature-dev`, so
-   this is a real merge (`git switch develop && git merge --no-ff feature-dev`), not a
-   fast-forward. `devel` then fast-forwards to that merge; check with
+   tagging are Ben's call. Make it a merge commit
+   (`git switch develop && git merge --no-ff feature-dev`), not a fast-forward: at
+   v3.1.0 `devel` was not an ancestor of `feature-dev`, so a fast-forward was
+   impossible. `devel` then fast-forwards to that merge; check with
    `git merge-base --is-ancestor origin/devel develop` before pushing.
 
 **Check:** the `ps` list is empty and the `flock` shell has returned a prompt.
