@@ -292,7 +292,7 @@ def test_the_wiring_test_command_names_the_record_it_will_write(session):
 
     assert "--open-shutters" in command
     assert "--command-volts" in command and "2" in command
-    assert any(part.endswith("verify_nidaq_wiring.py") for part in command)
+    assert command[1:3] == ("-m", "reachaq.hardware.verify_nidaq_wiring")
 
 
 def test_the_wiring_test_stops_the_stream_before_it_runs(session, monkeypatch):

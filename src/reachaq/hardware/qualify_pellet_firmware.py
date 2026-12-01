@@ -1,6 +1,6 @@
 """Collect the rig evidence a pellet firmware release needs before qualification.
 
-A firmware entry in config/pellet-firmware-compatibility.yaml is only
+A firmware entry in src/reachaq/app/model/pellet-firmware-compatibility.yaml is only
 qualified once the running board has been shown, on a real rig, to do what the
 entry claims. Until now that evidence was gathered by hand, differently each
 time, and mostly not kept. This runs the same checks for every release and

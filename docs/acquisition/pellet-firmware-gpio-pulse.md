@@ -231,7 +231,7 @@ capability reporting does.
 2. `src/reachaq/device/emulation_interface.py` — the
    same widening, so the emulator keeps matching the board.
 3. `src/reachaq/app/model/firmware_compatibility.py` and
-   `config/pellet-firmware-compatibility.yaml` — add the new firmware version
+   `src/reachaq/app/model/pellet-firmware-compatibility.yaml` — add the new firmware version
    and list the capability.
 4. `src/reachaq/app/model/trial_action.py` — add line selection to
    `LaserPulseProfile` so a profile can name STIM2 or STIM3, defaulting to

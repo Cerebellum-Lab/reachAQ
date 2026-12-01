@@ -274,8 +274,11 @@ def collect_versions() -> Dict[str, object]:
     except Exception as error:
         versions["reachaq"] = f"unknown ({error})"
     repo = Path(__file__).resolve().parents[4]
-    versions["git_commit"] = _run(("git", "-C", str(repo), "rev-parse", "HEAD"))
-    versions["git_describe"] = _run(("git", "-C", str(repo), "describe", "--always", "--dirty", "--tags"))
+    if (repo / ".git").exists():
+        versions["git_commit"] = _run(("git", "-C", str(repo), "rev-parse", "HEAD"))
+        versions["git_describe"] = _run(("git", "-C", str(repo), "describe", "--always", "--dirty", "--tags"))
+    else:
+        versions["git_commit"] = versions["git_describe"] = "not a git checkout (release install)"
     packages = {}
     for name in PACKAGES:
         try:

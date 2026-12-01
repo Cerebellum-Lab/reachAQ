@@ -234,7 +234,8 @@ def test_every_capability_name_in_the_shipped_policy_is_known():
     from pathlib import Path
     from reachaq.app.model.firmware_compatibility import CAPABILITY_BITS
 
-    path = Path(__file__).resolve().parents[1] / "config/pellet-firmware-compatibility.yaml"
+    path = (Path(__file__).resolve().parents[1]
+            / "src/reachaq/app/model/pellet-firmware-compatibility.yaml")
     record = yaml.safe_load(path.read_text(encoding="utf-8"))
     names = {
         name

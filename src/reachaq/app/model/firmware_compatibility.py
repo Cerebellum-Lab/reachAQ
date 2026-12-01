@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.resources
 import re
 from pathlib import Path
 from typing import Mapping, Optional, Tuple
 
 import yaml
+
+
+#: Package data beside this module, so a wheel install has it as a checkout does.
+POLICY_FILE = "pellet-firmware-compatibility.yaml"
 
 
 CAPABILITY_BITS = {
@@ -66,9 +71,7 @@ class FirmwareCompatibilityPolicy:
     @classmethod
     def load(cls, path=None):
         path = Path(path) if path else (
-            Path(__file__).resolve().parents[4]
-            / "config/pellet-firmware-compatibility.yaml"
-        )
+            importlib.resources.files("reachaq.app.model") / POLICY_FILE)
         with path.open("r", encoding="utf-8") as stream:
             record = yaml.safe_load(stream) or {}
         if record.get("schema_version") != 1:

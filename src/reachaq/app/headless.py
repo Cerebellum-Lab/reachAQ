@@ -11,6 +11,9 @@ from pathlib import Path
 def _bootstrap_repo_sources():
     """Prefer packages beside this launcher over stale editable installs."""
     repo_root = Path(__file__).resolve().parents[3]
+    # Only in a checkout; in a wheel install parents[3] is lib/pythonX.Y.
+    if not (repo_root / "pyproject.toml").is_file():
+        return
     source_roots = (repo_root, repo_root / "src")
     for source_root in reversed(source_roots):
         if not source_root.exists():

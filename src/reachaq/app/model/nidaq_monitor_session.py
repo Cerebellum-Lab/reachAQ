@@ -56,8 +56,9 @@ from reachaq.app.model.nidaq_wiring_verification import WiringVerification
 
 logger = logging.getLogger(__name__)
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
-_VERIFY_TOOL = _REPO_ROOT / "src" / "reachaq" / "hardware" / "verify_nidaq_wiring.py"
+#: Run as a module, so it resolves wherever reachaq is installed (a checkout
+#: or a release wheel).
+_VERIFY_MODULE = "reachaq.hardware.verify_nidaq_wiring"
 
 
 class NidaqMonitorSession(ObservableObject):
@@ -560,7 +561,7 @@ class NidaqMonitorSession(ObservableObject):
                             command_volts: float = 1.0,
                             dry_run: bool = False) -> Tuple[str, ...]:
         """Exactly what will be run, so the window can show it before it runs."""
-        command = [sys.executable, str(_VERIFY_TOOL),
+        command = [sys.executable, "-m", _VERIFY_MODULE,
                    "--record", str(self._record_path()),
                    "--command-volts", f"{command_volts:g}"]
         if open_shutters:
@@ -605,7 +606,7 @@ class NidaqMonitorSession(ObservableObject):
             dry_run=dry_run)
         try:
             finished = subprocess.run(
-                command, cwd=str(_REPO_ROOT), capture_output=True, text=True,
+                command, capture_output=True, text=True,
                 timeout=timeout,
                 # See nidaq_discovery: with NI-DAQmx resident in a Qt
                 # process, a child started with the inherited environment

@@ -24,6 +24,7 @@ process only; only what is carried in the environment reaches spawned children.
 """
 
 import dataclasses
+import importlib.resources
 import os
 import shutil
 import time
@@ -55,13 +56,14 @@ LOCK_NAME = "app.lock"
 #: Beside the operator's preferences on a rig (~/.config/reachAQ).
 RUNNING_STATUS_NAME = "running_status.env"
 #: The motor and move files a rig keeps in ~/reachAQ, seeded from the
-#: repository's copies so the emulated board gets the same motor setup.
+#: package's copies of the test fixtures so the emulated board gets the same
+#: motor setup. Package data, so a wheel install simulates as a checkout does.
 _MOTOR_FILES = ("motor_config.yaml", "move_config.yaml")
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_DATA = Path(str(importlib.resources.files("reachaq.simulation") / "data"))
 #: reachaq.core.configuration.DEFAULT_3D_CALIB_DIR_NAME, which cannot be
 #: imported before the diamond-triangle variable is set.
 CALIBRATION_NAME = "4mm_6r_8c_4x"
-_CALIBRATION_FIXTURE = _REPO_ROOT / "tests" / "inference" / CALIBRATION_NAME
+_CALIBRATION_FIXTURE = _DATA / "calibration" / CALIBRATION_NAME
 #: What a checkout without its LFS objects holds in place of each fixture file.
 _LFS_POINTER_PREFIX = b"version https://git-lfs"
 #: What AppModel.reload_calib reads. Of source_videos it lists only the names.
@@ -123,7 +125,7 @@ def _prepare_locked(args, home: Path, reset: bool, instance_lock) -> SimulationR
     if reset or not preferences_path.is_file():
         _write_preferences(home, preferences_path)
     for name in _MOTOR_FILES:
-        source, target = _REPO_ROOT / "tests" / name, home / name
+        source, target = _DATA / name, home / name
         if source.is_file() and (reset or not target.is_file()):
             shutil.copyfile(source, target)
     calib_dir = home / CALIBRATION_NAME
@@ -201,8 +203,9 @@ def _copy_calibration(target: Path) -> None:
         shutil.copyfile(_CALIBRATION_FIXTURE / name, destination)
     videos = staging / "source_videos"
     videos.mkdir()
-    for video in sorted((_CALIBRATION_FIXTURE / "source_videos").glob("*.mp4")):
-        videos.joinpath(video.name).touch()
+    listed = (_CALIBRATION_FIXTURE / "source_videos.txt").read_text(encoding="utf-8")
+    for name in listed.split():
+        videos.joinpath(name).touch()
     if target.exists():
         shutil.rmtree(target)
     staging.rename(target)
