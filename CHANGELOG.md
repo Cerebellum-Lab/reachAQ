@@ -48,6 +48,14 @@ All notable changes to reachAQ are recorded here. The format follows
 - `reachaq-export-reachx`: two cameras of any format-3 calibration as a ReachX
   calibration folder, exact in reachAQ's oriented frame.
 
+- The pellet board's boot chain is read at connect on a board with capability
+  bit 9 (pellet 2.4.0 `BOOT_CHAIN`, no motion) and exposed read-only as
+  `HardwareModel.pellet_boot_chain` (stage 0 present, MCUboot valid, descriptor
+  sequence, MCUboot SHA-256 prefix, running build number, read error). It is
+  None for older firmware, a board without the stage-0 layout, or no answer.
+- Manual pellet commands in Hardware Control (Set, Home, Load, Send, Retract,
+  Release, Cover) work in Idle as well as in Running mode.
+
 ### Fixed
 
 - Live 3D with a legacy or format-2 calibration no longer triangulates the wrong
@@ -96,6 +104,19 @@ All notable changes to reachAQ are recorded here. The format follows
   settings christielab10's calibration 758099ae was captured with. camera4 refuses the
   old 40 fps at full sensor (its maximum is 38.6 fps), so a capture that included it
   stopped at camera start.
+- The pellet board no longer disconnects when System Mode stops, so it stays
+  connected in Idle (as it already was after start-up) instead of reading as
+  disconnected until the next start or Refresh Hardware. A move running at that
+  Stop finishes under its deadline instead of being stopped (use STOP to halt
+  it). Closing reachAQ now disconnects the board also when it is closed from
+  Idle. Refresh Hardware reconnects (re-reading the motion configuration and
+  homing); a System Mode start re-reads `motor_config.yaml` /
+  `move_config.yaml` only when they changed, and then homes under them.
+- No move, home or pellet sequence reaches the board until its connection has
+  written the motion configuration and homed (`HardwareModel.pellet_ready`):
+  Hardware Control, the pellet machine and the API were able to interleave with
+  the connect HOME. A move or sequence with no motor configuration loaded is
+  refused instead of unchecked.
 
 ## [4.1.0] - 2026-11-25
 

@@ -87,6 +87,7 @@ def _stopped_app(app_model):
     board = _StoppedBoard(hardware)
     hardware._can_device = board
     hardware._device_conn = board
+    hardware._set_pellet_ready(True)  # as after a connect
     hardware.estop("MOVE_Z was not acknowledged within 3 s")
     return hardware, board
 
@@ -190,6 +191,7 @@ def test_the_session_end_home_after_an_operator_stop_does_not_release_it(app_mod
     hardware = app_model.hardware
     board = _StoppedBoard(hardware)
     hardware._can_device = hardware._device_conn = board
+    hardware._set_pellet_ready(True)  # as after a connect
     hardware.estop(OPERATOR_STOP_REASON)
     try:
         with mock.patch.object(type(hardware), "connected", new_callable=mock.PropertyMock,
@@ -214,6 +216,7 @@ def test_the_session_end_home_after_an_operator_stop_and_a_failure_stop_does_not
     hardware = app_model.hardware
     board = _StoppedBoard(hardware)
     hardware._can_device = hardware._device_conn = board
+    hardware._set_pellet_ready(True)  # as after a connect
     hardware.estop(OPERATOR_STOP_REASON)
     hardware.estop("calibration waypoint 3 was not reached within 0.88 s")
     try:

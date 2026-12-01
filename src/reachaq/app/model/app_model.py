@@ -5023,7 +5023,19 @@ class AppModel(ObservableObject):
         hardware = self._hardware
         if not hardware.can_enabled or not hardware.pellet_controller_enabled:
             return HardwareScanEntry("– not in use", "disabled")
+        if hardware.connected and hardware.pending_tokens:
+            # A manual command is still running: a reconnect would stop it mid-move.
+            return HardwareScanEntry(
+                "! controller not refreshed\n→ a pellet command is still running; "
+                "Refresh Hardware again when it finishes",
+                "error",
+            )
         try:
+            if hardware.connected:
+                # The board stays connected in Idle, so a refresh reconnects it: that reads
+                # motor_config.yaml and move_config.yaml again and homes, as a Stop then a
+                # refresh did when Stop disconnected. Refresh runs only in Idle.
+                hardware.disconnect()
             self._ensure_pellet_controller_connected()
             if not hardware.connected:
                 raise RuntimeError("controller did not report a connected session")
@@ -8680,11 +8692,19 @@ class AppModel(ObservableObject):
             reason="connecting CAN/pellet controller",
         )
         started = time.perf_counter()
+        # Connected in Idle, the board may still run a manual command the operator sent
+        # there; it stays under its own ack deadline. Only a connect made here has
+        # commands of its own to wait for.
+        was_connected = hard.connected
         try:
             self._ensure_pellet_controller_connected()
+            if was_connected:
+                # Kept connected since Idle: apply motor_config.yaml / move_config.yaml
+                # edited meanwhile before any automation, as a connect would.
+                hard.reload_motion_configuration()
             if wait_connected:
                 deadline = time.perf_counter() + 3.0
-                for token in tuple(hard.pending_tokens):
+                for token in (() if was_connected else tuple(hard.pending_tokens)):
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:
                         raise TimeoutError("timed out waiting for pending CAN command")
@@ -10723,10 +10743,10 @@ class AppModel(ObservableObject):
                 reason="NI-DAQ stream stopped",
             )
 
-        try:
-            self._hardware.disconnect()
-        except Exception:
-            logger.exception("Failed to disconnect CAN/pellet controller")
+        # The pellet board stays connected in Idle, as it is after start-up and Refresh
+        # Hardware, so the operator can still jog, set and home it. Its host supervision
+        # (ack deadlines, ESTOP, needs-home) runs while connected. Closing the application
+        # disconnects it (on_close).
         self._set_subsystem_status(
             SubsystemId.CAN_PELLET,
             (
@@ -10734,7 +10754,11 @@ class AppModel(ObservableObject):
                 if not self._hardware.requires_connection
                 else SubsystemState.STOPPED
             ),
-            reason="CAN/pellet controller stopped",
+            reason=(
+                "System Mode stopped; pellet board still connected"
+                if self._hardware.connected
+                else "CAN/pellet controller stopped"
+            ),
         )
 
         for camera in self._cameras:
@@ -11473,8 +11497,17 @@ class AppModel(ObservableObject):
         )
         self._analysis.stop()
 
-        # ensure go back to IDLE mode + stop cameras & inference & analysis + hardware disconnect :
-        self.capture_stop(save_timeout_s=0.0)
+        # ensure go back to IDLE mode + stop cameras & inference & analysis :
+        try:
+            self.capture_stop(save_timeout_s=0.0)
+        finally:
+            # The pellet board stays connected across a System Mode Stop, and capture_stop
+            # does nothing from Idle: the close disconnects it here (stopping a stage still
+            # moving), also when the stop above failed.
+            try:
+                self._hardware.disconnect()
+            except Exception:
+                logger.exception("Failed to disconnect CAN/pellet controller")
 
         self._close_laser_within_bound("reachAQ is closing")
 

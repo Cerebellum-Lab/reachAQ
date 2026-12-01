@@ -1325,9 +1325,10 @@ class SocketCanJerryCAN:
         msg.rgb_led = RGBLED(red, green, blue)
         return self.SendMessage(msg, dst_id)
 
-    def BootloaderCommand(self, dst_id: int, subcmd: JerryCANBootloaderCmd.SubCommand) -> int:
+    def BootloaderCommand(self, dst_id: int, subcmd: JerryCANBootloaderCmd.SubCommand, uuid: int = 0) -> int:
         msg = JerryCANMsg()
         msg.type = JerryCANCmdType.BOOTLOADER_COMMAND
+        msg.uuid = uuid
         msg.bootloader_command.type = JerryCANBootloaderCmd.SubCommand(subcmd)
         return self.SendMessage(msg, dst_id)
 

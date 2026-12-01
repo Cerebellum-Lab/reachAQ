@@ -78,6 +78,9 @@ class SystemStatusMessageKind(IntEnum):
     PELLET_STEPPER_FAULT = 313
     """A pellet 2.4.0 STEPPER_FAULT as a device.StepperFault: why the board stopped or refused a stepper."""
 
+    PELLET_BOOT_CHAIN = 314
+    """A pellet 2.4.0 BOOT_CHAIN report as a device.PelletBootChainReport (stage 0, MCUboot, running build)."""
+
     COLOR_LED = 403
     """Message is the original ColorLed message"""
 
