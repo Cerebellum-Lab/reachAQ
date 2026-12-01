@@ -1,4 +1,6 @@
+import contextlib
 import dataclasses
+import hashlib
 import logging
 import math
 import os
@@ -29,6 +31,7 @@ from reachaq.device.device_interface import (BOARD_STIM_LINE_OUTPUTS, CAPABILITY
 from reachaq.device.can_device import (default_cover_pellet, default_load_pellet, default_move_retract,
                                            default_release_pellet, default_send_pellet, sequence_stepper_targets)
 from reachaq.device.compound_movement_file import CompoundMovements
+from reachaq.device.motor_configuration_file import MotorConfigurationFile
 from reachaq.device.motor_steps import MotorSteps
 from reachaq.behavior import PelletDeviceProtocol
 from reachaq.app.model.firmware_compatibility import FirmwareCompatibilityPolicy
@@ -72,6 +75,21 @@ _REFUSED_WHILE_STOPPED = frozenset({
 })
 
 
+def _motion_config_fingerprint() -> Tuple[Optional[str], Optional[str]]:
+    """SHA-256 of motor_config.yaml and move_config.yaml as they are on disk now (None for a
+    missing file): what a connect read, to tell whether a later start must re-read them."""
+    prints = []
+    for path in (MotorConfigurationFile.DEFAULT_LOCATION.expanduser(),
+                 CompoundMovements.DEFAULT_LOCATION.expanduser()):
+        try:
+            prints.append(hashlib.sha256(path.read_bytes()).hexdigest())
+        except FileNotFoundError:
+            prints.append(None)
+        except OSError as error:
+            prints.append(f"unreadable: {error}")  # never equal to a readable file's
+    return tuple(prints)
+
+
 _reg_pellet_version_clean = re.compile("pellet ?:? *")
 class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
@@ -96,6 +114,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     PELLET_STEPPER_FAULT_PROPERTY = "pellet_stepper_fault"
     #: The board's boot chain (pellet_boot_chain: a PelletBootChain, or None when not reported).
     PELLET_BOOT_CHAIN_PROPERTY = "pellet_boot_chain"
+    #: pellet_ready changed (bool): motion may be sent on this connection.
+    PELLET_READY_PROPERTY = "pellet_ready"
 
     # Per axis x, y, z: the token of the latest SET queued, so a refusal of an older SET does
     # not roll back a newer one (_forget_refused_set).
@@ -294,6 +314,13 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         return tuple(sorted(set(self._axes_needing_home) | set(self._board_axes_needing_home)))
 
     @property
+    def pellet_ready(self) -> bool:
+        """This connection finished its configuration and home: manual and automatic
+        motion may be sent. False while connecting, reloading the motion configuration,
+        and disconnected."""
+        return bool(self.__dict__.get("_device_initialization_complete", False))
+
+    @property
     def pellet_boot_chain(self) -> Optional[PelletBootChain]:
         """The pellet board's boot chain from its BOOT_CHAIN report at connect, read-only.
 
@@ -394,6 +421,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             logger.error("Pellet home not sent: the pellet board is not connected")
             return None
         with self._lock:  # the home's ack cannot be handled before its token is recorded
+            if self._refuse_motion_while_connecting(SystemCommandKind.SEND_HOME):
+                return None  # before the release: a connect in progress homes it itself
             try:
                 can_dev.release_estop()
             except Exception:
@@ -770,6 +799,11 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
     def _move_axis(self, value: float, *, absolute: bool = True,
                    system_move_cmd: SystemCommandKind, coord_idx: int) -> Optional[UUID]:
+        if self._motor_configurations is None:
+            # Fail closed: without the loaded travel no move target can be checked.
+            logger.error("Pellet %s refused: the motor configuration (travel) is not loaded",
+                         system_move_cmd.name)
+            return None
         if not absolute:
             prev_value = self._last_motor_coordinates[coord_idx]
             if math.isnan(prev_value):
@@ -806,9 +840,11 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         The send-position steps are checked from the board's reported send position too, the
         base CanDevice adds send_*_rel to and the one predefined send goes to, when it differs
         from the requested one (a SET the board refused, a save_as_fixed step). A predefined
-        send is refused while the send position of an axis with travel is not known at all."""
+        send is refused while the send position of an axis with travel is not known at all.
+        Refused, failing closed, while no motor configuration (travel) is loaded."""
         if self._motor_configurations is None:
-            return False
+            logger.error("Pellet sequence %s refused: the motor configuration (travel) is not loaded", name)
+            return True
         reported_send = self._last_motor_send_coordinates
         send_position = Offset3DTuple(*(
             requested if math.isfinite(requested) else reported
@@ -1029,6 +1065,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             and not self._can_recovery_is_current(_generation)
         ):
             return False
+        self._set_pellet_ready(False)  # no motion until this connect has configured and homed
         self._set_can_connection_state("connecting", generation=_generation)
         connect_started = time.perf_counter()
         self._emit_device_event("state", "connect_start")
@@ -1131,7 +1168,79 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             time.perf_counter() - connection_started,
         )
 
+        send_dev_ack_cmd = self._acknowledged_sender(device_conn, can_device)
+
+        send_dev_ack_cmd(SystemCommandKind.REQUEST_VERSION)
+        if not self._firmware_version_received.wait(2.0):
+            raise RuntimeError(
+                "Pellet firmware version was not reported; motor initialization is blocked"
+            )
+        self._request_board_capabilities(can_device)
+        if not self.pellet_commands_allowed:
+            raise RuntimeError(
+                "Pellet firmware compatibility check failed: "
+                f"{self._firmware_compatibility.reason} "
+                f"(detected={self._pellet_version or 'unknown'})"
+            )
+        self._request_boot_chain(can_device)
+
+        # load and set motors and move configs
+        # 1)
+        config_started = time.perf_counter()
+        log_hardware_initialization(logger, "START | pellet motor configuration")
+        self._motion_config_fingerprint = _motion_config_fingerprint()  # before the read: an edit
+        self._motor_configurations = device_conn.load_default_motor_config()  # meanwhile reloads
+        # motor_config.yaml pellet.profile_ack_deadlines (missing: true). Off, every stepper
+        # frame waits the fixed ack timeout; a missed ack still stops the stage.
+        can_device.profile_ack_deadlines = bool(
+            getattr(self._motor_configurations, "profile_ack_deadlines", True))
+        log_hardware_initialization(
+            logger,
+            "READY | pellet motor configuration | elapsed=%.3fs",
+            time.perf_counter() - config_started,
+        )
+        # 2)
+        config_started = time.perf_counter()
+        log_hardware_initialization(logger, "START | pellet move configuration")
+        self._pellet_sequences = _pellet_sequences(device_conn.load_default_move_config())
+        log_hardware_initialization(
+            logger,
+            "READY | pellet move configuration | elapsed=%.3fs",
+            time.perf_counter() - config_started,
+        )
+        # Every initial connection and recovery establishes one deterministic,
+        # non-presenting mechanical state. Motor configuration is acknowledged
+        # above before homing because its limits and velocities govern HOME.
+        self._release_estop_before_connect_home(can_device, recovery=_recovery)
+        self._home_and_detach_pellet(send_dev_ack_cmd)
+        self._set_axes_needing_home(())  # the connect home was acknowledged
+        self._clear_estop("homed at connect")
+
+        self._set_pellet_ready(True)
+
+        prev_thread = self._check_timedout_commands_thread
+        if prev_thread is None or not prev_thread.is_alive():
+            thread = self._check_timedout_commands_thread = threading.Thread(
+                target=self._check_timedout_commands_handler,
+                daemon=True,
+                name="check-timedout-commands",
+            )
+            thread.start()
+        log_hardware_initialization(
+            logger,
+            "READY | CAN/pellet controller | elapsed=%.3fs",
+            time.perf_counter() - connect_started,
+        )
+        if not self._set_can_connection_state("ready", generation=_generation):
+            self._disconnect_transport_locked(command_outcome="cancelled")
+            return False
+        return True
+
+    def _acknowledged_sender(self, device_conn, can_device):
+        """The connect's own command path: sent straight to the device (not through
+        _send_with_token, so not held by pellet_ready), each one waiting for its ack."""
         send_dev_cmd = partial(self._send_command, device_conn)
+
         def send_dev_ack_cmd(kind, data=None):
             command_started = time.perf_counter()
             log_hardware_initialization(logger, "START | pellet command | command=%s", kind.name)
@@ -1159,70 +1268,69 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 time.perf_counter() - command_started,
             )
 
-        send_dev_ack_cmd(SystemCommandKind.REQUEST_VERSION)
-        if not self._firmware_version_received.wait(2.0):
-            raise RuntimeError(
-                "Pellet firmware version was not reported; motor initialization is blocked"
-            )
-        self._request_board_capabilities(can_device)
-        if not self.pellet_commands_allowed:
-            raise RuntimeError(
-                "Pellet firmware compatibility check failed: "
-                f"{self._firmware_compatibility.reason} "
-                f"(detected={self._pellet_version or 'unknown'})"
-            )
-        self._request_boot_chain(can_device)
+        return send_dev_ack_cmd
 
-        # load and set motors and move configs
-        # 1)
-        config_started = time.perf_counter()
-        log_hardware_initialization(logger, "START | pellet motor configuration")
-        self._motor_configurations = device_conn.load_default_motor_config()
-        # motor_config.yaml pellet.profile_ack_deadlines (missing: true). Off, every stepper
-        # frame waits the fixed ack timeout; a missed ack still stops the stage.
-        can_device.profile_ack_deadlines = bool(
-            getattr(self._motor_configurations, "profile_ack_deadlines", True))
-        log_hardware_initialization(
-            logger,
-            "READY | pellet motor configuration | elapsed=%.3fs",
-            time.perf_counter() - config_started,
-        )
-        # 2)
-        config_started = time.perf_counter()
-        log_hardware_initialization(logger, "START | pellet move configuration")
-        self._pellet_sequences = _pellet_sequences(device_conn.load_default_move_config())
-        log_hardware_initialization(
-            logger,
-            "READY | pellet move configuration | elapsed=%.3fs",
-            time.perf_counter() - config_started,
-        )
-        # Every initial connection and recovery establishes one deterministic,
-        # non-presenting mechanical state. Motor configuration is acknowledged
-        # above before homing because its limits and velocities govern HOME.
-        self._release_estop_before_connect_home(can_device, recovery=_recovery)
-        self._home_and_detach_pellet(send_dev_ack_cmd)
-        self._set_axes_needing_home(())  # the connect home was acknowledged
-        self._clear_estop("homed at connect")
+    def reload_motion_configuration(self) -> bool:
+        """At a System Mode start that finds the board connected (it stays connected in
+        Idle): if motor_config.yaml or move_config.yaml changed since this connection read
+        them, write them to the board again and home, as a connect does. True when it did.
 
-        self._device_initialization_complete = True
-
-        prev_thread = self._check_timedout_commands_thread
-        if prev_thread is None or not prev_thread.is_alive():
-            thread = self._check_timedout_commands_thread = threading.Thread(
-                target=self._check_timedout_commands_handler,
-                daemon=True,
-                name="check-timedout-commands",
-            )
-            thread.start()
-        log_hardware_initialization(
-            logger,
-            "READY | CAN/pellet controller | elapsed=%.3fs",
-            time.perf_counter() - connect_started,
-        )
-        if not self._set_can_connection_state("ready", generation=_generation):
-            self._disconnect_transport_locked(command_outcome="cancelled")
-            return False
-        return True
+        The board applies new steps, microsteps, limit orientation and velocities at once,
+        and its position reference does not follow them, so the new configuration is never
+        used without a home under it. Unchanged files are not rewritten and nothing moves.
+        Motion is refused meanwhile (pellet_ready is False). Not done, with a warning, while
+        a command is running. A failure leaves pellet_ready False and is raised, as a failed
+        connect is.
+        """
+        with self._can_lifecycle_lock:
+            device_conn = self._device_conn
+            can_device = self._can_device
+            if device_conn is None or can_device is None or not self.pellet_ready:
+                return False
+            if self._can_connection_state.get("state") != "ready":
+                return False  # a failing transport: recovery, not a reload, deals with it
+            fingerprint = _motion_config_fingerprint()
+            if fingerprint == self.__dict__.get("_motion_config_fingerprint"):
+                return False
+            if self._estop_record is not None:
+                # The reload homes, and its home releases the latch: only the operator's
+                # Home (or a reconnect) may release a stop. The next start tries again.
+                logger.warning("motor_config.yaml / move_config.yaml changed, but the pellet stage is "
+                               "stopped (%s): not re-read. Home it in Hardware Control, then start "
+                               "again (or Refresh Hardware)", self._estop_record.get("reason"))
+                return False
+            self._set_pellet_ready(False)
+            with self._lock:
+                busy = bool(self._pending_tokens)
+            if busy or self.motion_possibly_in_flight:
+                self._set_pellet_ready(True)
+                logger.warning("motor_config.yaml / move_config.yaml changed, but a pellet command is "
+                               "still running: not re-read. Refresh Hardware once it finishes")
+                return False
+            log_hardware_initialization(logger, "START | pellet motion configuration reload and home")
+            started = time.perf_counter()
+            self._motor_configurations = device_conn.load_default_motor_config()
+            can_device.profile_ack_deadlines = bool(
+                getattr(self._motor_configurations, "profile_ack_deadlines", True))
+            self._pellet_sequences = _pellet_sequences(device_conn.load_default_move_config())
+            if self._estop_record is not None:
+                # STOP pressed during the writes: never release it. Motion stays refused
+                # until the operator's Home, which homes under the new configuration.
+                self._set_pellet_ready(True)
+                logger.warning("Pellet stage stopped during the motion configuration reload: not "
+                               "homed. Home it in Hardware Control before continuing")
+                return False
+            self._release_estop_before_connect_home(can_device, recovery=False)
+            self._home_and_detach_pellet(self._acknowledged_sender(device_conn, can_device))
+            self._set_axes_needing_home(())  # the home was acknowledged
+            # Recorded only once written and homed under: a failure leaves it as it was, so
+            # the next start (after the safety shutdown's reconnect) reads them again.
+            self._motion_config_fingerprint = fingerprint
+            self._set_pellet_ready(True)
+            log_hardware_initialization(
+                logger, "READY | pellet motion configuration reload and home | elapsed=%.3fs",
+                time.perf_counter() - started)
+            return True
 
     def _release_estop_before_connect_home(self, can_device, *, recovery: bool) -> None:
         """Queue the ESTOP release ahead of the connect home, which a latched board refuses.
@@ -1274,6 +1382,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         # connect). A stepper still running when the host lets go runs on: nothing on a
         # v1.2 board stops it. So stop it while the bus is still ours, before the device
         # is told to disconnect, which drops what is pending. An idle stage is left alone.
+        # No motion is accepted from here on, so none can go out after that check.
+        self._set_pellet_ready(False)
         try:
             self.estop_if_moving("the CAN connection was closed during a move")
         except Exception:
@@ -1312,7 +1422,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         with self._lock:
             self._pending_tokens.clear()
         self._refresh_cmd_in_progress([])
-        self._device_initialization_complete = False
+        self._set_pellet_ready(False)
         self._emit_device_event("state", "disconnected")
 
     def _reset_socketcan(self, transport: Optional[CanTransportConfiguration]) -> None:
@@ -1546,11 +1656,29 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         if not self._boot_chain_received.wait(0.5):
             logger.info("pellet board did not report its boot chain (no stage-0 layout, or no answer)")
 
+    def _set_pellet_ready(self, value: bool) -> None:
+        # Flipped under _lock, where _send_with_token checks it: a send that passed the
+        # check has its token recorded before the flip, and every send after sees it.
+        lock = self.__dict__.get("_lock")
+        with (lock if lock is not None else contextlib.nullcontext()):
+            previous = bool(self.__dict__.get("_device_initialization_complete", False))
+            self._device_initialization_complete = bool(value)
+        if bool(value) != previous:
+            try:
+                self._on_property_changed(self.PELLET_READY_PROPERTY, bool(value), previous)
+            except Exception:
+                logger.exception("A pellet_ready observer failed")
+
     def _set_pellet_boot_chain(self, value: Optional[PelletBootChain]) -> None:
         previous = self.__dict__.get("_pellet_boot_chain")
         self._pellet_boot_chain = value
         if value != previous:
-            self._on_property_changed(self.PELLET_BOOT_CHAIN_PROPERTY, value, previous)
+            # Called from the teardown and the reader's message path: an observer's
+            # failure is logged here, so neither stops midway.
+            try:
+                self._on_property_changed(self.PELLET_BOOT_CHAIN_PROPERTY, value, previous)
+            except Exception:
+                logger.exception("A pellet_boot_chain observer failed")
 
     def _decoded_device_message(self, kind, data, perf_time, wall_time) -> None:
         if kind == SystemStatusMessageKind.PELLET_STEPPER_FAULT:
@@ -1602,6 +1730,18 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         if device is not None:
             device.latency_observer = observer
 
+    def _refuse_motion_while_connecting(self, cmd: SystemCommandKind) -> bool:
+        """True, after logging an error, for a move, home or sequence sent before this
+        connection finished its configuration and home (pellet_ready). The connect's own
+        commands do not come through here; everything else does (Hardware Control, the
+        pellet machine, the local API), and none may interleave with the motor/move
+        configuration writes and the connect HOME."""
+        if cmd not in _REFUSED_WHILE_STOPPED or self.pellet_ready:
+            return False
+        logger.error("Pellet %s refused: the pellet board is still connecting "
+                     "(configuration and home not finished)", cmd.name)
+        return True
+
     def _send_with_token(self, device: Optional[DeviceConnectionProtocol], cmd: SystemCommandKind, data=None,
                          *, _after_estop: bool = False) -> Optional[UUID]:
         record = self._estop_record
@@ -1611,6 +1751,10 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 cmd.name, record["reason"])
             return None
         with self._lock:
+            # Checked under the lock _set_pellet_ready flips it under: no motion slips in
+            # between a reload's or a teardown's flip and its check of what is pending.
+            if self._refuse_motion_while_connecting(cmd):
+                return None
             # ensure only 1 command can be sent at the same time
             # NB: there are multiple threads which can act on this instance,
             # and we don't want to try to send 2 messages at the same time,

@@ -8589,6 +8589,10 @@ class AppModel(ObservableObject):
         was_connected = hard.connected
         try:
             self._ensure_pellet_controller_connected()
+            if was_connected:
+                # Kept connected since Idle: apply motor_config.yaml / move_config.yaml
+                # edited meanwhile before any automation, as a connect would.
+                hard.reload_motion_configuration()
             if wait_connected:
                 deadline = time.perf_counter() + 3.0
                 for token in (() if was_connected else tuple(hard.pending_tokens)):

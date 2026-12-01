@@ -150,6 +150,7 @@ def test_start_does_not_fail_on_a_manual_command_sent_in_idle(app_model):
     hardware.wait_pending_command_acked.assert_not_called()
     hardware.safety_shutdown.assert_not_called()
     hardware.connect.assert_not_called()
+    hardware.reload_motion_configuration.assert_called_once_with()
     assert app_model._acquisition.subsystems.get(SubsystemId.CAN_PELLET).state is SubsystemState.READY
 
 
@@ -165,3 +166,32 @@ def test_closing_disconnects_the_board_when_the_stop_fails(app_model):
             app_model.on_close()
 
     hardware.disconnect.assert_called_once_with()
+
+
+def test_a_start_that_connects_the_board_does_not_reload_its_configuration(app_model):
+    """The connect has just read both configurations; only a board kept connected since
+    Idle has them re-read at the start."""
+    hardware = _connected_hardware()
+    hardware.connected = False
+
+    def connect(_queue):
+        hardware.connected = True
+
+    hardware.connect.side_effect = connect
+    app_model._hardware = hardware
+
+    assert app_model._start_can_domain(wait_connected=True) is True
+
+    hardware.connect.assert_called_once()
+    hardware.reload_motion_configuration.assert_not_called()
+
+
+def test_a_start_whose_configuration_reload_fails_shuts_the_can_domain_down(app_model):
+    hardware = _connected_hardware()
+    hardware.reload_motion_configuration.side_effect = ValueError("motor_config.yaml: bad max_pos")
+    app_model._hardware = hardware
+
+    assert app_model._start_can_domain(wait_connected=True) is False
+
+    hardware.safety_shutdown.assert_called_once()
+    assert app_model._acquisition.subsystems.get(SubsystemId.CAN_PELLET).state is SubsystemState.FAILED

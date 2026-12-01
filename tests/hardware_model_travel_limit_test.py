@@ -115,7 +115,7 @@ def test_predefined_send_to_an_unknown_send_position_is_refused_with_travel(capl
     hardware._send_with_token.assert_not_called()
     assert "Pellet sequence send_pellet refused: the send position of X, Y, Z is not known" in caplog.text
     # Without travel it is sent as before.
-    hardware = _with_sequence(_hardware(None, set_at=(math.nan,) * 3), "send_pellet", [{"predefined": "send"}])
+    hardware = _with_sequence(_hardware({}, set_at=(math.nan,) * 3), "send_pellet", [{"predefined": "send"}])
     assert hardware.send_pellet() is mock.sentinel.token
 
 
@@ -179,7 +179,7 @@ def test_one_sided_travel_limits_only_that_side(caplog):
     assert "outside the configured travel 5-inf mm" in caplog.text
 
 
-@pytest.mark.parametrize("pellet", [None, {}, {"x": {"max_vel": 120}}])
+@pytest.mark.parametrize("pellet", [{}, {"x": {"max_vel": 120}}])
 def test_without_travel_limits_the_commands_sent_are_as_before(pellet):
     hardware = _hardware(pellet, set_at=(4.0, 10.0, 10.0), motor_at=(3.0, 10.0, 10.0))
     hardware.set_x(500)
@@ -299,7 +299,7 @@ def test_the_send_position_is_the_requested_one_else_the_reported_one(caplog):
 
 
 def test_without_travel_limits_sequences_are_sent_as_before():
-    hardware = _with_sequence(_hardware(None), "load_pellet", [{"x": 36.0}])
+    hardware = _with_sequence(_hardware({}), "load_pellet", [{"x": 36.0}])
     assert hardware.load_pellet() is mock.sentinel.token
     hardware = _with_sequence(_hardware({"x": {"max_vel": 100}}), "load_pellet", [{"x": 36.0}])
     assert hardware.load_pellet() is mock.sentinel.token
@@ -326,3 +326,17 @@ def test_a_drift_moving_the_send_position_out_of_range_is_refused(caplog):
     hardware.set_motors_drift(Offset3DTuple(1.0, 0.0, 0.5))
     assert [c.args[1] for c in hardware._send_with_token.call_args_list] == [
         SystemCommandKind.SET_MOTOR_DRIFT, SystemCommandKind.SET_X, SystemCommandKind.SET_Y, SystemCommandKind.SET_Z]
+
+
+def test_with_no_motor_configuration_loaded_moves_and_sequences_fail_closed(caplog):
+    """Not the same as a configuration without travel: nothing was loaded, so no target can
+    be checked (a click before the connect read motor_config.yaml). SETs only store a
+    position and still go out; the sequence that would present it is refused."""
+    hardware = _with_sequence(_hardware(None), "load_pellet", [{"x": 36.0}])
+    with caplog.at_level(logging.ERROR):
+        assert hardware.move_x(5.0) is None
+        assert hardware.load_pellet() is None
+        assert hardware.set_x(5.0) is mock.sentinel.token
+    assert [call.args[1] for call in hardware._send_with_token.call_args_list] == [SystemCommandKind.SET_X]
+    assert "MOVE_X refused: the motor configuration (travel) is not loaded" in caplog.text
+    assert "load_pellet refused: the motor configuration (travel) is not loaded" in caplog.text

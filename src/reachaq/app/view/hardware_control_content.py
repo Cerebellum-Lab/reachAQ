@@ -362,9 +362,15 @@ class HardwareControlContent(ContentWidget):
     def _refresh_enabled_state(self) -> None:
         connected = bool(self._hardware_model.pellet_version)
         # Manual commands follow the connection in every mode, Idle included: the board
-        # stays connected across a System Mode Stop. The ESTOP, travel and needs-home
-        # gates are the hardware model's and apply whatever the mode.
-        commands_enabled = connected and self._hardware_model.pellet_commands_allowed
+        # stays connected across a System Mode Stop. They wait for pellet_ready: the
+        # version and compatibility are known before the connect has written the motion
+        # configuration and homed, and nothing may interleave with that. The ESTOP,
+        # travel and needs-home gates are the hardware model's and apply whatever the mode.
+        commands_enabled = (
+            connected
+            and self._hardware_model.pellet_ready
+            and self._hardware_model.pellet_commands_allowed
+        )
         # The panel stays enabled while the board is connected, so STOP does too: with
         # a command running, and with a firmware the commands refuse.
         self.setEnabled(connected)
@@ -391,7 +397,10 @@ class HardwareControlContent(ContentWidget):
             self._refresh_enabled_state()
             self._update_motor_feedback()
 
-        elif property_name == HardwareModel.FIRMWARE_COMPATIBILITY_PROPERTY:
+        elif property_name in {
+            HardwareModel.FIRMWARE_COMPATIBILITY_PROPERTY,
+            HardwareModel.PELLET_READY_PROPERTY,
+        }:
             self._refresh_enabled_state()
 
         elif property_name in {
