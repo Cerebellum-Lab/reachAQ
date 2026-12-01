@@ -61,6 +61,7 @@ from reachaq.app.model.nidaq_wiring_verification import (
     UNTESTED,
 )
 from reachaq.app.view.stream_graph_style import color_hex, stream_signal_color
+from reachaq.app.model.operator_alerts import operator_text
 
 logger = logging.getLogger(__name__)
 
@@ -754,7 +755,7 @@ class NidaqMonitorWindow(QMainWindow):
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(format_report(report) + "\n")
         except OSError as error:
-            QMessageBox.warning(self, "Save failed", str(error))
+            QMessageBox.warning(self, "Save failed", operator_text(error))
             return
         self._status.setText(f"report written to {path}")
 

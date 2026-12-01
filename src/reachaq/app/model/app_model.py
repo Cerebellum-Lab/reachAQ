@@ -1404,6 +1404,7 @@ class AppModel(ObservableObject):
             prepare_laser=self._prepare_protocol_laser,
             cancel_laser=self._cancel_protocol_laser,
             release_laser=self._laser.release_prepared_profile,
+            release_cover=lambda: self._behavior.system_machine.pellet.cancel_prepared_cover_policy(),
             prepare_detector=self._prepare_protocol_stim_detector,
             activate_detector=self._arm_protocol_stim_detector,
             cancel_detector=self._cancel_protocol_stim_detector,
