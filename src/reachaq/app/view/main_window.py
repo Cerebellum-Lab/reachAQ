@@ -56,6 +56,7 @@ from reachaq.app.model.calibration_install import decide_install, install_calibr
 from reachaq.app.model.calibration_reminder import (
     MAKE_CALIBRATION_MENU_PATH, calibration_due, due_label_text, reminder_text)
 from reachaq.app.model.dcs_state import DcsState
+from reachaq.app.model.helpers import get_config_location
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
 from reachaq.app.model.nidaq_discovery import discover_nidaq_devices
@@ -221,10 +222,13 @@ class MainWindow(QMainWindow):
         self._previous_intersession_analysis_rsp: Optional[Tuple[ProjectInfo, IntersessionResponse]] = None
 
         # A simulation's calibration is in its home; a rig run passes none, as before.
+        # The file the load below reads: the first project opens the log and
+        # the event file in its output root, not in the default one.
+        startup_config = get_config_location(prefs, config_file)
         if calib_dir is None:
-            app_model = self._app_model = AppModel(prefs)
+            app_model = self._app_model = AppModel(prefs, config_file=startup_config)
         else:
-            app_model = self._app_model = AppModel(prefs, calib_dir=calib_dir)
+            app_model = self._app_model = AppModel(prefs, config_file=startup_config, calib_dir=calib_dir)
         self._notes_save_timer = QTimer(self)
         self._notes_save_timer.setSingleShot(True)
         self._notes_save_timer.setInterval(500)
@@ -806,7 +810,20 @@ class MainWindow(QMainWindow):
         logger.info("Wrote new camera-offsets %s to file %s", cam_offsets, cam_offsets_path)
         #
         app_model = self._app_model
-        app_model.reload_calib(calib_dir)
+        try:
+            app_model.reload_calib(calib_dir)
+        except Exception as err:
+            # As after an install: reload_calib has turned live 3D off, and the saved
+            # coordinate system is loaded with the calibration on the next start.
+            # Raised from this slot it reached only sys.excepthook.
+            logger.exception("coordinate system saved, but calibration %s could not be loaded", calib_dir)
+            reason = str(err) or type(err).__name__
+            self._show_msg_box(
+                "3D calibration not loaded",
+                f"Coordinate system saved, but the 3D calibration could not be loaded: {reason}. "
+                "Restart the app.",
+                QMessageBox.Icon.Warning)
+            return
         algo = app_model.behavior.algorithm
         algo.diamond_triangle_config = new_cfg
         # Measured against the active calibration, so a stale DCS is valid again and its
@@ -1394,23 +1411,58 @@ class MainWindow(QMainWindow):
                 self._close_event = None
             self._closing = True
 
-        def execute_close():
-            # First: the stop below can wait on a long session save, and a stepper
-            # still moving runs on (AppModel.on_close stops it too, for a headless close).
-            try:
-                self._app_model.hardware.estop_if_moving("reachAQ is closing")
-            except Exception:
-                logger.exception("Pellet ESTOP on close failed")
-            self._on_capture_start_stop(False)
-            stop_thread = self._stop_capture_thread
-            self._timer_calibrate_diamond_triangle.cancel()
-            if stop_thread is not None:
-                logger.debug("joining stop capture thread")
-                stop_thread.join()
-            self._app_model.on_close()
-            InvokeMethod(self._finish_close)
-        close_thread = threading.Thread(target=execute_close)
+        close_thread = threading.Thread(target=self._execute_close)
         close_thread.start()
+
+    def _execute_close(self):
+        """The close thread: ESTOP, stop the capture, close the model, then finish on the GUI thread."""
+        # First: the stop below can wait on a long session save, and a stepper
+        # still moving runs on (AppModel.on_close stops it too, for a headless close).
+        try:
+            self._app_model.hardware.estop_if_moving("reachAQ is closing")
+        except Exception:
+            logger.exception("Pellet ESTOP on close failed")
+        self._start_capture_stop_on_gui_thread()
+        stop_thread = self._stop_capture_thread
+        self._timer_calibrate_diamond_triangle.cancel()
+        if stop_thread is not None:
+            logger.debug("joining stop capture thread")
+            stop_thread.join()
+        self._app_model.on_close()
+        InvokeMethod(self._finish_close)
+
+    def _start_capture_stop_on_gui_thread(self, *, timeout: float = 10.0) -> bool:
+        """From the close thread: run _on_capture_start_stop(False) on the GUI thread, and wait for it.
+
+        It enables and disables the actions and the System Mode combo and refreshes the UI,
+        which only the GUI thread may do; called from the close thread it changed them while
+        the GUI thread ran, and a close could freeze. It starts the StopAcquisition thread,
+        which the close thread joins next. False when the GUI thread has not run it within
+        `timeout`: the close carries on (AppModel.on_close stops the capture too), and the
+        call, if it runs later, does nothing.
+        """
+        done = threading.Event()
+        lock = threading.Lock()  # it either runs or is abandoned, never both
+        abandoned = False
+
+        def start_stop():
+            with lock:
+                if abandoned:
+                    return
+                try:
+                    self._on_capture_start_stop(False)
+                finally:
+                    done.set()
+
+        InvokeMethod(start_stop)
+        if done.wait(timeout):
+            return True
+        with lock:
+            if done.is_set():
+                return True
+            abandoned = True
+        logger.error("the GUI thread did not start the capture stop within %.0f s; closing without it", timeout)
+        return False
 
     def closeEvent(self, event):
         logger.debug("received closeEvent: %s", event)

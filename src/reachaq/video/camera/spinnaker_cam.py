@@ -56,6 +56,11 @@ def _stop_spincam_lib_instance(cls: Type["SpinCam"]):
         sSystem = None
 
 
+def _literal(value):
+    """A URL parameter as a Python literal (None, a float, ...); the class defaults are already values."""
+    return ast.literal_eval(value) if isinstance(value, str) else value
+
+
 class AcquisitionMode(IntEnum):
     Continuous = 0
     SingleFrame = 1
@@ -709,9 +714,9 @@ class SpinCam(CameraBase):
         elif name == "exposure":
             self.exposure = int(value)
         elif name == "gain":
-            self._gain = ast.literal_eval(value)  # allows None or float (or actually any literal)
+            self._gain = _literal(value)
         elif name == "gamma":
-            self._gamma = ast.literal_eval(value)  # allows None or float (or actually any literal)
+            self._gamma = _literal(value)
         elif name == "skip_duplicate_frame_copy":
             self._skip_duplicate_frame_copy = is_truthy_str_value(value)
         else:

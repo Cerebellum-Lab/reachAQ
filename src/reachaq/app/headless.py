@@ -48,9 +48,9 @@ def _exec_main(args, calib_dir=None):
 
     # A simulation's calibration is in its home; a rig run passes none, as before.
     if calib_dir is None:
-        app_model = AppModel(preferences)
+        app_model = AppModel(preferences, config_file=config_file)
     else:
-        app_model = AppModel(preferences, calib_dir=calib_dir)
+        app_model = AppModel(preferences, config_file=config_file, calib_dir=calib_dir)
 
     plugin = try_register_api_event_plugin()
     app_model.rpc_service = plugin.service
