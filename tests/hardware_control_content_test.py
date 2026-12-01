@@ -191,7 +191,6 @@ def test_pending_command_and_connection_share_one_availability_rule(
     hardware = app_model.hardware
     content = HardwareControlContent(app_model)
     try:
-        content._capture_active = True
         hardware._pellet_version = "test"
         hardware._firmware_compatibility = hardware._firmware_policy.evaluate("2.0.0")
         hardware._pending_tokens.clear()
@@ -216,7 +215,6 @@ def test_pending_command_and_connection_share_one_availability_rule(
 
 
 def _connected(content, hardware):
-    content._capture_active = True
     hardware._pellet_version = "test"
     hardware._firmware_compatibility = hardware._firmware_policy.evaluate("2.0.0")
 
@@ -240,9 +238,34 @@ def test_stop_stays_enabled_while_a_command_is_running(qapp, app_model):
         assert not content._x_set_button.isEnabled()
         assert content._stop_button.isEnabled()
         assert content._stop_button not in content._commands_widgets
+    finally:
+        _released(content, hardware, qapp)
 
-        content._capture_active = False  # outside a capture as well
+
+@pytest.mark.parametrize("status", ["idle", "running"])
+def test_manual_pellet_commands_follow_the_connection_in_idle_and_running(qapp, app_model, status):
+    """Idle is no longer a reason to refuse jog, Set and Home: the board stays connected
+    across a System Mode Stop. The ESTOP, travel and needs-home gates are the hardware
+    model's and do not depend on the mode."""
+    from reachaq.app.model.app_model_status import AppModelStatus
+
+    hardware = app_model.hardware
+    content = HardwareControlContent(app_model)
+    try:
+        _connected(content, hardware)
+        content._on_app_model_property_changed(
+            app_model.Props.STATUS, AppModelStatus(status), AppModelStatus.IDLE)
+        content.set_is_capture_active(status != "idle")
+        qapp.processEvents()
+
+        assert content.isEnabled()
+        assert content._stop_button.isEnabled()
+        assert content._x_set_button.isEnabled()
+        assert _home_button(content).isEnabled()
+
+        hardware._firmware_compatibility = hardware._firmware_policy.evaluate("1.2.5")
         content._refresh_enabled_state()
+        assert not content._x_set_button.isEnabled()  # an incompatible firmware still refuses
         assert content._stop_button.isEnabled()
     finally:
         _released(content, hardware, qapp)
