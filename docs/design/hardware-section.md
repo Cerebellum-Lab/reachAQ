@@ -26,7 +26,7 @@ property-change event updates it.
 | CAN adapter, interface up/down | yes | refresh scan (`scan_can_adapters`) | refresh only (stale between refreshes) |
 | CAN connection state (connecting/ready/recovering/failed) | **missing** (only as subsystem health) | `HardwareModel.can_connection_state` | |
 | Pellet firmware version, compatibility | yes | `HardwareModel.pellet_version`, `firmware_compatibility` | event |
-| Pellet boot chain | **missing; not available on the host** (see 4.3) | | |
+| Pellet boot chain | **missing; not read by the host** (see 5.3) | | |
 | Pellet capabilities, wire schema | **missing** (only inside the compatibility reason) | `HardwareModel._board_capabilities` | |
 | Homed / needs home, driver fault | yes | `pellet_axes_needing_home`, `pellet_axes_with_driver_fault` | event |
 | ESTOP active | **missing** here (alert banner and Hardware Control only) | `HardwareModel.pellet_estop` | |
@@ -66,9 +66,10 @@ properties, so they are tested without Qt. The log lives in `app/model/hardware_
 
 **Events only. No new polling.** Every row is rebuilt from model properties when a model
 property-change event arrives (`subsystem_statuses`, `hardware_scan_results`,
-`camera_calibration`, the configuration load, and the HardwareModel properties). Rebuilds are
-coalesced on the GUI thread to at most one per 250 ms, so the 10-50 Hz pellet status frames
-that carry positions cannot load the GUI during a recording. Building the rows reads cached
+`camera_calibration`, the configuration load, and the HardwareModel properties). State changes
+redraw at once; the two high-rate feeds, stage positions (`pos_xyz`, one per pellet status
+frame) and connection-history events, are coalesced on the GUI thread to at most one redraw per
+250 ms. Building the rows reads cached
 values only; nothing in the view calls a device.
 
 - **CAN**: no new frames. Positions, home bits and faults arrive on the status frames the board
@@ -80,7 +81,7 @@ values only; nothing in the view calls a device.
   Spinnaker system and the NI driver, both expensive and both unsafe during a recording). The
   runtime state of each (streaming, failed, CAN ready/recovering) is live, from events.
 
-Values that remain refresh-only are labelled with the time of the last refresh.
+The GPU line is labelled with the time of the last refresh.
 
 ## 4. Connection history ("keep track")
 
@@ -92,8 +93,8 @@ identical events adds one line.
 
 | Source | Events |
 |---|---|
-| each `camera.<id>`, `nidaq_stream`, `laser`, `can_pellet`, `rfid_reader`, `live_inference`, `reach_synchronization` subsystem | `ready` → connect, `failed`/`blocked` → fault, `stopped`/`disabled` after ready → disconnect, `starting` after a fault → recovering |
-| CAN connection state | connecting, ready, recovering, failed, stopped |
+| each `camera.<id>`, `nidaq_stream`, `laser`, `rfid_reader`, `live_inference`, `reach_synchronization`, `top_capture` subsystem (`can_pellet` is left out: the CAN state says the same, finer) | `ready` → connect (recover after a fault), `failed`/`blocked` → fault, `stopped`/`disabled` after ready → disconnect |
+| CAN connection state | ready → connect (recover after recovering/failed), recovering → disconnect, failed → fault, stopped after ready → disconnect; connecting is not recorded |
 | pellet firmware version | appears → connect (with the version), cleared → disconnect |
 | pellet status timeout | engaged → fault "status frames stopped", cleared → recover |
 | ESTOP | set → fault (reason), cleared by a home → recover |
@@ -113,18 +114,19 @@ identical events adds one line.
   `stepperFaults`.
 - Every event is also logged at INFO (`hardware event | <source> | <kind> | <detail>`).
 
-## 5. Open decisions (defaults used unless the manager says otherwise)
+## 5. Decisions (Ben, 2026-12-01, through the manager session)
 
-1. **History retention**: in-memory ring of 500 events + per-session metadata. No separate
-   history file (the app log already keeps everything). *Default: as stated.*
-2. **Position refresh in the panel**: coalesced to at most 4 Hz from the existing status frames.
-   Alternative: positions only in Hardware Control. *Default: 4 Hz coalesced.*
-3. **Pellet boot chain**: the host never reads the bootloader version (the bootloader query in
-   `can_interface.py` is not used by HardwareModel). Reading it needs a CAN query at connect in
-   the pellet model, which pellet-idle is changing now. *Default: show "not reported by the
-   host"; leave the query as a follow-up for after pellet-idle lands.*
-4. **IO module**: not on feature-dev. *Default: no section now; the inventory has a generic
-   "other devices" hook the IO module can fill when `feat/io-module-host` merges.*
-5. **Refresh-only values during a recording**: no automatic re-scan, ever. *Default: as stated.*
-6. **Metadata**: events only (`hardware.events`), no full inventory snapshot (`hardware.atRecord` already exists).
-   *Default: as stated.*
+1. **History retention**: in-memory ring of 500 events, plus each session's events in its
+   metadata as `hardware.events`. No separate history file; the app log already keeps every
+   event at INFO.
+2. **Positions in the panel**: from the existing status frames, redrawn at most 4 times a
+   second (250 ms coalescing). No new CAN traffic.
+3. **Pellet boot chain**: the pellet-idle work adds the connect-time query and exposes it on the
+   hardware model. This branch displays whatever that field reports (`pellet_boot_chain` or
+   `boot_chain`; a string, a sequence or a mapping) and "not reported by host" while the model
+   has no such field, so it works before and after that merge. It adds no CAN query.
+4. **IO module**: no section until `feat/io-module-host` merges.
+5. **Refresh-only values**: the GPU (`nvidia-smi`) and device discovery are read only by a
+   refresh, never automatically and never during a recording.
+6. **Metadata**: events only (`hardware.events`), no inventory snapshot (`hardware.atRecord`
+   already exists). `METADATA_SCHEMA_VERSION` stays 4: the key is additive.

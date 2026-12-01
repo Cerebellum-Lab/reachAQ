@@ -123,6 +123,25 @@ healthy domains. It is disabled during recording, stopping, abort cleanup, and
 analysis. Stale callbacks from an older worker generation cannot overwrite the
 state of a newer retry.
 
+Hardware Status lists every configured camera by its id (nickname beside it),
+with its serial, sync role (primary or secondary), capture preset and stim mode;
+the pellet board's CAN link, capabilities, boot chain (when the board reports
+one), ESTOP, positions, travel limits and stage scale; the active 3D calibration
+(id, date, its cameras, the cameras that are 2D only and why, and whether the DCS
+is stale); and the GPU and pose model. Nothing in the panel polls a device:
+values follow the models' own events, positions are redrawn at most four times
+a second, and the GPU and device discovery change only on a refresh, because
+every `nvidia-smi` call stalls inference.
+
+**Connection History**, the panel's last section, is a timestamped log of every
+connect, disconnect, fault and recovery: camera, NI-DAQ, laser, RFID and live
+inference states, the CAN link, the pellet board (firmware, stale status frames,
+ESTOP, driver and stepper faults), devices a refresh found missing or back, and
+calibration and DCS changes. The app keeps the last 500 events; each session's
+metadata records the events from Record onward as `hardware.events` (`wallTime`,
+`perfTime`, `source`, `kind`, `detail`; `kind` is `connect`, `disconnect`,
+`fault`, `recover` or `info`). See `docs/design/hardware-section.md`.
+
 If a required source is unavailable, Record is disabled and its tooltip lists
 the exact blockers. Subsystem-specific policy applies if a source is lost
 during Recording. NI or secondary-camera loss preserves the remaining streams
