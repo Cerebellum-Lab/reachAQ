@@ -241,6 +241,20 @@ def test_the_record_button_is_told_when_dcs_goes_stale(app_model, dcs_path, user
     assert published and STALE_BLOCKER in published[-1]
 
 
+def test_an_ordered_protocol_cannot_record_or_send_while_the_dcs_is_held_off(app_model, stale, monkeypatch):
+    # Its trial targets are DCS values; with the DCS held off (stale, or live 3D off) they
+    # would be sent as motor positions, so Record is blocked and a trial compile refuses.
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    assert ORDERED_PROTOCOL_DCS_BLOCKER not in app_model.recording_blockers
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    assert ORDERED_PROTOCOL_DCS_BLOCKER in app_model.recording_blockers
+    app_model.live_3d_enabled = False
+    assert STALE_BLOCKER not in app_model.recording_blockers
+    assert ORDERED_PROTOCOL_DCS_BLOCKER in app_model.recording_blockers
+    with pytest.raises(RuntimeError, match="unavailable"):
+        app_model._compile_protocol_trial(None, 1)
+
 def test_stale_hides_config_from_consumers(app_model, stale):
     folder, on_error = stale
     algo = app_model.behavior.algorithm

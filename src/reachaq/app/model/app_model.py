@@ -226,7 +226,8 @@ INTERTRIAL_ANALYSIS_BLOCK_NAME = "intertrial_analysis"
 TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
 from reachaq.app.model.dcs_state import (
-    SETTINGS_UNREADABLE, STAGE_SCALE_SETTING, STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason,
+    ORDERED_PROTOCOL_DCS_BLOCKER, SETTINGS_UNREADABLE, STAGE_SCALE_SETTING, STALE_RECORDING_BLOCKER, DcsState,
+    dcs_state, stale_reason,
 )
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
@@ -4466,6 +4467,9 @@ class AppModel(ObservableObject):
             # moves given in DCS refuse with "live 3D is off" (_hand_dcs_to_hardware), as
             # with a valid DCS and live 3D off, which records: a stale one need not block.
             blockers.append(self._dcs_stale_reason or STALE_RECORDING_BLOCKER)
+        if self._selected_ordered_protocol is not None and self._dcs_held_off:
+            # Its trial targets are DCS values; _compile_protocol_trial refuses them too.
+            blockers.append(ORDERED_PROTOCOL_DCS_BLOCKER)
         if self._protocol_runner.protocol_complete:
             blockers.append("Selected protocol is complete")
         if self._selected_protocol_requires_stim_camera():
@@ -7296,6 +7300,10 @@ class AppModel(ObservableObject):
         token: SessionGeneration,
         trial_id: int,
     ):
+        if self._dcs_held_off:
+            # The DCS is kept but unusable: without it the DCS targets below would be sent
+            # as motor positions (no flips, no used_position, no stage scale).
+            raise RuntimeError(ORDERED_PROTOCOL_DCS_BLOCKER)
         document = self._selected_ordered_protocol
         animal = self._selected_animal
         if document is None or animal is None:
