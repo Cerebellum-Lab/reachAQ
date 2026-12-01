@@ -14,6 +14,7 @@ from reachaq.device import (
     CanTransportKind,
     ColorLed,
     Motor,
+    PelletBootChainReport,
     ServoStatus,
     Target,
     BoardTimeSync,
@@ -647,8 +648,31 @@ def test_a_boot_chain_response_from_the_pellet_does_not_end_the_reader(caplog):
     assert [m.type for m in messages] == [JerryCANCmdType.BOOTLOADER_RESPONSE, JerryCANCmdType.HEARTBEAT]
     interface = _socketcan_interface()
     with caplog.at_level(logging.INFO, logger="reachaq.device.can_interface"):
-        assert interface._translate(messages[0]) is None
+        report = interface._translate(messages[0])
     assert "pellet boot chain: flags=0x07 desc_sequence=3 mcuboot_sha256_prefix=01020304" in caplog.text
+    assert isinstance(report, PelletBootChainReport)
+    assert (report.target, report.flags, report.desc_sequence, report.mcuboot_sha256_prefix,
+            report.running_build_num) == (Target.PELLET_DEVICE, 0x07, 3, b"\x01\x02\x03\x04", 1)
+
+
+def test_request_boot_chain_sends_bootloader_subcommand_7_to_the_pellet():
+    interface = _socketcan_interface()
+    interface._pellet_addr = 0
+    sent = []
+    interface._jc = types.SimpleNamespace(BootloaderCommand=lambda dst, subcmd: sent.append((dst, subcmd)) or 0)
+
+    assert interface.request_boot_chain() is True
+    assert sent == [(0, socketcan_jerrycan.JerryCANBootloaderCmd.SubCommand.BOOT_CHAIN)]
+    assert int(sent[0][1]) == 7
+
+
+def test_request_boot_chain_is_not_sent_before_the_pellet_is_located():
+    interface = _socketcan_interface()
+    sent = []
+    interface._jc = types.SimpleNamespace(BootloaderCommand=lambda dst, subcmd: sent.append(subcmd) or 0)
+
+    assert interface.request_boot_chain() is False
+    assert sent == []
 
 
 def test_an_unknown_bootloader_subcommand_is_kept_as_a_number_and_dropped(caplog):

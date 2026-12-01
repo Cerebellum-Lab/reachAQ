@@ -25,7 +25,7 @@ from reachaq.device import (CanTransportConfiguration, CanTransportKind, DeviceC
                                 StepperConfig, ServoConfig, Device, ColorLed, Target, EmulationInterface,
                                 capture_can_diagnostics)
 from reachaq.device.device_interface import (BOARD_STIM_LINE_OUTPUTS, CAPABILITY_STEPPER_MOTION_SAFETY,
-                                             stepper_travel_refusal)
+                                             PelletBootChain, stepper_travel_refusal)
 from reachaq.device.can_device import (default_cover_pellet, default_load_pellet, default_move_retract,
                                            default_release_pellet, default_send_pellet, sequence_stepper_targets)
 from reachaq.device.compound_movement_file import CompoundMovements
@@ -94,6 +94,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     #: The last STEPPER_FAULT the board sent (pellet 2.4.0), as a dict (StepperFault.to_record
     #: plus wallTime, perfTime and blocking); session metadata records each (recording.stepperFaults).
     PELLET_STEPPER_FAULT_PROPERTY = "pellet_stepper_fault"
+    #: The board's boot chain (pellet_boot_chain: a PelletBootChain, or None when not reported).
+    PELLET_BOOT_CHAIN_PROPERTY = "pellet_boot_chain"
 
     # Per axis x, y, z: the token of the latest SET queued, so a refusal of an older SET does
     # not roll back a newer one (_forget_refused_set).
@@ -212,6 +214,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._board_wire_schema_version = None
         self._board_capabilities = 0
         self._board_capabilities_received = threading.Event()
+        self._pellet_boot_chain = None
+        self._boot_chain_received = threading.Event()
         self._firmware_version_received = threading.Event()
         self._can_is_emulation = False
         self._firmware_policy = FirmwareCompatibilityPolicy.load()
@@ -288,6 +292,15 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         or (pellet 2.4.0) the board's status says it refuses motion (NEEDS_HOME) or has not
         homed the axis since it booted (HOMED_SINCE_BOOT clear)."""
         return tuple(sorted(set(self._axes_needing_home) | set(self._board_axes_needing_home)))
+
+    @property
+    def pellet_boot_chain(self) -> Optional[PelletBootChain]:
+        """The pellet board's boot chain from its BOOT_CHAIN report at connect, read-only.
+
+        None while disconnected, and when the board did not report one: firmware before
+        2.4.0, a 2.4.0 board without the stage-0 layout (it NACKs the request), or no answer.
+        """
+        return self.__dict__.get("_pellet_boot_chain")
 
     @property
     def pellet_motion_safety(self) -> bool:
@@ -1023,6 +1036,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._firmware_version_received.clear()
         self._board_wire_schema_version = None
         self._board_capabilities = 0
+        self._set_pellet_boot_chain(None)  # read again at this connect (_request_boot_chain)
         self._set_board_axes_needing_home(())  # read again from this connection's status frames
         self._can_is_emulation = transport.kind is CanTransportKind.EMULATION
         self._update_firmware_compatibility("")
@@ -1157,6 +1171,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 f"{self._firmware_compatibility.reason} "
                 f"(detected={self._pellet_version or 'unknown'})"
             )
+        self._request_boot_chain(can_device)
 
         # load and set motors and move configs
         # 1)
@@ -1287,6 +1302,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             self._can_device = None
         prev, self._pellet_version = self._pellet_version, ""
         self._on_property_changed(self.PELLET_VERSION_PROPERTY, "", prev)
+        self._set_pellet_boot_chain(None)
         self._firmware_version_received.clear()
         self._update_firmware_compatibility("")
         prev_thread = self._check_timedout_commands_thread
@@ -1506,9 +1522,50 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 "pellet board did not answer the capabilities request; "
                 "treating it as a firmware that cannot")
 
+    def _request_boot_chain(self, can_device) -> None:
+        """Read the board's boot chain once at connect: a read-only query that moves nothing.
+
+        Sent only to a board advertising capability bit 9 (pellet 2.4.0), the first
+        firmware with BOOT_CHAIN. Older firmware is not asked; a 2.4.0 board without the
+        stage-0 layout NACKs it. Either way, and on any failure here, pellet_boot_chain
+        stays None and the connect goes on.
+        """
+        self._set_pellet_boot_chain(None)
+        if not self.pellet_motion_safety:
+            return
+        request = getattr(getattr(can_device, "device_interface", None), "request_boot_chain", None)
+        if request is None:
+            return
+        self._boot_chain_received.clear()
+        try:
+            if not request():
+                return
+        except Exception as error:
+            logger.debug("boot-chain request was not sent: %s", error)
+            return
+        if not self._boot_chain_received.wait(0.5):
+            logger.info("pellet board did not report its boot chain (no stage-0 layout, or no answer)")
+
+    def _set_pellet_boot_chain(self, value: Optional[PelletBootChain]) -> None:
+        previous = self.__dict__.get("_pellet_boot_chain")
+        self._pellet_boot_chain = value
+        if value != previous:
+            self._on_property_changed(self.PELLET_BOOT_CHAIN_PROPERTY, value, previous)
+
     def _decoded_device_message(self, kind, data, perf_time, wall_time) -> None:
         if kind == SystemStatusMessageKind.PELLET_STEPPER_FAULT:
             self._on_stepper_fault(data)
+            return
+        if kind == SystemStatusMessageKind.PELLET_BOOT_CHAIN:
+            try:
+                chain = PelletBootChain.from_report(data)
+            except Exception:
+                logger.exception("Could not decode the pellet boot-chain report")
+                return
+            self._set_pellet_boot_chain(chain)
+            received = self.__dict__.get("_boot_chain_received")
+            if received is not None:
+                received.set()
             return
         if kind != SystemStatusMessageKind.BOARD_CAPABILITIES:
             return
