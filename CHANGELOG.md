@@ -18,7 +18,12 @@ All notable changes to reachAQ are recorded here. The format follows
   sessions recorded after this change. See docs/rigs/christielab10-camera-ids-migration.md.
 - Installer: a host outside the supported platform list is a warning naming
   what is outside it, and the install goes on; `REACHAQ_INSTALL_UNSUPPORTED` is
-  gone. A platform check that cannot run still stops the install.
+  gone. A platform check that cannot run still stops the install. Ubuntu 24.04
+  joins 22.04 on the list, marked not yet validated: Spinnaker 3.2 has no 24.04
+  package, so a 24.04 host needs a newer Spinnaker (see
+  docs/linux-install/supported-platforms.md).
+- Installer: cameras another process is using (Spinnaker loaded, or a running
+  reachAQ app) are not enumerated; the camera check is a WARN naming the PIDs.
 - Installer: the one-CUDA-runtime check also fails on CUDA, cuDNN or TensorRT
   libraries that conda packages put in the environment's `lib`, and the NVIDIA
   guide says why PyTorch's CUDA 12.8 is the one runtime. A missing Spinnaker
