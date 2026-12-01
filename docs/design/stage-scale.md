@@ -113,7 +113,19 @@ only conversion outside it, and it moves onto the same per-axis factor.
 - **Ordered protocols.** Their trial targets (animal base, lanes, training and automatic
   offsets) are DCS values. While the DCS is held off (stale, or live 3D off), Record is
   blocked for an ordered protocol, and a trial compile refuses. Before this guard, a held-off
-  DCS meant the identity map, which sent DCS values to the motor unconverted.
+  DCS meant the identity map, which sent DCS values to the motor unconverted. The compile
+  reads the state and the configuration once, under the DCS state lock, and also refuses a
+  configuration that is loaded but held off.
+- **Reload.** In the acquisition app a reloaded DCS file is held off its consumers until
+  `refresh_dcs_state` decides it is usable (`hold_dcs_on_reload`), so a stale file never
+  reaches the hardware, even briefly. The library settings' stage scale is assigned once,
+  under the same lock.
+- **Unusable file.** A DCS file that exists but cannot be used (a `stage_scale` out of
+  bounds or null, a bad value, YAML that does not parse) no longer fails the configuration
+  load. It is held off like a stale DCS, with the file and the error as the reason (notice,
+  Record blocker, refused DCS moves), and animal DCS positions are kept. Redoing DCS clears
+  it. The pellet-delivery app logs it, takes it as no DCS, and refuses a move whose DCS
+  value has no conversion.
 
 ## Not changed
 

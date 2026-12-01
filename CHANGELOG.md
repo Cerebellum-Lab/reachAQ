@@ -92,6 +92,11 @@ All notable changes to reachAQ are recorded here. The format follows
   while the coordinate system is held off (out of date, or live 3D off). Record is
   blocked for an ordered protocol in that state, and a trial is refused. A rig with
   no coordinate system file is unchanged.
+- A coordinate system file that cannot be used (a `stage_scale` out of bounds or null,
+  a bad value) no longer stops the configuration from loading: the coordinate system is
+  held off as out of date, with the file and the error in the notice and the Record
+  blocker, until it is fixed or redone. A reloaded coordinate system reaches the stage
+  only once it is known to fit the active 3D calibration.
 - The 3D calibration capture defaults to 35 fps at 3000 µs exposure. These are the
   settings christielab10's calibration 758099ae was captured with. camera4 refuses the
   old 40 fps at full sensor (its maximum is 38.6 fps), so a capture that included it
