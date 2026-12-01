@@ -35,8 +35,33 @@ PXI/MXI hardware, PEAK CAN adapters, and camera models.
 
 ## Still open
 
-- The pilot site's Ubuntu version is not known yet. When it is, add it to the
-  list after a full installer run on it, together with the matching Spinnaker
-  SDK package (`spinnaker-<version>-amd64-pkg-<ubuntu>.tar.gz`).
-- The distribution path (how a customer gets reachAQ itself, rather than
-  `git clone`) is not decided yet.
+Two decisions are pending. Where each one plugs in:
+
+**The pilot site's Ubuntu version.** Supporting it is a data change, not an
+installer change: add it to `operating_systems` in
+`supported-platforms.json` after a full installer run on it. The Spinnaker
+step already picks the SDK package by the host's `VERSION_ID`
+(`spinnaker-<version>-amd64-pkg-<ubuntu>.tar.gz`), so FLIR must publish one
+for that release. Before adding it, check on that release:
+
+- the apt package names in `apt_install_base` (`reachaq-linux-install.sh`);
+- that the NI-DAQmx and PEAK drivers support it ([NI guide](ni-daq-pxi.md),
+  [PEAK guide](peak-socketcan.md)); those are outside the installer;
+- that its kernel builds the NVIDIA driver; the Python stack is conda's, so
+  the release's own Python version does not matter.
+
+Until then a host on another release installs with a WARN.
+
+**The distribution path** (how a customer gets reachAQ itself, rather than
+`git clone`). The installer takes the tree to install from
+`REACHAQ_INSTALL_REPO` (default: the checkout it sits in), so an unpacked
+release works as far as these points, which assume git and are what the
+decision has to settle:
+
+- the package version comes from `setuptools_scm`, which needs git metadata
+  (a release archive would carry a fixed version instead);
+- the `Git LFS` category pulls the LFS assets with git (a release archive
+  would carry them already);
+- `reachaq-sync` updates by fast-forwarding the checkout;
+- `check_repo` checks for `pyproject.toml`, `requirements.txt` and
+  `src/reachaq/app`, which any of the options would still ship.
