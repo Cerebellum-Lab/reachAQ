@@ -1,6 +1,7 @@
 # Stage scale: moving the stage in true mm
 
-Status: design, 2026-11-30. Branch `feat/stage-scale`, off feature-dev dc1634be.
+Status: implemented, 2026-12-01. Branch `feat/stage-scale-finish`, level with feature-dev
+78d30fa8 (camera independence: format-3 3D in the motor frame).
 
 ## Problem
 
@@ -84,7 +85,9 @@ only conversion outside it, and it moves onto the same per-axis factor.
 
 - christielab10's DCS file has no calibration_id, so it is already STALE against 758099ae
   and must be redone. The redo writes `stage_scale: [0.98537, 0.98537, 0.98537]`
-  (and `frame: motor` once camera independence lands).
+  and, under a format-3 calibration, `frame: motor`. The motor frame is rigid (the board's
+  squares set its scale), so it is in true mm and the stage scale converts it exactly as it
+  does the pair frame. A DCS is VALID only when both the frame and the scale match.
 - Rollback: older code raises TypeError on a DCS file that holds `stage_scale`, so a
   rollback restores the pre-redo DCS backup (docs/rigs/christielab10.md).
 - Per-axis factor: `axis_scale` is the column norm of A, and the exact diagonal is
@@ -96,6 +99,21 @@ only conversion outside it, and it moves onto the same per-axis factor.
   small term and no new rule. No migration is proposed.
 - The drift monitor's numbers grow by 1/s (now correct), and its 3.5 mm and 5 mm log
   thresholds are unchanged.
+
+## Guards
+
+- **Bound at load.** `DiamondTriangleOffsetConfig` refuses a `stage_scale` more than
+  `STAGE_SCALE_BOUND` from 1, so a hand-edited file cannot be loaded. The pellet-delivery
+  app and the 3D-calibration capture read the file without a staleness check.
+- **Legacy calibration.** A DCS without a calibration id is VALID under a legacy
+  calibration only if it records scale 1, which is what a legacy calibration measures.
+- **Settings.** `stage_axis_scale` must be a list of three plain numbers within the bound.
+  A null, a string or booleans are refused. An unreadable `settings.yaml` holds the DCS
+  stale and is never written over.
+- **Ordered protocols.** Their trial targets (animal base, lanes, training and automatic
+  offsets) are DCS values. While the DCS is held off (stale, or live 3D off), Record is
+  blocked for an ordered protocol, and a trial compile refuses. Before this guard, a held-off
+  DCS meant the identity map, which sent DCS values to the motor unconverted.
 
 ## Not changed
 

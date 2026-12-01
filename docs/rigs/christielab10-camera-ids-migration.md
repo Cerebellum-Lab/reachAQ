@@ -58,8 +58,10 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    `~/reachAQ/calibrations/settings.yaml` today. Switch it on (Preferences → Behavior → Live 3D),
    then run Tools → Calibrate Coordinate System. The current `diamond_triangle_offset.yaml` records
    no calibration id and no frame, so under 758099ae it is out of date: while live 3D is on, Record
-   stays blocked until the redo (with live 3D off a stale DCS does not block Record, but the drift
-   monitor and DCS moves stay unavailable). The redo writes `frame: motor` into the DCS
+   stays blocked until the redo (with live 3D off a stale DCS does not block Record, except for an
+   ordered protocol, but the drift monitor and DCS moves stay unavailable). With the stage-scale
+   correction deployed, add `stage_axis_scale` to the same settings file and restart first
+   (`docs/rigs/christielab10.md`), so that the redo also records `stage_scale`. The redo writes `frame: motor` into the DCS
    configuration and the offsets file
    (`~/reachAQ/calibrations/.offsets/758099ae…/camera_offsets-<UTC>.pkl`), and records the
    calibration id.
@@ -79,8 +81,8 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
 - **Reach detection** after a session uses every calibrated recorded camera (min3dCameras = 2).
 - **ReachX v1.1.0 does not recognise sessions recorded after this deploy** (it looks for
   `<prefix>left.mp4`/`right.mp4`): see `docs/design/reachx-handoff.md`. Earlier sessions are fine.
-- Stage moves still use the nominal mm per turn; the measured 0.9854 (about 1.5 % short) is
-  corrected on a separate branch (feat/stage-scale), not here.
+- Stage moves in DCS are corrected for the measured stage scale (about 1.5 % short on x and z)
+  by the stage-scale change: `docs/design/stage-scale.md`.
 
 ## 4. Rollback
 

@@ -128,7 +128,12 @@ Deploy steps:
 2. Add `stage_axis_scale: [0.9853, 0.9986, 0.9873]` to `~/reachAQ/calibrations/settings.yaml`.
    Older code ignores the key.
 3. Redo Tools → Calibrate Coordinate System.
-4. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.9853, 0.9986, 0.9873]`.
+4. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.9853, 0.9986, 0.9873]`
+   and, under a format-3 calibration, `frame: motor`.
+
+Step 2 must come before the DCS redo of the camera-ids migration
+(`docs/rigs/christielab10-camera-ids-migration.md`), so that one redo records both. An ordered
+protocol cannot record while the DCS is out of date or live 3D is off.
 
 The app reads `stage_axis_scale` when it loads the calibration, so restart it after an
 edit, before redoing DCS: a DCS measured before the restart records the old value and goes

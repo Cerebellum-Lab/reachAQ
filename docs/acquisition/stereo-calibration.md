@@ -659,7 +659,13 @@ date. That includes a DCS saved before the scale was recorded, under any calibra
 measures a scale other than 1. Record is blocked until DCS is redone, as for a DCS
 measured against another calibration. A legacy calibration has scale 1, so its DCS is
 unaffected. A calibration whose scale is more than 10 % from 1 on any axis is refused
-for DCS, because its stage fit is not usable for moves. With no usable DCS, the
+for DCS, because its stage fit is not usable for moves. The same bound holds for the
+`stage_scale` in a DCS file: one outside it (a hand edit) cannot be loaded. The setting must
+be a list of three plain numbers; a null, a string or booleans are refused, never read as a
+scale. Under a legacy calibration a DCS that records a scale other than 1 is out of date.
+While the DCS is held off (out of date, or live 3D off), an ordered protocol cannot record
+and its trials are not sent: their pellet targets are DCS values, which would otherwise go
+to the motor unconverted. With no usable DCS, the
 intersession shift is refused, not sent by the axis signs alone. Animal positions and
 shift y-limits saved in DCS keep their values, so after the redo a position d mm from
 the DCS reference lands about d·1.5 % from where it did.

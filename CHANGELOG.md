@@ -57,7 +57,12 @@ All notable changes to reachAQ are recorded here. The format follows
   1.5 % short on x and z but true on y, so its single calibration scale would over-drive y.
   An unreadable `calibrations/settings.yaml` now holds the DCS out of date, which blocks
   Record, instead of silently falling back to the calibration's scale. The app also
-  refuses to write settings over such a file.
+  refuses to write settings over such a file. A DCS file whose `stage_scale` is more
+  than 10 % from 1 cannot be loaded, and under a legacy calibration a DCS recording a
+  scale other than 1 is out of date. `stage_axis_scale` must be three plain numbers.
+- An ordered protocol no longer sends its DCS pellet targets to the motor unconverted
+  while the coordinate system is held off (out of date, or live 3D off). Record is
+  blocked for an ordered protocol in that state, and a trial is refused.
   Animal pellet positions saved in DCS are not migrated. After the DCS redo, each
   one lands about 1.5 % of its distance from the DCS reference away from where it
   used to: about 0.15 mm at 10 mm on christielab10.
