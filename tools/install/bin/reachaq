@@ -30,6 +30,7 @@ fi
 
 conda_bin=
 conda_env=
+install_mode=checkout
 repository=
 system_config=
 runtime_env=
@@ -38,13 +39,21 @@ while IFS='=' read -r key value || [ -n "${key:-}" ]; do
     case "$key" in
         CONDA_BIN) conda_bin=$value ;;
         CONDA_ENV) conda_env=$value ;;
+        INSTALL_MODE) install_mode=$value ;;
         REPOSITORY) repository=$value ;;
         SYSTEM_CONFIG) system_config=$value ;;
         RUNTIME_ENV) runtime_env=$value ;;
     esac
 done < "$launcher_config"
 
-for required in conda_bin conda_env repository system_config; do
+# A release install (INSTALL_MODE=release) has no checkout: the package is
+# in the environment, and it starts from the home directory.
+required_values=(conda_bin conda_env repository system_config)
+if [ "$install_mode" = release ]; then
+    required_values=(conda_bin conda_env system_config)
+    repository=$HOME
+fi
+for required in "${required_values[@]}"; do
     if [ -z "${!required}" ]; then
         printf 'reachAQ setting %s is empty in %s\n' "$required" "$launcher_config" >&2
         exit 2

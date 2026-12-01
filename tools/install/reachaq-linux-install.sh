@@ -29,6 +29,18 @@
 # limits, systemd, installing the Spinnaker SDK and camera access), for
 # rerunning on a host that already has them; an installed SDK is still checked.
 #
+# Release mode installs a GitHub release instead of this checkout
+# (docs/linux-install/release-install.md). It is selected by the installer of a
+# release, which carries tools/install/RELEASE_VERSION, or by
+# REACHAQ_INSTALL_RELEASE=<tag>|latest. It needs REACHAQ_UPDATER_GITHUB_TOKEN
+# in the environment, downloads the release's wheels and SHA256SUMS through the
+# GitHub API, verifies every file before installing anything, installs the
+# wheels with pip (no editable install, no test extra), and takes the systemd
+# units, icons and settings migration from the verified reachaq wheel. The
+# git-only steps (Git LFS, the focused tests, reachaq-sync) are SKIPs saying
+# so. Without it, the checkout install is unchanged, and stays the one for
+# lab rigs.
+#
 # The first failed step stops the install, and the report names it and its
 # command (run_step in plugin-install-lib.sh). `set -e` is not used, so the
 # report is always printed.
@@ -60,6 +72,25 @@ INSTALL_OPERATOR=${SUDO_USER:-${USER:-$(id -un)}}
 REALTIME_GROUP=${REACHAQ_INSTALL_REALTIME_GROUP:-reachaq-rt}
 REALTIME_LIMITS_FILE=/etc/security/limits.d/90-reachaq-rtprio.conf
 
+# Release mode (see above). INSTALLER_RELEASE is the release this installer
+# came from, when it came from one; the release it installs must be that one.
+INSTALLER_RELEASE=""
+if [ -f "$SCRIPT_DIR/RELEASE_VERSION" ]; then
+    INSTALLER_RELEASE=$(tr -d '[:space:]' < "$SCRIPT_DIR/RELEASE_VERSION")
+fi
+INSTALL_RELEASE=${REACHAQ_INSTALL_RELEASE:-$INSTALLER_RELEASE}
+RELEASE_DIR=""
+RELEASE_TAG=""
+RELEASE_VERSION=""
+# The reachaq package the units, icons and settings migration are read from:
+# the checkout's source, or in release mode the verified wheel, unpacked by
+# fetch_release (which sets it).
+PACKAGE_DIR="$INSTALL_REPO/src/reachaq"
+if [ -n "$INSTALL_RELEASE" ]; then
+    INSTALL_REPO=""
+    PACKAGE_DIR=""
+fi
+
 CURRENT_CATEGORY="General"
 RESULT_NAMES=()
 RESULT_STATES=()
@@ -71,6 +102,10 @@ WARN_COUNT=0
 REPORT_PRINTED=false
 REPORT_TITLE="reachAQ install report"
 REPORT_FOOTER="NI-DAQ, PEAK CAN and NVIDIA kernel drivers are not installed by this script."
+if [ -n "$INSTALL_RELEASE" ]; then
+    REPORT_FOOTER="$REPORT_FOOTER
+Release mode: to update, run the installer of a newer release; reachaq-sync is for checkout installs."
+fi
 RERUN_HINT="tools/install/reachaq-linux-install.sh"
 CONDA_BIN=""
 # Pose plugins the environment had before this run, reinstalled after it.
@@ -191,11 +226,26 @@ check_repo() {
         && test -d "$INSTALL_REPO/src/reachaq/app"
 }
 
+# Release mode's check_repo: the files of the unpacked installer it runs.
+check_installer() {
+    local name missing=0
+    for name in plugin-install-lib.sh platform_check.py supported-platforms.json \
+            cuda_runtime_check.py spinnaker_download.py release_fetch.py \
+            install-reachaq-desktop.sh bin/reachaq desktop/reachaq-launcher \
+            desktop/reachaq.desktop.in; do
+        if [ ! -f "$SCRIPT_DIR/$name" ]; then
+            printf 'The installer is incomplete: %s is missing.\n' "$SCRIPT_DIR/$name" >&2
+            missing=1
+        fi
+    done
+    return "$missing"
+}
+
 # v3 kept its settings in ~/Autotrainer and ~/.config/Colorado. Moved before
 # make_runtime_directories, which would otherwise create an empty ~/reachAQ the
-# migration then refuses to move onto. It runs from the checkout with the
-# host's python3: the module needs only the standard library, and the reachaq
-# environment may not exist yet. A settings directory named by
+# migration then refuses to move onto. It runs from the checkout (in release
+# mode, the verified wheel) with the host's python3: the module needs only the
+# standard library, and the reachaq environment may not exist yet. A settings directory named by
 # REACHAQ_CONFIG_DIR or REACHAQ_INSTALL_CONFIG_DIR is the operator's choice
 # and is left alone.
 migrate_v3_settings() {
@@ -203,7 +253,7 @@ migrate_v3_settings() {
         printf 'Settings directory is %s; nothing to migrate.\n' "$INSTALL_CONFIG_DIR"
         return 0
     fi
-    python3 "$INSTALL_REPO/src/reachaq/core/settings_migration.py"
+    python3 "$PACKAGE_DIR/core/settings_migration.py"
 }
 
 make_runtime_directories() {
@@ -246,7 +296,7 @@ install_cpu_governor_unit() {
         return 1
     fi
     run_as_root install -m 0644 \
-        "$INSTALL_REPO/src/reachaq/hardware/reachaq-cpu-governor.service" \
+        "$PACKAGE_DIR/hardware/reachaq-cpu-governor.service" \
         /etc/systemd/system/reachaq-cpu-governor.service || return
     run_as_root systemctl daemon-reload || return
     run_as_root systemctl enable --now reachaq-cpu-governor.service || return
@@ -415,6 +465,32 @@ install_editable_package() {
     conda_run python -m pip install -e "$INSTALL_REPO[test]"
 }
 
+# Release mode's install_python_requirements and install_editable_package:
+# the verified wheel, with its dependencies, and no test extra.
+install_release_wheel() {
+    pip_install_wheel "$(release_wheel reachaq)"
+}
+
+# The installed reachaq, and each restored plugin, is the release's version
+# and a regular install, not an editable checkout left in place.
+verify_installed_release() {
+    conda_run python - "$RELEASE_VERSION" "${PLUGINS_TO_RESTORE[@]}" <<'PY'
+import json
+import sys
+from importlib.metadata import distribution
+
+wanted = sys.argv[1]
+for name in ["reachaq", *(f"reachaq-pose-{plugin}" for plugin in sys.argv[2:])]:
+    dist = distribution(name)
+    if dist.version != wanted:
+        raise SystemExit(f"{name} {dist.version} is installed, not the release's {wanted}")
+    direct = json.loads(dist.read_text("direct_url.json") or "{}")
+    if direct.get("dir_info", {}).get("editable"):
+        raise SystemExit(f"{name} is still an editable install of {direct.get('url')}")
+    print(f"{name} {dist.version} installed from the release")
+PY
+}
+
 # The built-in keypoint backend runs on torch, and the DeepLabCut plugin
 # requires it. Installed first, from the `torch` extra of
 # reachaq: left to resolve it alone pip takes the newest build -
@@ -422,6 +498,9 @@ install_editable_package() {
 # replace it, leaving the CUDA 13 libraries behind.
 install_torch_engine() {
     local pyproject="$INSTALL_REPO/pyproject.toml"
+    if [ -n "$INSTALL_RELEASE" ]; then
+        pyproject=$(release_wheel reachaq)
+    fi
     if [ "$(uname -m)" = x86_64 ]; then
         install_extra "$pyproject" torch --index-url https://download.pytorch.org/whl/cu128
     else
@@ -446,18 +525,31 @@ verify_python_dependencies() {
 }
 
 install_desktop_launcher() {
+    local mode=checkout
+    [ -n "$INSTALL_RELEASE" ] && mode=release
+    REACHAQ_INSTALL_MODE="$mode" \
+    REACHAQ_INSTALL_RELEASE_TAG="$RELEASE_TAG" \
+    REACHAQ_INSTALL_ICON_DIR="$PACKAGE_DIR/app/view/icons" \
     REACHAQ_INSTALL_REPO="$INSTALL_REPO" \
     REACHAQ_INSTALL_ENV="$INSTALL_ENV" \
     REACHAQ_INSTALL_CONFIG_DIR="$INSTALL_CONFIG_DIR" \
     REACHAQ_CONDA_BIN="$CONDA_BIN" \
-        "$INSTALL_REPO/tools/install/install-reachaq-desktop.sh"
+        "$SCRIPT_DIR/install-reachaq-desktop.sh"
 }
 
 # install-reachaq-desktop.sh installs `reachaq` and `reachaq-sync` beside the
-# desktop launcher. Check they landed and run, rather than trusting its exit.
+# desktop launcher (in release mode `reachaq` only). Check they landed and
+# run, rather than trusting its exit.
 verify_terminal_commands() {
     local bin_dir=${REACHAQ_USER_BIN_DIR:-$HOME/.local/bin}
     local command_name
+    if [ -n "$INSTALL_RELEASE" ]; then
+        if [ ! -x "$bin_dir/reachaq" ]; then
+            printf 'Missing terminal command: %s\n' "$bin_dir/reachaq" >&2
+            return 1
+        fi
+        return 0
+    fi
     for command_name in reachaq reachaq-sync; do
         if [ ! -x "$bin_dir/$command_name" ]; then
             printf 'Missing terminal command: %s\n' "$bin_dir/$command_name" >&2
@@ -602,7 +694,7 @@ configure_flir_camera_access() {
         return 1
     fi
     run_as_root install -m 0644 \
-        "$INSTALL_REPO/src/reachaq/hardware/reachaq-usbfs-memory.service" \
+        "$PACKAGE_DIR/hardware/reachaq-usbfs-memory.service" \
         /etc/systemd/system/reachaq-usbfs-memory.service || return
     run_as_root systemctl daemon-reload || return
     run_as_root systemctl enable --now reachaq-usbfs-memory.service || return
@@ -746,11 +838,15 @@ git_lfs_pull() {
 }
 
 # torch for the built-in keypoint backend, plus the entry-point module of each
-# pose plugin this run restored; those resolve from the checkout too.
+# pose plugin this run restored; those resolve from the checkout too. In
+# release mode they must resolve from site-packages instead.
 verify_imports() {
-    conda_run python - "$INSTALL_REPO" "${PLUGINS_TO_RESTORE[@]}" <<'PY'
+    local root=$INSTALL_REPO
+    [ -n "$INSTALL_RELEASE" ] && root=--site-packages
+    conda_run python - "$root" "${PLUGINS_TO_RESTORE[@]}" <<'PY'
 import importlib
 import sys
+import sysconfig
 from pathlib import Path
 
 import PySide6
@@ -770,7 +866,11 @@ import reachaq.app
 plugins = [importlib.import_module(f"reachaq.pose_plugins.{name}.plugin")
            for name in sys.argv[2:]]
 
-repository = Path(sys.argv[1]).resolve()
+release = sys.argv[1] == "--site-packages"
+if release:
+    repository = Path(sysconfig.get_paths()["purelib"]).resolve()
+else:
+    repository = Path(sys.argv[1]).resolve()
 for module in (reachaq.core, reachaq.device, reachaq.video, reachaq.app, *plugins):
     module_file = getattr(module, "__file__", None)
     locations = [Path(module_file).resolve()] if module_file else [
@@ -784,11 +884,13 @@ for module in (reachaq.core, reachaq.device, reachaq.video, reachaq.app, *plugin
             continue
         resolves_from_checkout = True
         break
+    if not resolves_from_checkout and release:
+        raise SystemExit(f"{module.__name__} resolves outside site-packages: {locations}")
     if not resolves_from_checkout:
         raise SystemExit(
             f"{module.__name__} resolves outside the current checkout: {locations}"
         )
-print(f"generic imports resolve from current checkout: {repository}")
+print(f"generic imports resolve from {'site-packages' if release else 'current checkout'}: {repository}")
 PY
 }
 
@@ -838,15 +940,16 @@ PY
 
 # The SoftMouse units are installed by hand (docs/acquisition/animal-metadata-sources.md)
 # as copies, which keep running whatever module they name. Those already
-# installed are replaced with the checkout's, the old ones kept as .bak, so an
+# installed are replaced with the checkout's (in release mode, the release's),
+# the old ones kept as .bak, so an
 # update cannot leave a unit starting a module that no longer exists (v3's ran
 # python -m tools.acquisition...). Drop-ins (*.service.d) are the operator's
 # and are kept. Units not installed stay uninstalled.
 refresh_installed_user_units() {
     local unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     local source name replaced=0
-    for source in "$INSTALL_REPO"/src/reachaq/softmouse_sync/systemd/*.service \
-                  "$INSTALL_REPO"/src/reachaq/softmouse_sync/systemd/*.timer; do
+    for source in "$PACKAGE_DIR"/softmouse_sync/systemd/*.service \
+                  "$PACKAGE_DIR"/softmouse_sync/systemd/*.timer; do
         [ -f "$source" ] || continue
         name=${source##*/}
         [ -f "$unit_dir/$name" ] || continue
@@ -869,8 +972,8 @@ refresh_installed_user_units() {
 
 verify_softmouse_systemd_units() {
     systemd-analyze --user verify \
-        "$INSTALL_REPO/src/reachaq/softmouse_sync/systemd/reachaq-softmouse-publisher.service" \
-        "$INSTALL_REPO/src/reachaq/softmouse_sync/systemd/reachaq-softmouse-publisher.timer"
+        "$PACKAGE_DIR/softmouse_sync/systemd/reachaq-softmouse-publisher.service" \
+        "$PACKAGE_DIR/softmouse_sync/systemd/reachaq-softmouse-publisher.timer"
 }
 
 run_focused_tests() {
@@ -916,11 +1019,19 @@ run_focused_tests() {
 
 begin_category "Preflight"
 run_step "Check supported platform" check_supported_platform
-run_step "Validate repository checkout" check_repo
+if [ -n "$INSTALL_RELEASE" ]; then
+    # Nothing is changed before the release is downloaded and verified.
+    run_step "Check GitHub token" check_release_token
+    run_step "Validate installer files" check_installer
+    run_step "Download and verify release $INSTALL_RELEASE" fetch_release
+else
+    run_step "Validate repository checkout" check_repo
+fi
 run_step "Migrate v3 settings" migrate_v3_settings
 run_step "Create runtime directories" make_runtime_directories
 
 SYSTEM_SKIPPED="REACHAQ_INSTALL_SYSTEM=0; needs root, assumed already in place"
+RELEASE_SKIPPED="release mode $RELEASE_TAG"
 SPINNAKER_SKIPPED="REACHAQ_INSTALL_SPINNAKER=0; host without FLIR cameras"
 
 begin_category "Portable Ubuntu packages"
@@ -988,8 +1099,12 @@ run_step "Create conda environment" ensure_conda_environment
 run_step "Upgrade Python packaging tools" conda_run python -m pip install --upgrade pip setuptools wheel build tomli
 run_step "Uninstall v3 auto-trainer distributions" uninstall_v3_distributions
 run_step "Install PyTorch pose engine" install_torch_engine
-run_step "Install Python requirements" install_python_requirements
-run_step "Install reachAQ editable package" install_editable_package
+if [ -n "$INSTALL_RELEASE" ]; then
+    run_step "Install reachAQ $RELEASE_TAG wheel" install_release_wheel
+else
+    run_step "Install Python requirements" install_python_requirements
+    run_step "Install reachAQ editable package" install_editable_package
+fi
 # Right after the package that the units start, not at the end: any later
 # stop would otherwise leave an installed unit naming a v3 module that no
 # longer exists, and the nightly publish failing until a rerun got that far.
@@ -1000,6 +1115,9 @@ run_step "Refresh installed SoftMouse units" refresh_installed_user_units
 for name in "${PLUGINS_TO_RESTORE[@]}"; do
     run_step "Restore $name pose plugin" install_pose_plugin "$name"
 done
+if [ -n "$INSTALL_RELEASE" ]; then
+    run_step "Verify installed release versions" verify_installed_release
+fi
 run_step "Install reachAQ desktop launcher and terminal commands" install_desktop_launcher
 run_step "Verify reachaq and reachaq-sync commands" verify_terminal_commands
 
@@ -1008,19 +1126,21 @@ run_step "Verify one CUDA runtime per engine" verify_single_cuda_runtime
 run_step "Verify PyTorch GPU preflight" verify_torch_gpu_runtime
 
 begin_category "Git LFS"
-if ! have_command git; then
+if [ -n "$INSTALL_RELEASE" ]; then
+    skip_step "Git LFS assets" "$RELEASE_SKIPPED: the wheel carries its LFS files; no checkout"
+elif ! have_command git; then
     record_result FAIL "Locate git" "git executable not found"
     printf '\n[FAIL] Locate git: install git and rerun\n' >&2
     stop_install "Locate git"
-fi
-if ! git lfs version >/dev/null 2>&1; then
+elif ! git lfs version >/dev/null 2>&1; then
     record_result FAIL "Locate Git LFS" "git-lfs executable not found"
     printf '\n[FAIL] Locate Git LFS: install git-lfs and rerun\n' >&2
     stop_install "Locate Git LFS"
+else
+    record_result PASS "Locate Git LFS" "$(git lfs version 2>/dev/null)"
+    run_step "Initialize Git LFS" git_lfs_install
+    run_step "Pull Git LFS assets" git_lfs_pull
 fi
-record_result PASS "Locate Git LFS" "$(git lfs version 2>/dev/null)"
-run_step "Initialize Git LFS" git_lfs_install
-run_step "Pull Git LFS assets" git_lfs_pull
 
 begin_category "FLIR Spinnaker Python binding"
 if [ "$INSTALL_SPINNAKER" = "0" ]; then
@@ -1048,7 +1168,12 @@ run_step "Verify RFID runtime" verify_rfid_runtime
 run_step "Verify GUI CLI" conda_run python -m reachaq.app -h
 run_step "Verify headless CLI" conda_run reachaq-headless -h
 run_step "Verify SoftMouse systemd units" verify_softmouse_systemd_units
-run_step "Run focused non-hardware tests" run_focused_tests
+if [ -n "$INSTALL_RELEASE" ]; then
+    skip_step "Run focused non-hardware tests" "$RELEASE_SKIPPED: the tests do not ship in the wheel"
+    run_step "Remove release download" remove_release_download
+else
+    run_step "Run focused non-hardware tests" run_focused_tests
+fi
 
 print_report
 exit 0

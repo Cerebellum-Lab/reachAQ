@@ -163,7 +163,9 @@ def test_portable_installer_upgrades_a_v3_install():
     # Before the settings directory is created: an empty ~/reachAQ would block the move.
     migrate = source.index('run_step "Migrate v3 settings" migrate_v3_settings')
     assert migrate < source.index('run_step "Create runtime directories" make_runtime_directories')
-    assert 'python3 "$INSTALL_REPO/src/reachaq/core/settings_migration.py"' in source
+    # From the checkout's source, or in release mode the verified wheel.
+    assert 'PACKAGE_DIR="$INSTALL_REPO/src/reachaq"' in source
+    assert 'python3 "$PACKAGE_DIR/core/settings_migration.py"' in source
     # Before anything is installed into the environment, so no old finder or script survives it.
     uninstall = source.index('run_step "Uninstall v3 auto-trainer distributions" uninstall_v3_distributions')
     assert uninstall < source.index('run_step "Install PyTorch pose engine" install_torch_engine')

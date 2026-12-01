@@ -197,7 +197,8 @@ def test_deeplabcut_plugin_runs_the_tensorflow_steps(tmp_path):
 def test_tensorflow_requirements_come_from_the_deeplabcut_plugin(tmp_path):
     source = PLUGIN_LIB.read_text()
 
-    assert '"$INSTALL_REPO/plugins/deeplabcut/pyproject.toml" tensorflow' in source
+    assert 'local extras="$INSTALL_REPO/plugins/deeplabcut/pyproject.toml"' in source
+    assert 'install_extra "$extras" tensorflow' in source
     # The overrides TensorFlow 2.12's caps need, and its CUDA runtime kept out
     # of site-packages/nvidia, move with it.
     assert "'numpy >= 1.26, < 2' 'typing-extensions >= 4.10'" in source
@@ -439,7 +440,8 @@ def test_main_installer_verifies_each_restored_plugin():
     verify = source[source.index("verify_imports() {"):]
     verify = verify[:verify.index("\nPY\n")]
 
-    assert 'conda_run python - "$INSTALL_REPO" "${PLUGINS_TO_RESTORE[@]}"' in verify
+    assert 'local root=$INSTALL_REPO' in verify
+    assert 'conda_run python - "$root" "${PLUGINS_TO_RESTORE[@]}"' in verify
     assert "import torch" in verify
     assert 'f"reachaq.pose_plugins.{name}.plugin"' in verify
 

@@ -4,6 +4,12 @@
 # terminal commands for the operator. Run by reachaq-linux-install.sh, or on
 # its own.
 #
+# REACHAQ_INSTALL_MODE=release (set by the installer's release mode) writes a
+# launcher configuration without a repository, which the launchers then start
+# from the installed package, and installs no reachaq-sync: a release install
+# is updated by running a newer release's installer. REACHAQ_INSTALL_ICON_DIR
+# names where the icons are; by default the checkout's.
+#
 # Any failed command stops it, naming the line and the command; it exits with
 # that command's status. Before this, only `set -u` was set, so a failed copy
 # was passed over and the script still exited 0. The commands that may fail
@@ -27,11 +33,21 @@ USER_DATA_DIR=${REACHAQ_USER_DATA_DIR:-$HOME/.local/share}
 USER_BIN_DIR=${REACHAQ_USER_BIN_DIR:-$HOME/.local/bin}
 DESKTOP_DIR=${REACHAQ_DESKTOP_DIR:-}
 RUNTIME_ENV=${REACHAQ_RUNTIME_ENV:-$USER_CONFIG_DIR/runtime.env}
+INSTALL_MODE=${REACHAQ_INSTALL_MODE:-checkout}
+RELEASE_TAG=${REACHAQ_INSTALL_RELEASE_TAG:-}
+ICON_DIR=${REACHAQ_INSTALL_ICON_DIR:-$INSTALL_REPO/src/reachaq/app/view/icons}
 
 if [ "$#" -ne 0 ]; then
     printf 'install-reachaq-desktop.sh does not accept arguments.\n' >&2
     exit 2
 fi
+case "$INSTALL_MODE" in
+    checkout|release) ;;
+    *)
+        printf 'REACHAQ_INSTALL_MODE must be checkout or release, not %s.\n' "$INSTALL_MODE" >&2
+        exit 2
+        ;;
+esac
 
 find_conda() {
     if [ -n "${REACHAQ_CONDA_BIN:-}" ] && [ -x "$REACHAQ_CONDA_BIN" ]; then
@@ -64,7 +80,7 @@ CONDA_BIN=$(find_conda) || {
     exit 3
 }
 
-for path_value in "$CONDA_BIN" "$INSTALL_REPO" "$SYSTEM_CONFIG" "$RUNTIME_ENV"; do
+for path_value in "$CONDA_BIN" "$INSTALL_REPO" "$SYSTEM_CONFIG" "$RUNTIME_ENV" "$RELEASE_TAG"; do
     case "$path_value" in
         *$'\n'*|*$'\r'*)
             printf 'Launcher paths cannot contain newlines.\n' >&2
@@ -83,12 +99,15 @@ mkdir -p \
 install -m 0755 "$SCRIPT_DIR/desktop/reachaq-launcher" \
     "$USER_BIN_DIR/reachaq-launcher"
 # Terminal commands. Both read the launcher.conf written below, so they start
-# and update the same checkout the desktop icon runs.
+# and update the same checkout the desktop icon runs. A release install has
+# no checkout to update.
 install -m 0755 "$SCRIPT_DIR/bin/reachaq" "$USER_BIN_DIR/reachaq"
-install -m 0755 "$SCRIPT_DIR/bin/reachaq-sync" "$USER_BIN_DIR/reachaq-sync"
+if [ "$INSTALL_MODE" = checkout ]; then
+    install -m 0755 "$SCRIPT_DIR/bin/reachaq-sync" "$USER_BIN_DIR/reachaq-sync"
+fi
 # The icon as a scalable SVG, plus PNGs rendered from it so small sizes get
 # exact pixels.
-icon_dir="$INSTALL_REPO/src/reachaq/app/view/icons"
+icon_dir=$ICON_DIR
 install -m 0644 "$icon_dir/reachaq.svg" \
     "$USER_DATA_DIR/icons/hicolor/scalable/apps/reachaq.svg"
 for icon_size in 16 22 24 32 48 64 96 128 192 256 512; do
@@ -103,12 +122,24 @@ desktop_tmp=$(mktemp "$USER_CONFIG_DIR/reachaq.desktop.XXXXXX") || {
     exit 5
 }
 trap 'rm -f "$config_tmp" "$desktop_tmp"' EXIT
-printf '%s\n' \
-    "CONDA_BIN=$CONDA_BIN" \
-    "CONDA_ENV=$INSTALL_ENV" \
-    "REPOSITORY=$INSTALL_REPO" \
-    "SYSTEM_CONFIG=$SYSTEM_CONFIG" \
-    "RUNTIME_ENV=$RUNTIME_ENV" > "$config_tmp"
+# A checkout install's file is exactly what it was before release mode
+# existed; INSTALL_MODE is written only for a release.
+if [ "$INSTALL_MODE" = release ]; then
+    printf '%s\n' \
+        "CONDA_BIN=$CONDA_BIN" \
+        "CONDA_ENV=$INSTALL_ENV" \
+        "INSTALL_MODE=release" \
+        "RELEASE=$RELEASE_TAG" \
+        "SYSTEM_CONFIG=$SYSTEM_CONFIG" \
+        "RUNTIME_ENV=$RUNTIME_ENV" > "$config_tmp"
+else
+    printf '%s\n' \
+        "CONDA_BIN=$CONDA_BIN" \
+        "CONDA_ENV=$INSTALL_ENV" \
+        "REPOSITORY=$INSTALL_REPO" \
+        "SYSTEM_CONFIG=$SYSTEM_CONFIG" \
+        "RUNTIME_ENV=$RUNTIME_ENV" > "$config_tmp"
+fi
 chmod 0600 "$config_tmp"
 mv -f "$config_tmp" "$USER_CONFIG_DIR/launcher.conf"
 
@@ -135,8 +166,12 @@ fi
 
 printf 'Installed terminal-visible reachAQ launcher: %s\n' \
     "$DESKTOP_DIR/reachAQ.desktop"
-printf 'Installed terminal commands: %s, %s\n' \
-    "$USER_BIN_DIR/reachaq" "$USER_BIN_DIR/reachaq-sync"
+if [ "$INSTALL_MODE" = checkout ]; then
+    printf 'Installed terminal commands: %s, %s\n' \
+        "$USER_BIN_DIR/reachaq" "$USER_BIN_DIR/reachaq-sync"
+else
+    printf 'Installed terminal command: %s (release %s)\n' "$USER_BIN_DIR/reachaq" "$RELEASE_TAG"
+fi
 case ":$PATH:" in
     *":$USER_BIN_DIR:"*) ;;
     *)
