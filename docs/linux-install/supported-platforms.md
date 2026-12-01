@@ -2,9 +2,17 @@
 
 `tools/install/reachaq-linux-install.sh` checks the host against
 [`tools/install/supported-platforms.json`](../../tools/install/supported-platforms.json)
-before it changes anything. On a host that is not on the list it stops with
-what it found and what is supported. `REACHAQ_INSTALL_UNSUPPORTED=1` installs
-anyway; that is untested, and the report carries a WARN saying so.
+before it changes anything. On a host that is not on the list it prints what
+it found and what is supported, and installs anyway: that is untested, and the
+report carries a WARN naming each item outside the list. It is a warning
+rather than a stop because the list records what has been tested, not what
+cannot work. Only a check that cannot run (an unreadable list, a crash) stops
+the install.
+
+Being outside the list can still make a later step fail, and that step then
+stops the install with its own reason. With no NVIDIA driver, for example, the
+GPU verification steps fail; on an Ubuntu release FLIR has no Spinnaker
+package for, the Spinnaker step does.
 
 The list is data: supporting another platform means adding it to that file
 once the installer has run on it end to end, not editing the installer.

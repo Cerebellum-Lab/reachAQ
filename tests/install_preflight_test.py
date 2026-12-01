@@ -135,8 +135,8 @@ def test_the_check_exits_1_for_unsupported_and_2_for_a_broken_list(tmp_path):
     assert completed.returncode == 2
     assert "unknown schema" in completed.stderr
 
-    # Exit 1 is the only result REACHAQ_INSTALL_UNSUPPORTED may accept, so an
-    # incomplete list must not crash with it.
+    # Exit 1 is the only result the installer turns into a warning and carries
+    # on from, so an incomplete list must not produce it.
     incomplete = tmp_path / "incomplete.json"
     incomplete.write_text('{"schema": 1}')
     for script in ("platform_check.py", "spinnaker_download.py"):

@@ -53,25 +53,45 @@ def _fake_script_dir(tmp_path, **exit_codes):
     return script_dir
 
 
-@pytest.mark.parametrize("code,override,expected,warned", [
-    (0, "0", 0, False),
-    (1, "0", 1, False),
-    (1, "1", 0, True),
-    (2, "1", 2, False),   # a broken check is never overridden
-    (3, "1", 3, False),
+@pytest.mark.parametrize("code,expected,warned", [
+    (0, 0, False),
+    (1, 0, True),    # outside the list: a warning, and the install goes on
+    (2, 2, False),   # a broken check always stops
+    (3, 3, False),
 ])
-def test_platform_check_result_maps_to_the_step(tmp_path, code, override, expected, warned):
+def test_platform_check_result_maps_to_the_step(tmp_path, code, expected, warned):
     conda, envs, env = _fake_conda(tmp_path)
     script_dir = _fake_script_dir(tmp_path, platform_check=code)
 
     completed = _run(
-        f'SCRIPT_DIR="{script_dir}"; INSTALL_UNSUPPORTED={override}\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
         'check_supported_platform; echo "status=$? warns=$WARN_COUNT"\n',
         env, functions=("check_supported_platform",))
 
     assert f"status={expected} warns={1 if warned else 0}" in completed.stdout, completed.stderr
-    if expected == 1:
-        assert "REACHAQ_INSTALL_UNSUPPORTED=1" in completed.stderr
+    if warned:
+        assert "Installing anyway, untested" in completed.stderr
+
+
+def test_the_platform_warning_names_what_is_outside_the_list(tmp_path):
+    conda, envs, env = _fake_conda(tmp_path)
+    script_dir = tmp_path / "script_dir"
+    script_dir.mkdir()
+    (script_dir / "platform_check.py").write_text(
+        "import sys\n"
+        "print('ok: architecture x86_64')\n"
+        "print('unsupported: operating system Ubuntu 24.04 LTS; supported: Ubuntu 22.04 LTS')\n"
+        "print('unsupported: no NVIDIA driver')\n"
+        "sys.exit(1)\n")
+
+    completed = _run(
+        f'SCRIPT_DIR="{script_dir}"\n'
+        'check_supported_platform; print_report\n',
+        env, functions=("check_supported_platform",))
+
+    assert ("WARN  Test | Host is outside the supported platform list (operating system "
+            "Ubuntu 24.04 LTS; supported: Ubuntu 22.04 LTS | no NVIDIA driver)") in completed.stdout
+    assert "completed with warnings" in completed.stdout
 
 
 def _fake_dpkg(tmp_path, env, status_line):

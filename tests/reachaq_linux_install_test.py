@@ -91,9 +91,9 @@ def test_portable_installer_checks_the_platform_before_changing_anything():
     check = source[source.index("check_supported_platform() {"):]
     check = check[:check.index("\n}\n")]
     assert 'python3 "$SCRIPT_DIR/platform_check.py"' in check
-    assert 'if [ "$INSTALL_UNSUPPORTED" = "1" ]; then' in check
     assert "warn_step" in check
-    assert "INSTALL_UNSUPPORTED=${REACHAQ_INSTALL_UNSUPPORTED:-0}" in source
+    # Outside the list is a warning, not a stop: there is no override to set.
+    assert "INSTALL_UNSUPPORTED" not in source
 
 
 def test_portable_installer_ships_no_flir_software():

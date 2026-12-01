@@ -7,7 +7,8 @@ installed, so it needs only the standard library and must not import reachAQ.
 
 Prints one line per check, "ok: ..." or "unsupported: ...", and exits 0 when
 every check passed, 1 when any found an unsupported platform and 2 when the
-list cannot be read or the check itself fails. Only 1 may be overridden.
+list cannot be read or the check itself fails. The installer warns on 1 and
+carries on; anything else stops it.
 """
 
 from __future__ import annotations
@@ -172,8 +173,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         os_release = parse_os_release(args.os_release.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         os_release = {}
-    # Exit 1 must mean "not on the list" and nothing else: the installer's
-    # override accepts exactly that. A check that breaks is exit 2.
+    # Exit 1 must mean "not on the list" and nothing else: the installer warns
+    # and carries on from exactly that. A check that breaks is exit 2.
     try:
         findings = check_host(spec, os_release, args.machine, query_nvidia())
     except Exception as error:  # noqa: BLE001 - any failure here is a broken check

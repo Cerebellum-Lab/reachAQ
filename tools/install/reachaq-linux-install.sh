@@ -3,8 +3,9 @@
 # reachAQ Linux host setup.
 #
 # It first checks the host against tools/install/supported-platforms.json
-# (docs/linux-install/supported-platforms.md) and refuses an unsupported one;
-# REACHAQ_INSTALL_UNSUPPORTED=1 installs anyway, with a WARN in the report.
+# (docs/linux-install/supported-platforms.md). A host that is not on the list
+# is installed anyway, untested, with a WARN in the report naming what is
+# outside it; only a check that cannot run stops the install.
 #
 # This script excludes the NI-DAQ/PXI and PEAK CAN drivers, NVIDIA kernel
 # drivers and channel mappings. The single no-argument workflow installs every
@@ -46,7 +47,6 @@ INSTALL_PYTHON=${REACHAQ_INSTALL_PYTHON:-3.10}
 INSTALL_SYSTEM=${REACHAQ_INSTALL_SYSTEM:-1}
 INSTALL_CONFIG_DIR=${REACHAQ_INSTALL_CONFIG_DIR:-${REACHAQ_CONFIG_DIR:-$HOME/reachAQ}}
 INSTALL_DATA_DIR=${REACHAQ_INSTALL_DATA_DIR:-$HOME/Documents/rawdatalocal}
-INSTALL_UNSUPPORTED=${REACHAQ_INSTALL_UNSUPPORTED:-0}
 INSTALL_SPINNAKER=${REACHAQ_INSTALL_SPINNAKER:-1}
 SPINNAKER_DOWNLOADS=${REACHAQ_SPINNAKER_DOWNLOADS:-$HOME/Downloads}
 INSTALL_OPERATOR=${SUDO_USER:-${USER:-$(id -un)}}
@@ -108,30 +108,30 @@ run_as_root() {
 
 # The list is data (supported-platforms.json), read with the host's python3
 # because nothing else is installed yet. Exit 1 from the check means the host
-# is not on the list; anything else means the check itself broke.
+# is not on the list: a warning, not a stop, because the list records what has
+# been tested rather than what cannot work. Anything else means the check
+# itself broke, and that stops the install.
 check_supported_platform() {
     if ! have_command python3; then
         printf 'python3 is required to check the platform (Ubuntu ships it: apt install python3).\n' >&2
         return 127
     fi
-    python3 "$SCRIPT_DIR/platform_check.py"
-    local result=$?
-    # 1 is "not on the list", the only result the override may accept; 2 or a
-    # crash is a broken check and always stops.
+    local output result outside
+    output=$(python3 "$SCRIPT_DIR/platform_check.py")
+    result=$?
+    printf '%s\n' "$output"
     if [ "$result" -ne 1 ]; then
         return "$result"
     fi
-    if [ "$INSTALL_UNSUPPORTED" = "1" ]; then
-        warn_step "Install on an unsupported platform" \
-            "REACHAQ_INSTALL_UNSUPPORTED=1; see the unsupported lines above"
-        return 0
-    fi
+    outside=$(printf '%s\n' "$output" \
+        | awk 'sub(/^unsupported: /, "") { printf "%s%s", sep, $0; sep = " | " }')
+    warn_step "Host is outside the supported platform list" \
+        "${outside:-see the unsupported lines above}"
     printf '%s\n' \
-        '' \
         'This host is not on the supported platform list (tools/install/supported-platforms.json,' \
-        'explained in docs/linux-install/supported-platforms.md); nothing has been changed.' \
-        'To install anyway, untested, rerun with REACHAQ_INSTALL_UNSUPPORTED=1.' >&2
-    return 1
+        'explained in docs/linux-install/supported-platforms.md). Installing anyway, untested;' \
+        'a later step may fail because of it (with no NVIDIA driver, the GPU checks will).' >&2
+    return 0
 }
 
 apt_update() {

@@ -7,8 +7,9 @@ are separated into focused guides.
 Supported platforms are listed in
 [supported platforms](docs/linux-install/supported-platforms.md) (today Ubuntu
 22.04 x86_64, NVIDIA driver 570.26+, compute capability 7.5-12.0, Spinnaker
-3.2). The installer checks the host first and refuses one that is not on the
-list unless `REACHAQ_INSTALL_UNSUPPORTED=1` is set.
+3.2). The installer checks the host first; on one that is not on the list it
+installs anyway, untested, and the report carries a WARN saying what is outside
+it.
 
 ## Installation map
 
@@ -116,8 +117,8 @@ the kernel driver or install a system-wide CUDA toolkit.
   names that step and its failed command, and the output just above it says
   why; nothing after it has run. The exit status is nonzero.
 - Every step is recorded as `PASS`, `FAIL`, `SKIP` (left out on purpose, with
-  the reason), or `WARN` (worth knowing, did not stop the install, such as an
-  unsupported platform accepted with `REACHAQ_INSTALL_UNSUPPORTED=1`).
+  the reason), or `WARN` (worth knowing, did not stop the install, such as a
+  host outside the supported platform list).
 - Re-running the same no-argument command is the supported repair and
   verification workflow.
 - If the installer adds the operator to `dialout`, log out and back in before
