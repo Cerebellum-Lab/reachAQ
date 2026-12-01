@@ -102,9 +102,30 @@ the only other one allowed, TensorFlow's CUDA 11.8 and cuDNN 8.6, in
 reached only through the environment's `LD_LIBRARY_PATH`. The installer's
 `Verify one CUDA runtime per engine` step (`tools/install/cuda_runtime_check.py`)
 fails on anything else: `nvidia-*` wheels of another CUDA major in
-site-packages, `LD_LIBRARY_PATH` pointing into PyTorch's wheels, or the
-TensorFlow runtime left behind without the plugin. Its message names what to
+site-packages, `LD_LIBRARY_PATH` pointing into PyTorch's wheels, the
+TensorFlow runtime left behind without the plugin, or CUDA libraries a conda
+package (`cudatoolkit`, `cudnn`, `cuda-*`, `tensorrt`) put in `<env>/lib`, as
+older DeepLabCut instructions had people install. Its message names what to
 remove.
+
+Why PyTorch's runtime is the one:
+
+- Every pose path runs on PyTorch already: the built-in keypoint backend (the
+  live default), YOLO through ultralytics, and DeepLabCut 3, which imports
+  torch even when its TensorFlow engine runs. Any other runtime would be in
+  addition to this one, never instead of it.
+- The PyTorch wheels carry their own CUDA and cuDNN as pip packages, pinned
+  together with the framework build. No system CUDA toolkit is installed, and
+  the driver is the only NVIDIA component the host provides.
+- reachAQ uses neither ONNX Runtime nor TensorRT. Both need a cuDNN (and,
+  for TensorRT, its own libraries) matched to their own release; adding
+  either would mean a second set of libraries to keep in step with PyTorch's.
+  If one is ever needed, take the build for the same CUDA major (12) so it
+  shares PyTorch's libraries, and extend the check rather than allowing a
+  second stack.
+- TensorFlow is the one exception, and only with the DeepLabCut plugin:
+  TensorFlow 2.12 has no CUDA 12 build, so its 11.8 runtime is kept apart as
+  described above.
 
 To remove the DeepLabCut plugin and its runtime:
 

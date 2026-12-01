@@ -8,8 +8,11 @@ allowed is the DeepLabCut plugin's: TensorFlow 2.12 needs CUDA 11.8 and cuDNN
 through the environment's LD_LIBRARY_PATH. Anything else is a second runtime
 that one framework or the other can load by mistake: nvidia-* wheels of
 another CUDA major in site-packages (an older installer put TensorFlow's
-there, and the two sets overwrote each other), or the TensorFlow directory
-still on LD_LIBRARY_PATH after the plugin is gone.
+there, and the two sets overwrote each other), the TensorFlow directory
+still on LD_LIBRARY_PATH after the plugin is gone, or CUDA libraries that a
+conda package (cudatoolkit, cudnn, cuda-*, tensorrt) put in <env>/lib. reachAQ
+installs no such package; they come from following older DeepLabCut
+instructions by hand, and are a second CUDA/cuDNN stack nothing should load.
 
 Run in the environment by reachaq-linux-install.sh:
 
@@ -36,6 +39,16 @@ _SUFFIX = re.compile(r"-cu(\d+)$")
 # nvidia-cudnn-cu12, nvidia-nccl-cu12, ...). Other nvidia-* distributions, such
 # as nvidia-ml-py (NVML bindings), are not a CUDA runtime.
 _RUNTIME_COMPONENT = re.compile(r"^nvidia-(cu[a-z]+|nccl|nvjitlink|nvtx|nvshmem)(-|$)")
+# The same libraries as conda packages install them, directly in <env>/lib.
+# Only that directory, not below it: the DeepLabCut plugin's runtime is in a
+# subdirectory of its own, checked separately.
+_CONDA_CUDA_LIBRARY = re.compile(
+    r"^lib(cudart|cudnn\w*|cublas\w*|cufft\w*|curand|cusolver\w*|cusparse\w*|nvrtc\w*"
+    r"|nvjitlink|nvinfer\w*)\.so(\.|$)")
+
+
+def is_conda_cuda_library(file_name: str) -> bool:
+    return bool(_CONDA_CUDA_LIBRARY.match(file_name))
 
 
 def is_runtime_component(distribution: str) -> bool:
@@ -55,6 +68,7 @@ def assess(
     deeplabcut_installed: bool,
     library_path: str,
     site_nvidia: Path,
+    conda_libraries: Iterable[str] = (),
 ) -> Tuple[bool, List[str]]:
     """Pure check, so it can be tested without an environment."""
     problems: List[str] = []
@@ -84,8 +98,16 @@ def assess(
             "the cu128 index, then remove them with python -m pip uninstall -y "
             + " ".join(unknown))
 
+    conda_cuda = sorted(name for name in set(conda_libraries) if is_conda_cuda_library(name))
+    if conda_cuda:
+        problems.append(
+            f"{prefix / 'lib'} holds CUDA libraries from conda packages, a second CUDA stack "
+            f"beside torch's that reachAQ never installs: {', '.join(conda_cuda)}. Find their "
+            f"packages with conda list -p {prefix} cuda (and cudnn, tensorrt), remove them with "
+            f"conda remove -p {prefix} <package>..., then rerun the installer")
+
     tensorflow_dir = prefix / TENSORFLOW_RUNTIME_DIR
-    entries = [entry for entry in library_path.split(":") if entry]
+    entries =[entry for entry in library_path.split(":") if entry]
     on_path = [entry for entry in entries if _is_within(entry, tensorflow_dir)]
     stale = [entry for entry in entries if _is_within(entry, site_nvidia)]
     if stale:
@@ -137,16 +159,26 @@ def _environment_facts() -> dict:
     group = POSE_BACKEND_GROUP
     selected = found.select(group=group) if hasattr(found, "select") else found.get(group, ())
     deeplabcut = any(entry.name == "deeplabcut" for entry in selected)
+    # conda run sets CONDA_PREFIX to the environment it runs in; prefer it
+    # over the interpreter's own prefix.
+    prefix = Path(os.environ.get("CONDA_PREFIX") or sys.prefix)
     return {
         "nvidia_distributions": names,
         "torch_cuda": torch.version.cuda,
-        # conda run sets CONDA_PREFIX to the environment it runs in; prefer it
-        # over the interpreter's own prefix.
-        "prefix": Path(os.environ.get("CONDA_PREFIX") or sys.prefix),
+        "prefix": prefix,
         "deeplabcut_installed": deeplabcut,
         "library_path": os.environ.get("LD_LIBRARY_PATH", ""),
         "site_nvidia": Path(sysconfig.get_paths()["purelib"]) / "nvidia",
+        "conda_libraries": files_in_lib(prefix),
     }
+
+
+def files_in_lib(prefix: Path) -> List[str]:
+    """The file names directly in <prefix>/lib; subdirectories are not entered."""
+    library_dir = prefix / "lib"
+    if not library_dir.is_dir():
+        return []
+    return [path.name for path in library_dir.iterdir() if not path.is_dir()]
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

@@ -384,3 +384,36 @@ def test_the_check_and_the_plugin_name_the_same_directory():
     library = (INSTALL_DIR / "plugin-install-lib.sh").read_text()
 
     assert f'runtime_dir="$env_prefix/{cuda_runtime_check.TENSORFLOW_RUNTIME_DIR}"' in library
+
+
+def test_cuda_libraries_from_conda_packages_are_a_second_runtime(tmp_path):
+    # What `conda install cudatoolkit=11.2 cudnn=8.1`, from older DeepLabCut
+    # instructions, leaves in <env>/lib.
+    libraries = ["libcudart.so.11.0", "libcudnn.so.8", "libcudnn_ops_infer.so.8",
+                 "libcublasLt.so.11", "libpython3.10.so.1.0", "libssl.so.3"]
+    ok, lines = _assess(tmp_path, conda_libraries=libraries)
+
+    assert not ok
+    assert "libcudart.so.11.0, libcublasLt.so.11, libcudnn.so.8, libcudnn_ops_infer.so.8" in lines[0]
+    assert "libpython" not in lines[0] and "libssl" not in lines[0]
+    assert f"conda remove -p {tmp_path / 'env'}" in lines[0]
+
+
+def test_an_environment_lib_without_cuda_is_clean(tmp_path):
+    ok, lines = _assess(tmp_path, conda_libraries=["libpython3.10.so.1.0", "libffi.so.8",
+                                                   "libcurl.so.4", "libnvidia-ml.so.1"])
+
+    assert ok, lines
+
+
+def test_the_conda_lib_scan_skips_the_plugin_runtime_directory(tmp_path):
+    prefix = tmp_path / "env"
+    plugin_cudnn = prefix / "lib" / "reachaq-tensorflow-cuda11" / "nvidia" / "cudnn" / "lib"
+    plugin_cudnn.mkdir(parents=True)
+    (plugin_cudnn / "libcudnn.so.8").write_bytes(b"")
+    (prefix / "lib" / "libpython3.10.so.1.0").write_bytes(b"")
+    (prefix / "lib" / "libcudart.so.12").write_bytes(b"")
+
+    assert sorted(cuda_runtime_check.files_in_lib(prefix)) == [
+        "libcudart.so.12", "libpython3.10.so.1.0"]
+    assert cuda_runtime_check.files_in_lib(tmp_path / "missing") == []
