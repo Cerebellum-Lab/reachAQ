@@ -56,6 +56,7 @@ from reachaq.app.model.calibration_install import decide_install, install_calibr
 from reachaq.app.model.calibration_reminder import (
     MAKE_CALIBRATION_MENU_PATH, calibration_due, due_label_text, reminder_text)
 from reachaq.app.model.dcs_state import DcsState
+from reachaq.app.model.helpers import get_config_location
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
 from reachaq.app.model.nidaq_discovery import discover_nidaq_devices
@@ -221,10 +222,13 @@ class MainWindow(QMainWindow):
         self._previous_intersession_analysis_rsp: Optional[Tuple[ProjectInfo, IntersessionResponse]] = None
 
         # A simulation's calibration is in its home; a rig run passes none, as before.
+        # The file the load below reads: the first project opens the log and
+        # the event file in its output root, not in the default one.
+        startup_config = get_config_location(prefs, config_file)
         if calib_dir is None:
-            app_model = self._app_model = AppModel(prefs)
+            app_model = self._app_model = AppModel(prefs, config_file=startup_config)
         else:
-            app_model = self._app_model = AppModel(prefs, calib_dir=calib_dir)
+            app_model = self._app_model = AppModel(prefs, config_file=startup_config, calib_dir=calib_dir)
         self._notes_save_timer = QTimer(self)
         self._notes_save_timer.setSingleShot(True)
         self._notes_save_timer.setInterval(500)

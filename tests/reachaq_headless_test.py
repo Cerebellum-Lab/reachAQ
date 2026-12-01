@@ -2350,10 +2350,14 @@ def test_launch_cli(system_config, config_file_path, user_pref, calib_dir, diamo
     # Start, run and SIGINT exit wrote nothing over the file it was given.
     assert config_file_path.read_bytes() == config_bytes
     assert not any(f"Writing to {config_file_path.as_posix()!r}" in line for line in out_lines), output
-    # It opened its startup log under that HOME, not the operator's, and read
+    # It opened its startup log and event file in the output location of the
+    # configuration it was given, never in the default data folder, and read
     # the motor and move files app_launch_env put there.
     home = Path(env["HOME"])
-    assert home.joinpath("Documents", "rawdatalocal").is_dir()
+    assert not home.joinpath("Documents", "rawdatalocal").exists()
+    output_root = Path(system_config.persistence.output_location)
+    assert any(output_root.rglob("*.log")), output
+    assert any(output_root.rglob("*_events.csv")), output
     assert_is_present(f"Reading and applying default motors config: {home / 'reachAQ' / 'motor_config.yaml'}")
     assert_is_present(f"Reading and applying default move config: {home / 'reachAQ' / 'move_config.yaml'}")
     #

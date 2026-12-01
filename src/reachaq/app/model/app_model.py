@@ -890,6 +890,25 @@ class WatchdogItems(str, enum.Enum):
     POSE_DATA_MONITOR_PROC = "pose_data_monitor_proc"
 
 
+def _configured_output_location(config_file: Path, default: str) -> str:
+    """The output root of the configuration the app is about to load, else ``default``.
+
+    Read before the first project exists, so the startup log and the event file
+    open where that configuration keeps its data. Reading never writes the file;
+    a file that cannot be read starts on ``default``, and its load reports why.
+    """
+    path = Path(config_file).expanduser()
+    if not path.is_file():
+        return default
+    try:
+        configuration = SystemConfiguration.load_yaml_file(path)
+    except Exception as err:
+        logger.warning("could not read the output location from %s; using %s until it loads: %s",
+                       path, default, err)
+        return default
+    return configuration.persistence.output_location or default
+
+
 class AppModel(ObservableObject):
     status_file_path: ClassVar[Path] = Path("~/.config/reachAQ/running_status.env")
 
@@ -980,6 +999,10 @@ class AppModel(ObservableObject):
         self._acquisition = AcquisitionController()
 
         self._output_location = PersistenceConfiguration.get_default_output_path().as_posix()
+        # Opened below by the first project: the startup log and the event file.
+        # Without this they went to the default root before the load moved them.
+        if config_file is not None:
+            self._output_location = _configured_output_location(config_file, self._output_location)
         self._project_info: Optional[ProjectInfo] = None
         self._animal_name = ""
         self._notes = ""
