@@ -254,7 +254,7 @@ class WiringSummary:
             return ""
         return (
             "NI-DAQ wiring is unverified (" + "; ".join(parts)
-            + "); run src/reachaq/hardware/verify_nidaq_wiring.py"
+            + "); run python -m reachaq.hardware.verify_nidaq_wiring"
         )
 
     def contradictions(self) -> Tuple[str, ...]:

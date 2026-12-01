@@ -38,6 +38,11 @@ All notable changes to reachAQ are recorded here. The format follows
   them without a checkout; `tools/release/build_release.py` builds the
   release's files from a tag. The checkout install is unchanged and stays the
   one for lab rigs. See docs/linux-install/release-install.md.
+- The pellet firmware compatibility list moved from
+  `config/pellet-firmware-compatibility.yaml` to
+  `src/reachaq/app/model/pellet-firmware-compatibility.yaml`, so a wheel
+  install has it; edit it there. The simulation seeds its home from package
+  data, and the NI wiring test runs as `python -m reachaq.hardware.verify_nidaq_wiring`.
 - Live 3D over any 2 to 6 calibrated cameras of a format-3 calibration, whatever
   they are called and at any geometry, bound to the live queue by name. New
   per-rig settings in `calibrations/settings.yaml`: `live3dCameras` (an optional

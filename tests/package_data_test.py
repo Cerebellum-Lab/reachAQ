@@ -28,6 +28,8 @@ REPO_ROOT_LOOKUPS = {
     "hardware/qualify_pellet_firmware.py",
     "hardware/validate_can_hardware.py",
     "hardware/validate_laser_hardware.py",
+    # The app runs this one as a module, also from a wheel; it prepends a
+    # checkout's sources only beside a pyproject.toml.
     "hardware/verify_nidaq_wiring.py",
     # Reads version.txt beside itself when there is no .git.
     "version.py",
@@ -59,7 +61,7 @@ def test_the_simulation_data_matches_the_test_fixtures():
     pairs += [(packaged / name, fixture / name) for name in (
         "calibration_userset.yaml", "camera_matrix/stereo_params.pickle", "camera_offsets.pkl")]
     for copy, original in pairs:
-        # Byte for byte; both are LFS pointers with the same oid where LFS is not checked out.
+        # Byte for byte: the same LFS object, so CI must check out both copies.
         assert copy.read_bytes() == original.read_bytes(), copy
     listed = (packaged / "source_videos.txt").read_text(encoding="utf-8").split()
     assert listed == sorted(path.name for path in (fixture / "source_videos").glob("*.mp4"))

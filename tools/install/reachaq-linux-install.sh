@@ -1018,9 +1018,14 @@ except FileNotFoundError as error:
         "This release's wheel does not carry it; the application cannot build its hardware model."
     )
 data = importlib.resources.files("reachaq.simulation") / "data"
+calibration = "calibration/4mm_6r_8c_4x/"
 missing = [name for name in ("motor_config.yaml", "move_config.yaml",
-                             "calibration/4mm_6r_8c_4x/calibration_userset.yaml")
-           if not (data / name).is_file()]
+                             calibration + "calibration_userset.yaml",
+                             calibration + "camera_matrix/stereo_params.pickle",
+                             calibration + "camera_offsets.pkl",
+                             calibration + "source_videos.txt")
+           if not (data / name).is_file()
+           or (data / name).read_bytes().startswith(b"version https://git-lfs")]
 if missing:
     raise SystemExit(f"The installed package lacks the simulation's data: {missing}")
 print("Firmware policy and simulation data load from the installed package")

@@ -8,8 +8,10 @@ working directory off sys.path). It fails unless reachaq is imported from
 that environment's site-packages, and unless the app gets as far as running
 capture on the simulated rig: AppModel builds the hardware model, which
 reads the pellet firmware policy, and the simulation seeds its home from
-package data. Used by tests/wheel_install_test.py and the release-mode rig
-trial (docs/linux-install/release-install.md).
+package data. At the end every reachaq module imported, and every portion
+of a reachaq namespace package, must also be in site-packages, so nothing
+was taken from a checkout. Used by tests/wheel_install_test.py and the
+release-mode rig trial (planning.md, 2026-12-01).
 """
 
 import sys
@@ -67,6 +69,15 @@ def main(home: Path) -> int:
         BehaviorAlgorithm.close_algorithm_handler()
         EventManager.try_close_default()
         stop_multiproc_logging()
+    outside = sorted(
+        f"{name}: {location}"
+        for name, module in list(sys.modules.items()) if name.split(".")[0] == "reachaq"
+        for location in [getattr(module, "__file__", None), *getattr(module, "__path__", [])]
+        if location and purelib not in Path(location).resolve().parents)
+    if outside:
+        print("reachaq modules from outside site-packages:\n  " + "\n  ".join(outside),
+              file=sys.stderr)
+        return 5
     print("WHEEL SMOKE OK")
     return 0
 
