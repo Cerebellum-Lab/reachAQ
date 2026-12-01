@@ -48,7 +48,8 @@ PROJECTS = (
     ("plugins/deeplabcut", "reachaq_pose_deeplabcut"),
     ("plugins/yolo", "reachaq_pose_yolo"),
 )
-# Files the installer's release mode reads from the unpacked application wheel.
+# Files the installer's release mode reads from the unpacked application
+# wheel, and the runtime data the application itself reads.
 INSTALLER_NEEDS = (
     "reachaq/version.txt",
     "reachaq/core/settings_migration.py",
@@ -59,6 +60,14 @@ INSTALLER_NEEDS = (
     "reachaq/app/view/icons/reachaq.svg",
     *(f"reachaq/app/view/icons/reachaq-{size}.png"
       for size in (16, 22, 24, 32, 48, 64, 96, 128, 192, 256, 512)),
+    "reachaq/app/model/pellet-firmware-compatibility.yaml",
+    "reachaq/app/data/breakouts/bnc-2090a.yaml",
+    "reachaq/simulation/data/motor_config.yaml",
+    "reachaq/simulation/data/move_config.yaml",
+    "reachaq/simulation/data/calibration/4mm_6r_8c_4x/calibration_userset.yaml",
+    "reachaq/simulation/data/calibration/4mm_6r_8c_4x/camera_matrix/stereo_params.pickle",
+    "reachaq/simulation/data/calibration/4mm_6r_8c_4x/camera_offsets.pkl",
+    "reachaq/simulation/data/calibration/4mm_6r_8c_4x/source_videos.txt",
 )
 INSTALLER_PATHS = ("tools/install", "docs/linux-install")
 

@@ -1000,13 +1000,14 @@ release_softmouse_units() {
     done
 }
 
-# C1 of the release-mode review: the application reads data from the
-# repository root (config/pellet-firmware-compatibility.yaml, through
-# FirmwareCompatibilityPolicy.load) that a wheel does not carry. Building the
-# hardware model needs it, so a release install whose wheel lacks it cannot
-# start; this says so rather than passing the install.
+# The runtime data the application reads is package data (the pellet firmware
+# policy, which the hardware model loads at start, and the simulation's
+# seed files); a release install has no checkout to fall back on, so check
+# the installed package has it rather than learn at the first start.
 verify_release_runtime_data() {
     conda_run python - <<'PY'
+import importlib.resources
+
 from reachaq.app.model.firmware_compatibility import FirmwareCompatibilityPolicy
 
 try:
@@ -1016,7 +1017,13 @@ except FileNotFoundError as error:
         f"The installed package cannot find its runtime data: {error.filename}. "
         "This release's wheel does not carry it; the application cannot build its hardware model."
     )
-print("Pellet firmware compatibility policy loads from the installed package")
+data = importlib.resources.files("reachaq.simulation") / "data"
+missing = [name for name in ("motor_config.yaml", "move_config.yaml",
+                             "calibration/4mm_6r_8c_4x/calibration_userset.yaml")
+           if not (data / name).is_file()]
+if missing:
+    raise SystemExit(f"The installed package lacks the simulation's data: {missing}")
+print("Firmware policy and simulation data load from the installed package")
 PY
 }
 

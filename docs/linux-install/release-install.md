@@ -64,10 +64,9 @@ The installer of a release installs that release and no other. It:
   a repository;
 - installs the SoftMouse units (when already installed) with the home
   directory as their working directory, since there is no checkout;
-- checks the installed package can load the data it reads at start
-  (`Verify release runtime data`). Until that data ships inside the wheel
-  (the pellet firmware compatibility list is read from the repository's
-  `config/`), this step fails: a release install cannot yet start the app;
+- checks the installed package has the data it reads at start: the pellet
+  firmware compatibility list and the simulation's seed files
+  (`Verify release runtime data`);
 - removes the downloads when it finishes or stops.
 
 The token is used only to talk to `api.github.com`. It is never printed, in
