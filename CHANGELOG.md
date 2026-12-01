@@ -31,6 +31,13 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Added
 
+- Installer release mode: the installer of a GitHub release
+  (`reachaq-installer-X.Y.Z.tar.gz`) downloads that release's wheels through
+  the GitHub API with `REACHAQ_UPDATER_GITHUB_TOKEN`, verifies every file
+  against the release's `SHA256SUMS` before installing anything, and installs
+  them without a checkout; `tools/release/build_release.py` builds the
+  release's files from a tag. The checkout install is unchanged and stays the
+  one for lab rigs. See docs/linux-install/release-install.md.
 - Live 3D over any 2 to 6 calibrated cameras of a format-3 calibration, whatever
   they are called and at any geometry, bound to the live queue by name. New
   per-rig settings in `calibrations/settings.yaml`: `live3dCameras` (an optional

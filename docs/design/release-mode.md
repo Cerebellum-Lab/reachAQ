@@ -1,8 +1,13 @@
 # Installer release mode (design, 2026-12-01)
 
-Status: agreed, not implemented. To be built on its own branch after
-`feat/installer-hardware-neutral` merges. Until then the installer installs
-from a git checkout only.
+Status: implemented on `feat/installer-release-mode` (2026-12-01). How to use
+it: [docs/linux-install/release-install.md](../linux-install/release-install.md).
+Where the build differs from this design: the CPU governor and USB-FS units are
+installed before the environment exists, so the units, icons and settings
+migration all come from the verified wheel unpacked beside the download (the
+same bytes pip installs) rather than from the installed package; and the
+checksums are checked in Python rather than with `sha256sum`, with the same
+strictness.
 
 ## 1. Decisions (Ben, 2026-12-01)
 

@@ -12,6 +12,11 @@ see that page). The installer checks the host first; on one that is not on the l
 installs anyway, untested, and the report carries a WARN saying what is outside
 it.
 
+Sites outside the lab install a GitHub release instead of a checkout, with the
+installer that release carries: see
+[Installing a reachAQ release](docs/linux-install/release-install.md). Lab rigs
+use the checkout install below.
+
 ## Installation map
 
 Complete only the hardware categories present on the target rig.
