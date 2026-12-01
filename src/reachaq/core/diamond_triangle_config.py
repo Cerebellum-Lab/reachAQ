@@ -3,7 +3,7 @@ import itertools
 import math
 import os
 from pathlib import Path
-from typing import ClassVar, Optional
+from typing import ClassVar, Optional, Tuple
 
 import yaml
 from typing_extensions import Self
@@ -121,6 +121,19 @@ class DiamondTriangleOffsetConfig:
                                    cfg_path.as_posix())
                 return cfg
         return None
+
+    @classmethod
+    def load_config_or_error(cls, cfg_path: Optional[Path]) -> Tuple[Optional[Self], Optional[str]]:
+        """(load_config(cfg_path), None), or (None, why) for a file that exists but cannot be
+        used: a stage_scale out of bounds or null, a value that is not a coordinate, or YAML
+        that does not parse. The caller holds the DCS off with that reason, instead of
+        treating it as no DCS or failing the load."""
+        try:
+            return cls.load_config(cfg_path), None
+        except (ValueError, TypeError, yaml.YAMLError) as error:
+            reason = f"{cfg_path.as_posix() if cfg_path else cfg_path}: {error}"
+            logger.error("Diamond triangle config cannot be used: %s", reason)
+            return None, reason
 
     @classmethod
     def from_file(cls, path: Path) -> Self:

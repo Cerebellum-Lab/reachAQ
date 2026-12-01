@@ -756,3 +756,134 @@ def test_the_frame_marker_round_trips_and_is_left_out_when_unset(tmp_path):
     assert DiamondTriangleOffsetConfig.from_file(path).frame == "motor"
     _config().to_file(path)
     assert "frame" not in path.read_text() and DiamondTriangleOffsetConfig.from_file(path).frame is None
+
+
+# Hold-off races and unusable DCS files.
+
+def _valid(app_model, dcs_path):
+    """The stale fixture's DCS redone against the active calibration: VALID."""
+    _config(calibration_id=app_model.active_calibration_index.id).to_file(dcs_path)
+    with mock.patch.object(app_model, "on_error"):
+        assert app_model.load_configuration() is True
+    assert app_model.dcs_state is DcsState.VALID
+
+
+def test_a_dcs_held_off_after_the_state_check_still_refuses_the_trial(app_model, stale, dcs_path):
+    # A hold set between the state check and the configuration read (a concurrent
+    # refresh_dcs_state) leaves the state VALID but the configuration None: the compile
+    # must not convert by the identity.
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    _valid(app_model, dcs_path)
+    app_model.behavior.algorithm.set_dcs_suppressed(True)
+    assert app_model.dcs_state is DcsState.VALID and app_model.live_3d_enabled
+    with pytest.raises(RuntimeError, match="unavailable") as refused:
+        app_model._compile_protocol_trial(None, 1)
+    assert str(refused.value) == ORDERED_PROTOCOL_DCS_BLOCKER
+
+
+def test_a_reloaded_stale_dcs_reaches_no_consumer_before_the_refresh(app_model, stale, dcs_path):
+    _valid(app_model, dcs_path)
+    algo = app_model.behavior.algorithm
+    _config(calibration_id="f" * 32).to_file(dcs_path)  # another calibration's: stale
+    handed = []
+    with mock.patch.object(app_model.hardware, "set_diamond_triangle_config",
+                           side_effect=lambda cfg, **_: handed.append(cfg)):
+        algo.reload_diamond_triangle_config()
+        assert algo.diamond_triangle_config is None, "held until refresh_dcs_state decides"
+        assert algo.loaded_diamond_triangle_config == _config(calibration_id="f" * 32)
+        with mock.patch.object(app_model, "on_error"):
+            app_model.refresh_dcs_state()
+    assert app_model.dcs_state is DcsState.STALE
+    assert all(cfg is None for cfg in handed), handed
+
+
+def test_a_reloaded_valid_dcs_is_given_back_by_the_refresh(app_model, stale, dcs_path):
+    _valid(app_model, dcs_path)
+    algo = app_model.behavior.algorithm
+    algo.reload_diamond_triangle_config()
+    assert algo.diamond_triangle_config is None
+    app_model.refresh_dcs_state()
+    assert algo.diamond_triangle_config == algo.loaded_diamond_triangle_config is not None
+
+
+def test_the_stage_scale_settings_never_pass_through_empty(app_model, monkeypatch):
+    # An unreadable file's marker must not be replaced by {} while the file is re-checked:
+    # a refresh_dcs_state then would fall back to the calibration's scale.
+    from reachaq.app.model import app_model as app_model_module
+    from reachaq.app.model.dcs_state import SETTINGS_UNREADABLE
+    from reachaq.inference.multires_calibration.library import settings_path
+
+    path = settings_path(app_model.calibration_library_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("stage_axis_scale: [0.98, 1.0
+")
+    app_model.reload_calib(app_model.active_calibration_dir)
+    assert SETTINGS_UNREADABLE in app_model.stage_scale_settings
+    seen = []
+    real = app_model_module._unreadable_settings
+
+    def probe(p):
+        seen.append(dict(app_model._stage_scale_settings))
+        return real(p)
+
+    monkeypatch.setattr(app_model_module, "_unreadable_settings", probe)
+    app_model.reload_calib(app_model.active_calibration_dir)
+    assert seen and all(SETTINGS_UNREADABLE in s for s in seen), seen
+    assert SETTINGS_UNREADABLE in app_model.stage_scale_settings
+
+
+@pytest.mark.parametrize("scale", [[0.2, 0.2, 0.2], None])
+def test_an_unusable_dcs_file_is_held_off_with_its_reason_instead_of_raising(
+        app_model, stale, dcs_path, scale):
+    from reachaq.app.model.dcs_state import DCS_FILE_UNUSABLE
+
+    _valid(app_model, dcs_path)
+    data = yaml.safe_load(dcs_path.read_text())
+    data["stage_scale"] = scale
+    dcs_path.write_text(yaml.safe_dump(data))
+    with mock.patch.object(app_model, "on_error") as on_error:
+        assert app_model.load_configuration() is True
+    assert app_model.dcs_state is DcsState.STALE
+    reason = app_model.dcs_stale_reason
+    assert reason.startswith(DCS_FILE_UNUSABLE) and "stage_scale" in reason
+    assert reason in app_model.recording_blockers
+    assert _titled(on_error, "Coordinate system") == [f"{reason} before running sessions."]
+    with pytest.raises(RuntimeError) as refused:
+        app_model.hardware.set_dcs_x(1.0)
+    assert reason in str(refused.value)
+
+
+def test_an_unusable_dcs_file_keeps_the_animals_dcs_position(app_model, stale, dcs_path, user_pref):
+    _valid(app_model, dcs_path)
+    dcs_path.write_text(dcs_path.read_text().replace("version: 2", "version: 2
+stage_scale: [0.2, 0.2, 0.2]"))
+    with mock.patch.object(app_model, "on_error"):
+        assert app_model.load_configuration() is True
+    animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
+
+
+def test_redoing_dcs_clears_an_unusable_file(app_model, stale, dcs_path):
+    algo = app_model.behavior.algorithm
+    dcs_path.write_text("used_position: [1, 2, 3]
+stage_scale: null
+")
+    with mock.patch.object(app_model, "on_error"):
+        assert app_model.load_configuration() is True
+    assert algo.dcs_load_error
+    algo.diamond_triangle_config = _config(calibration_id=app_model.active_calibration_index.id)
+    assert algo.dcs_load_error is None
+    app_model.refresh_dcs_state()
+    assert app_model.dcs_state is DcsState.VALID
+
+
+def test_load_config_or_error_gives_the_reason(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    path.write_text("stage_scale: [0.2, 0.2, 0.2]
+")
+    cfg, reason = DiamondTriangleOffsetConfig.load_config_or_error(path)
+    assert cfg is None and "stage_scale" in reason and path.as_posix() in reason
+    assert DiamondTriangleOffsetConfig.load_config_or_error(tmp_path / "absent.yaml") == (None, None)

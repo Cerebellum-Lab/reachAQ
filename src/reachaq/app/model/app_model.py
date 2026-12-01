@@ -226,8 +226,8 @@ INTERTRIAL_ANALYSIS_BLOCK_NAME = "intertrial_analysis"
 TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
 from reachaq.app.model.dcs_state import (
-    ORDERED_PROTOCOL_DCS_BLOCKER, SETTINGS_UNREADABLE, STAGE_SCALE_SETTING, STALE_RECORDING_BLOCKER, DcsState,
-    dcs_state, stale_reason,
+    DCS_FILE_UNUSABLE, ORDERED_PROTOCOL_DCS_BLOCKER, SETTINGS_UNREADABLE, STAGE_SCALE_SETTING,
+    STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason,
 )
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
@@ -1380,6 +1380,8 @@ class AppModel(ObservableObject):
         )
         system_machine = behavior_model.system_machine  # ensure same
         system_machine.use_live_intertrial_analysis = True
+        # Every DCS reload is followed by refresh_dcs_state, which lifts the hold for a usable one.
+        system_machine.algorithm.hold_dcs_on_reload = True
 
         self._models: List[ProjectDependentProtocol] = [
             *self._reach_cameras,
@@ -2629,14 +2631,18 @@ class AppModel(ObservableObject):
         settings = read_settings(self.calibration_library_root)
         self._live_settings = settings
         # Read here, so the stage scale follows the same once-per-load rule (stage_scale_settings).
-        self._stage_scale_settings = (
+        stage_scale_settings = (
             {STAGE_SCALE_SETTING: settings[STAGE_SCALE_SETTING]} if STAGE_SCALE_SETTING in settings else {})
         if not settings:
             # read_settings gives {} for a missing, empty or unreadable file alike; only the
             # last hides a stage_axis_scale, and a DCS redo would then record the wrong scale.
             unreadable = _unreadable_settings(settings_path(self.calibration_library_root))
             if unreadable:
-                self._stage_scale_settings = {SETTINGS_UNREADABLE: unreadable}
+                stage_scale_settings = {SETTINGS_UNREADABLE: unreadable}
+        # Assigned once, under the lock refresh_dcs_state reads it with: never an empty
+        # intermediate that would hide an unreadable file's marker.
+        with self._dcs_state_lock:
+            self._stage_scale_settings = stage_scale_settings
         value = settings.get(_LIVE_3D_SETTING, True)
         return value if isinstance(value, bool) else True
 
@@ -3600,9 +3606,15 @@ class AppModel(ObservableObject):
             loaded = algo.loaded_diamond_triangle_config
             same_fit = self._same_fit_ids(loaded)
             settings = self._stage_scale_settings  # read with the calibration, not here
-            state = dcs_state(loaded, self._active_calibration_index, same_fit, settings)
             prev_reason = self._dcs_stale_reason
-            self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit, settings)
+            if algo.dcs_load_error:
+                # A DCS file that exists but cannot be used is held off like a stale one, not
+                # taken as no DCS: DCS positions are kept and DCS-valued moves refuse.
+                state = DcsState.STALE
+                self._dcs_stale_reason = f"{DCS_FILE_UNUSABLE} ({algo.dcs_load_error})"
+            else:
+                state = dcs_state(loaded, self._active_calibration_index, same_fit, settings)
+                self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit, settings)
             prev, self._dcs_state = self._dcs_state, state
             # Held off while stale, and with live 3D off: there are no 3D offsets to measure against.
             algo.set_dcs_suppressed(state is DcsState.STALE or not self.live_3d_enabled)
@@ -7339,7 +7351,15 @@ class AppModel(ObservableObject):
         token: SessionGeneration,
         trial_id: int,
     ):
-        if self._dcs_unusable:
+        algo = self._behavior.algorithm
+        with self._dcs_state_lock:
+            # One read of the state and the configuration together: a refresh_dcs_state between
+            # two reads could hold the DCS off after the check, and None would then convert by
+            # the identity.
+            unusable = self._dcs_unusable
+            diamond = algo.diamond_triangle_config
+            held = diamond is None and algo.loaded_diamond_triangle_config is not None
+        if unusable or held:
             # The DCS is kept but unusable: without it the DCS targets below would be sent
             # as motor positions (no flips, no used_position, no stage scale).
             raise RuntimeError(ORDERED_PROTOCOL_DCS_BLOCKER)
@@ -7353,7 +7373,6 @@ class AppModel(ObservableObject):
             (item.attempt_id for item in attempts if item.trial_id == trial_id),
             default=0,
         )
-        diamond = self._behavior.algorithm.diamond_triangle_config
 
         def dcs_to_motor(values):
             offset = Offset3DTuple(*values)
