@@ -121,10 +121,12 @@ only conversion outside it, and it moves onto the same per-axis factor.
   reaches the hardware, even briefly. The library settings' stage scale is assigned once,
   under the same lock.
 - **Unusable file.** A DCS file that exists but cannot be used (a `stage_scale` out of
-  bounds or null, a bad value, YAML that does not parse) no longer fails the configuration
-  load. It is held off like a stale DCS, with the file and the error as the reason (notice,
-  Record blocker, refused DCS moves), and animal DCS positions are kept. Redoing DCS clears
-  it. The pellet-delivery app logs it, takes it as no DCS, and refuses a move whose DCS
+  bounds or null, a bad value, YAML that does not parse or is not a mapping, a file that
+  cannot be read) no longer fails the configuration load. It is held off like a stale DCS,
+  with the file and the error as the reason (notice, Record blocker, refused DCS moves,
+  refused ordered-protocol trials, also between the reload and its refresh), and animal DCS
+  positions are kept. Calibrate Coordinate System needs a loaded DCS, so the operator fixes
+  the file or restores its backup and reloads the configuration. The pellet-delivery app logs it, takes it as no DCS, and refuses a move whose DCS
   value has no conversion.
 
 ## Not changed

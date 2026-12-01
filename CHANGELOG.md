@@ -95,7 +95,7 @@ All notable changes to reachAQ are recorded here. The format follows
 - A coordinate system file that cannot be used (a `stage_scale` out of bounds or null,
   a bad value) no longer stops the configuration from loading: the coordinate system is
   held off as out of date, with the file and the error in the notice and the Record
-  blocker, until it is fixed or redone. A reloaded coordinate system reaches the stage
+  blocker, until the file is fixed or its backup restored and the configuration reloaded. A reloaded coordinate system reaches the stage
   only once it is known to fit the active 3D calibration.
 - The 3D calibration capture defaults to 35 fps at 3000 µs exposure. These are the
   settings christielab10's calibration 758099ae was captured with. camera4 refuses the
