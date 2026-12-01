@@ -343,7 +343,7 @@ def _window(location: Path, monkeypatch, *, override_answer=None, dcs_after=DcsS
         seen.activate_asked.append(report.verdict)
         return activate_answer
 
-    app_model = SimpleNamespace(reload_calib=reload_calib, dcs_state=DcsState.VALID,
+    app_model = SimpleNamespace(reload_calib=reload_calib, dcs_state=DcsState.VALID, dcs_stale_reason=None,
                                 status=AppModelStatus.CALIBRATION_3D, left_camera="left", right_camera="right")
     window = SimpleNamespace(
         _app_model=app_model,

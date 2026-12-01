@@ -282,3 +282,28 @@ def test_a_schema_2_protocol_with_a_laser_row_is_refused_by_name():
 
     with pytest.raises(ValueError, match=r"'Old laser'.*trial 4"):
         TrialProtocolDocument.from_record(record)
+
+
+@pytest.mark.parametrize("field", ["enabled", "cue_lock_timing"])
+@pytest.mark.parametrize("value, expected", [
+    (True, True), (False, False), (1, True), (0, False),
+    ("true", True), ("false", False), (" False ", False), ("no", False), ("yes", True),
+    ("0", False), ("1", True),
+])
+def test_boolean_fields_parse_strictly(field, value, expected):
+    # bool("false") is True: a hand-edited "false" ran a disabled row and
+    # locked an unlocked cue.
+    row = TrialProtocolRow(trial_id=1).with_updates({field: value}, validate=False)
+    assert getattr(row, field) is expected
+
+
+@pytest.mark.parametrize("value", ["maybe", "", None, 2, 0.5, [], "flase"])
+def test_boolean_fields_refuse_anything_else(value):
+    with pytest.raises(ValueError, match="cue_lock_timing must be true or false"):
+        TrialProtocolRow(trial_id=1).with_updates({"cue_lock_timing": value}, validate=False)
+
+
+def test_a_hand_edited_record_with_string_booleans_loads_as_written():
+    row = TrialProtocolRow.from_record(
+        {"trial_id": 1, "enabled": "false", "cue_lock_timing": "false"})
+    assert row.enabled is False and row.cue_lock_timing is False

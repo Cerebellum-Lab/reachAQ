@@ -14,7 +14,6 @@ from reachaq.pyside import CardWidget
 from reachaq.pyside.StackedContent import StackedLayout
 from reachaq.pyside.content_widget import ContentWidget, invoke_method
 from reachaq.app.model.app_model import AppModel
-from reachaq.app.model.app_model_status import AppModelStatus
 
 from reachaq.app.model.hardware_model import HardwareModel, OPERATOR_STOP_REASON
 
@@ -84,7 +83,6 @@ class HardwareControlContent(ContentWidget):
 
         self._app_model = app_model
         self._hardware_model = app_model.hardware
-        self._capture_active = app_model.status != AppModelStatus.IDLE
 
         self._commands_widgets = []
         add_cmd_widget = self._commands_widgets.append
@@ -281,7 +279,7 @@ class HardwareControlContent(ContentWidget):
 
     @invoke_method
     def set_is_capture_active(self, is_active: bool):
-        self._capture_active = bool(is_active)
+        # Manual commands do not depend on acquisition (_refresh_enabled_state).
         self._refresh_enabled_state()
 
     @invoke_method
@@ -363,13 +361,18 @@ class HardwareControlContent(ContentWidget):
 
     def _refresh_enabled_state(self) -> None:
         connected = bool(self._hardware_model.pellet_version)
+        # Manual commands follow the connection in every mode, Idle included: the board
+        # stays connected across a System Mode Stop. They wait for pellet_ready: the
+        # version and compatibility are known before the connect has written the motion
+        # configuration and homed, and nothing may interleave with that. The ESTOP,
+        # travel and needs-home gates are the hardware model's and apply whatever the mode.
         commands_enabled = (
-            self._capture_active
-            and connected
+            connected
+            and self._hardware_model.pellet_ready
             and self._hardware_model.pellet_commands_allowed
         )
         # The panel stays enabled while the board is connected, so STOP does too: with
-        # a command running, outside a capture, and with a firmware the commands refuse.
+        # a command running, and with a firmware the commands refuse.
         self.setEnabled(connected)
         self._stop_button.setEnabled(connected)
         self.set_commands_enabled(
@@ -380,7 +383,6 @@ class HardwareControlContent(ContentWidget):
     def _on_app_model_property_changed(self, name, value, _):
         app_model = self._app_model
         if name == app_model.Props.STATUS:
-            self._capture_active = value != AppModelStatus.IDLE
             self._refresh_enabled_state()
 
     @invoke_method
@@ -395,7 +397,10 @@ class HardwareControlContent(ContentWidget):
             self._refresh_enabled_state()
             self._update_motor_feedback()
 
-        elif property_name == HardwareModel.FIRMWARE_COMPATIBILITY_PROPERTY:
+        elif property_name in {
+            HardwareModel.FIRMWARE_COMPATIBILITY_PROPERTY,
+            HardwareModel.PELLET_READY_PROPERTY,
+        }:
             self._refresh_enabled_state()
 
         elif property_name in {

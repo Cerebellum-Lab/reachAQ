@@ -42,8 +42,9 @@ def duration():
 
 
 @pytest.fixture
-def output_location():
-    return None
+def output_location(tmp_path):
+    # A project without a root stops the capture child's record thread.
+    return str(tmp_path)
 
 
 def test_video_capture_model(camera_url_1: CaptureCameraAttrs, camera_url_2: CaptureCameraAttrs,
@@ -54,19 +55,19 @@ def test_video_capture_model(camera_url_1: CaptureCameraAttrs, camera_url_2: Cap
     if camera_url_1 != "":
         model_1 = VideoCaptureModel("1")
         model_1.camera_source = camera_url_1
-        model_1.set_display_fcn(lambda x, y: None)
+        model_1.set_display_fcn(lambda data, fps, frame_id: None)
         models.append(model_1)
 
     if camera_url_2 != "":
         model_2 = VideoCaptureModel("2")
         model_2.camera_source = camera_url_2
-        model_2.set_display_fcn(lambda x, y: None)
+        model_2.set_display_fcn(lambda data, fps, frame_id: None)
         models.append(model_2)
 
     if camera_url_3 != "":
         model_3 = VideoCaptureModel("3")
         model_3.camera_source = camera_url_3
-        model_3.set_display_fcn(lambda x, y: None)
+        model_3.set_display_fcn(lambda data, fps, frame_id: None)
         models.append(model_3)
 
     count = 0
@@ -79,7 +80,8 @@ def test_video_capture_model(camera_url_1: CaptureCameraAttrs, camera_url_2: Cap
         success = True
 
         for model in models:
-            res = model.on_prepare_capture(project_info, None)
+            model.project = project_info
+            res = model.on_prepare_capture()
 
             if not res:
                 success = False
@@ -91,6 +93,9 @@ def test_video_capture_model(camera_url_1: CaptureCameraAttrs, camera_url_2: Cap
                 model.on_capture_start()
 
             time.sleep(duration)
+
+            # Frames reached every model, so each capture child really started.
+            assert all(model._video_frame_index.value >= 0 for model in models)
 
         for model in models:
             model.on_capture_stop()

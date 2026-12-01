@@ -480,10 +480,32 @@ without restarting healthy domains.
 Pellet Release Location contains the X/Y/Z editors, their Set buttons, and motor
 feedback directly below the label. The adjacent Compound Move column contains
 Home, Load, Send, Retract, Release, and Cover without spacer columns. These are
-intentional force-override operator commands, but they are still disabled when
-acquisition is Idle, the pellet controller is disconnected, or a command is
-pending; they re-enable after acknowledgement or failure cleanup once the
-controller is available in Running mode.
+intentional force-override operator commands, available in Idle as well as in
+Running mode. They are disabled while the pellet controller is disconnected, its
+firmware is not compatible, or a command is pending, and re-enable after
+acknowledgement or failure cleanup. The ESTOP latch, the configured travel
+(`min_pos`/`max_pos`) and needs-home still refuse a command in any mode.
+
+The pellet controller stays connected when System Mode stops, so **System Mode
+Stop does not stop a pellet move**: a move, home or sequence still running
+finishes under its deadline. To halt the stage, press **STOP**, then Home.
+Commands stay disabled while the controller connects: until it has written its
+motion configuration and homed. Start-up and a System Mode start connect and
+home it when it is not connected. A start finding it connected leaves a pellet
+command still running to its own deadline; if `motor_config.yaml` or
+`move_config.yaml` changed since the connect read them, it writes them to the
+board again and homes the stage (skipped, with a warning, while a command is
+running or the stage is stopped: Home after a STOP, or Refresh Hardware once the
+command finishes; the next start tries again). With both unchanged nothing is
+rewritten and nothing moves. Refresh Hardware (Idle only) always reconnects it, which
+reads `motor_config.yaml` and `move_config.yaml` again and homes; it refuses
+while a pellet command is still running. The controller disconnects only when
+reachAQ closes, on a CAN safety shutdown, or when CAN or the pellet controller
+is turned off in Preferences. A 3D calibration capture still disconnects it at
+its end.
+
+As in Running mode outside a recording, a Home or Load from Hardware Control in
+Idle may be followed by an automatic Retract when retract is enabled.
 
 ### Trial Protocol
 

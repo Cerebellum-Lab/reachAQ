@@ -12,6 +12,7 @@ On the device tests' DAQmx fake: nothing here touches a driver or a board.
 
 import gc
 import json
+import logging
 import os
 import threading
 import time
@@ -252,6 +253,25 @@ def test_a_press_arms_the_pulse_and_its_click_fires_it_on_the_main_thread(rig, q
     assert rig.daq.starts.count(AO) == 1
     assert rig.laser.last_command_volts == {1: 0.0}
     assert _footer(rig).text() == "Pulse complete: laser 1"
+
+
+def test_a_clicked_armed_pulse_that_completes_is_logged_at_info(rig, qapp, caplog):
+    # The armed path ends in ArmedManualPulse.finish(), not run_pulse_train:
+    # it is logged there too, by the model, not by the panel.
+    with caplog.at_level(logging.INFO, logger="reachaq.app.model.laser_model"):
+        _press(rig.button)
+        _wait_for_the_arm(rig, qapp)
+        _release(rig.button)
+        _wait_for_the_operation(rig, qapp)
+
+    assert _footer(rig).text() == "Pulse complete: laser 1"
+    (record,) = [record for record in caplog.records
+                 if "Run Pulse completed" in record.getMessage()]
+    assert record.levelno == logging.INFO
+    assert record.name == "reachaq.app.model.laser_model"
+    message = record.getMessage()
+    assert message.startswith(f"Laser 1 ({AO_LINE}): Run Pulse completed: ")
+    assert "internal start" in message and "profile short rev 1" in message
 
 
 def test_a_press_dragged_off_the_button_is_disarmed(rig, qapp):

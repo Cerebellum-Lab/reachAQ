@@ -15,7 +15,11 @@ from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 def _machine(refused):
     device = mock.create_autospec(PelletDeviceProtocol)
     device.refuse_shift_outside_travel.return_value = refused
-    algo = SimpleNamespace(intersession_pellet_shift_enabled=True, diamond_triangle_config=None)
+    # A DCS with no stage scale: the shift converts by the axis flips alone (stage_scale_test
+    # covers the scale, and the refusal with no DCS).
+    dcs = DiamondTriangleOffsetConfig(used_position=Offset3DTuple(0, 0, 0), measured_offset=Offset3DTuple(0, 0, 0),
+                                      version=DiamondTriangleOffsetConfig.current_config_version)
+    algo = SimpleNamespace(intersession_pellet_shift_enabled=True, diamond_triangle_config=dcs)
     return SimpleNamespace(_algorithm=algo, _pellet_device=device), device
 
 

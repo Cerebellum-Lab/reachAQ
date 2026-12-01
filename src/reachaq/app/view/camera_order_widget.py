@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 
 from reachaq.core.configuration.camera_order import camera_id_name, camera_key
 from reachaq.core.logging import get_verbose_logger
+from reachaq.app.model.operator_alerts import operator_text
 
 logger = get_verbose_logger(__name__)
 
@@ -125,6 +126,6 @@ class CameraOrderWidget(QWidget):
         try:
             self._app_model.set_camera_order(self.slots(), self.nicknames())
         except Exception as err:
-            QMessageBox.warning(self, "Camera order", f"The camera order was not saved: {err}")
+            QMessageBox.warning(self, "Camera order", f"The camera order was not saved: {operator_text(err)}")
             return
         self.refresh()

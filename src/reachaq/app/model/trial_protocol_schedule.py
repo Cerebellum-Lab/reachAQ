@@ -183,6 +183,29 @@ def normalize_identifier(
     return _identifier(value, field=field, allow_empty=allow_empty)
 
 
+_TRUE_WORDS = {"true", "yes", "on", "1"}
+_FALSE_WORDS = {"false", "no", "off", "0"}
+
+
+def _strict_bool(value, *, field: str) -> bool:
+    """A boolean field's value, refusing anything that is not clearly one.
+
+    A hand-edited protocol can carry "false" as a string, which bool() reads
+    as True: a row the operator turned off ran, and an unlocked cue was locked.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in _TRUE_WORDS:
+            return True
+        if word in _FALSE_WORDS:
+            return False
+    raise ValueError(f"{field} must be true or false, not {value!r}")
+
+
 def _finite_shift(value, *, field: str) -> float:
     value = float(value)
     if not math.isfinite(value) or abs(value) > MAX_ABS_SHIFT_MM:
@@ -261,7 +284,7 @@ class TrialProtocolRow:
         # development migration. It was never a released session schema.
         if "cover" in updates and "cover_policy" not in updates:
             updates["cover_policy"] = (
-                CoverPolicy.COVER if bool(updates.pop("cover"))
+                CoverPolicy.COVER if _strict_bool(updates.pop("cover"), field="cover")
                 else CoverPolicy.REVEAL
             )
         if "tone" in updates and "tone_profile_id" not in updates:
@@ -332,8 +355,8 @@ class TrialProtocolRow:
                         "automatic_window_size must be between 1 and 10000"
                     )
                 normalized[field] = value
-            elif field == "enabled":
-                normalized[field] = bool(value)
+            elif field in {"enabled", "cue_lock_timing"}:
+                normalized[field] = _strict_bool(value, field=field)
             elif field in _STRING_FIELDS:
                 normalized[field] = _identifier(
                     value,

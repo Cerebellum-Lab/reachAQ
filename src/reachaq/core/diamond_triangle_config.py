@@ -21,6 +21,12 @@ DEFAULT_DIAMOND_TRIANGLE_CONFIG_PATH = Path(
 ).expanduser()
 
 _offset_nans = Offset3DTuple(math.nan, math.nan, math.nan)
+_unit_scale = Offset3DTuple(1.0, 1.0, 1.0)
+
+#: The largest stage-scale error a DCS or calibration may claim, per axis (|scale - 1|). A real
+#: stage is within a few percent of its nominal 48/19.7 mm per turn; a scale beyond this is a
+#: degenerate fit or a bad edit, and moves divided by it would go far from where they should.
+STAGE_SCALE_BOUND = 0.1
 
 
 @dataclasses.dataclass
@@ -39,6 +45,13 @@ class DiamondTriangleOffsetConfig:
     # calibration, which has none. A different active calibration makes this stale.
     calibration_id: Optional[str] = None
 
+    # True mm the stage moves per commanded mm, along each motor axis (x, y, z), as the 3D
+    # calibration this was measured against fitted it (its stage_axis_scale, else motor_scale
+    # on every axis). DCS and 3D values are in true mm; motor positions are in commanded mm
+    # (stepper_motor's nominal mm), so every conversion between them divides or multiplies by
+    # this. (1, 1, 1), the default and what a file without the key reads as, converts by the
+    # axis flips only, as before the scale was recorded. See docs/design/stage-scale.md.
+    stage_scale: Offset3DTuple = _unit_scale
     # "motor" when raw_diamond_coord is in the motor frame of a format-3 calibration's N-camera
     # 3D; None for one measured in a left-right pair frame (legacy, format 2, or format 3 before
     # its 3D moved to the motor frame), which a format-3 calibration takes as stale.
@@ -66,15 +79,21 @@ class DiamondTriangleOffsetConfig:
         raw_diamond_coord: Offset3DTuple = _offset_nans,
         version: Optional[int] = None,
         calibration_id: Optional[str] = None,
+        stage_scale: Offset3DTuple = _unit_scale,
         frame: Optional[str] = None,
     ):
         super().__init__()
+        stage_scale = Offset3DTuple(*(float(v) for v in stage_scale))
+        if not all(math.isfinite(v) and abs(v - 1.0) <= STAGE_SCALE_BOUND for v in stage_scale):
+            raise ValueError(f"stage_scale must be three finite numbers within {STAGE_SCALE_BOUND} of 1, "
+                             f"got {tuple(stage_scale)}")
         self.used_position = used_position
         self.measured_offset = measured_offset
         self.diamond_coord = diamond_coord
         self.raw_diamond_coord = raw_diamond_coord
         self.version = version
         self.calibration_id = calibration_id
+        self.stage_scale = stage_scale
         self.frame = frame
 
     @property
@@ -125,6 +144,9 @@ class DiamondTriangleOffsetConfig:
         if d["calibration_id"] is None:
             # A legacy calibration's DCS is saved exactly as before the id existed.
             del d["calibration_id"]
+        if tuple(d["stage_scale"]) == tuple(_unit_scale):
+            # Likewise a DCS with no stage scale, as before the scale was recorded.
+            del d["stage_scale"]
         if d["frame"] is None:
             del d["frame"]
         for k, v in d.items():
@@ -140,7 +162,7 @@ class DiamondTriangleOffsetConfig:
         assert isinstance(inference_xyz, Offset3DTuple), inference_xyz
         return self.flips_inference_motor * (
             self.flips_inference_diamond * self.measured_offset - inference_xyz
-        ) + self.used_position
+        ) / self.stage_scale + self.used_position
 
     def motor_to_inference(self, motor_xyz: Offset3DTuple) -> Offset3DTuple:
         # only used by tests
@@ -148,23 +170,27 @@ class DiamondTriangleOffsetConfig:
         # return self.flips_inference_motor * (motor_xyz - self.used_position) - self.flips_inference_diamond * self.measured_offset
         return (
             self.flips_inference_diamond * self.measured_offset
-            - self.flips_inference_motor * (motor_xyz - self.used_position)
+            - self.flips_inference_motor * self.stage_scale * (motor_xyz - self.used_position)
         )
 
     def motor_to_diamond(self, motor_xyz: Offset3DTuple) -> Offset3DTuple:
-        """Transform the motor coordinate to corresponding triangle coordinate in DCS"""
+        """Transform the motor coordinate (commanded mm) to corresponding triangle coordinate in DCS (true mm)"""
         assert isinstance(motor_xyz, Offset3DTuple), motor_xyz
         return (
-            self.flips_motor_diamond * (motor_xyz - self.used_position)
+            self.flips_motor_diamond * self.stage_scale * (motor_xyz - self.used_position)
             + self.measured_offset
         )
 
     def diamond_to_motor(self, diamond_xyz: Offset3DTuple) -> Offset3DTuple:
-        """Transform the triangle coordinate from DCS to corresponding motor coordinates"""
+        """Transform the triangle coordinate from DCS (true mm) to corresponding motor coordinates (commanded mm)"""
         assert isinstance(diamond_xyz, Offset3DTuple), diamond_xyz
         return self.used_position + self.flips_motor_diamond * (
             diamond_xyz - self.measured_offset
-        )
+        ) / self.stage_scale
+
+    def motor_delta(self, dcs_delta: Offset3DTuple) -> Offset3DTuple:
+        """The relative motor move (commanded mm per axis) that moves the stage by `dcs_delta` in DCS (true mm)."""
+        return self.flips_motor_diamond * Offset3DTuple(*dcs_delta) / self.stage_scale
 
     def inference_to_diamond(self, inference_xyz: Offset3DTuple) -> Offset3DTuple:
         assert isinstance(inference_xyz, Offset3DTuple), inference_xyz

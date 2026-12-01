@@ -1762,7 +1762,7 @@ def test_headless_exits_1_naming_a_bad_ni_line(
     _with_bad_nidaq_line(system_config, trainer_config_dir, tone1="Dev1/port1/line0")
     monitor = _with_fake_worker(app_model)
     starts, closes = [], []
-    monkeypatch.setattr(app_model_module, "AppModel", lambda _preferences: app_model)
+    monkeypatch.setattr(app_model_module, "AppModel", lambda _preferences, **_kwargs: app_model)
     monkeypatch.setattr(core_event, "try_register_api_event_plugin",
                         lambda: SimpleNamespace(service=None))
     monkeypatch.setattr(core_logging, "get_console_handler",

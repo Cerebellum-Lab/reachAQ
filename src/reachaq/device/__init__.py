@@ -13,6 +13,7 @@ from .device_interface import (DeviceInterface, Target, Motor, ServoConfig, Step
                                stepper_travel_refusal,
                                Heartbeat, DigitalOutputs, PelletDigitalInputs,
                                BoardTimeSync, BoardCapabilities, DigitalPulseStatus,
+                               PelletBootChain, PelletBootChainReport,
                                SyncClapObservation, SyncBarcodeReport,
                                Tone, AnalogOutput, AnalogOutputs, PressureReading,
                                ColorLed, StepperStatus, StepperFault, ServoStatus, Status,
