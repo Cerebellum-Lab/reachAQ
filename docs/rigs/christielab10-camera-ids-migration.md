@@ -5,39 +5,29 @@ configuration version 59, with 3D calibration 758099ae active (session003, left,
 
 ## 1. Camera names change: old name → new id
 
-Cameras are now `camera1..N`, left to right as seen from behind the camera mount. During the
-mount fix on 2026-11-30 Ben moved the cameras and rewired the sync; the order is now
-"stim, 24152513, 24152533, 26040425". The old names become nicknames, shown beside the id.
+Cameras are now `camera1..N`, left to right as seen from behind the camera mount. The cameras
+were moved during the mount fix on 2026-11-30; the order is now (Ben, 2026-11-30)
+"stim, 26040425, 24152513, 24152533". The old names become nicknames, shown beside the id.
 
 | old name | slot (`id`) | serial (camera key) | new id | shown as | primary |
 |---|---|---|---|---|---|
 | stimCam | 3 | none yet (random source) → `slot3` | **camera1** | camera1 · stimCam | no |
-| right | 1 | 24152513 | **camera2** | camera2 · right | **yes (was no)** |
-| left | 0 | 24152533 | **camera3** | camera3 · left | **no (was yes)** |
-| camera4 | 4 | 26040425 | **camera4** | camera4 · camera4 | no |
+| camera4 | 4 | 26040425 | **camera2** | camera2 · camera4 | no |
+| right | 1 | 24152513 | **camera3** | camera3 · right | no |
+| left | 0 | 24152533 | **camera4** | camera4 · left | **yes** |
 
-**Watch the overlap:** the old `right` is now `camera2`, and the old `camera4` is also the new
-`camera4` only because it now sits rightmost (before the move it would have been `camera2`). New session files are `<prefix>camera1.mp4`
-… `<prefix>camera4.mp4`, timing columns `frame_present_camera1…4`, metadata keys `camera1…4`.
-Sessions recorded before keep their old names, and every reader reads both.
+**Watch the overlap:** the old `camera4` is now `camera2`, and the new `camera4` is the old `left`.
+New session files are `<prefix>camera1.mp4` … `<prefix>camera4.mp4`, timing columns
+`frame_present_camera1…4`, metadata keys `camera1…4`. Sessions recorded before keep their old
+names, and every reader reads both.
 
-**The primary changed.** 24152513 (old `right`) is now the primary: its strobe output triggers the
-other cameras. 24152533 (old `left`) is now a secondary. The configuration must say so
-(`primary: 'yes'` on 24152513, `primary: 'no'` on 24152533; step 3 below). Everything that depends
-on the primary reads that flag, not a serial or a slot: the live queue order (enabled reach cameras,
-primary first, so now camera2, camera3, camera4), the recording boundary and the timestamp merge
-(the primary's frame ids), the stop order, and "Capture reference images now". Live and offline 3D
-bind cameras by name, so the new queue order does not change them.
-
-Unchanged: the slots (old `left` is still slot 0, old `right` slot 1), so the legacy left-right
-pair (if a legacy calibration is ever activated again) is still the cameras in slots 0 and 1, now
-camera3 and camera2. Calibrations match cameras by serial; 758099ae no longer fits anyway (section 2).
-
-**NI delivery calibration.** The latch band (D 0.277 / 0.029 ms, `nidaqStream.deliveryCalibration`)
-was measured with 24152533 as the primary; the loopback tool measures on the configured primary and
-records its serial (`cameraSerials`), which nothing checks. After the rewire, rerun the loopback
-tool with `--write` once the new primary is configured, and confirm that the NI frame-pulse input is
-now wired from 24152513's strobe.
+Unchanged: the primary is still 24152533 (old `left`, now `camera4`, the rightmost camera); a
+hardware probe on 2026-11-30 (Line1 toggled, Line3 read) confirmed it drives the other cameras'
+trigger, so the configuration's `primary:` flags stay as they are and the NI delivery calibration
+(measured on that primary) stays valid. The slots are unchanged too (old `left` slot 0, old
+`right` slot 1), so the legacy left-right pair (if a legacy calibration is ever activated again) is
+still the cameras in slots 0 and 1, now camera4 and camera3. Calibrations match cameras by serial;
+758099ae no longer fits anyway (section 2).
 
 ## 2. Deploy steps
 
@@ -64,18 +54,13 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    the first load (otherwise the app warns and numbers by slot until it is confirmed in
    Preferences → Cameras, which would briefly name `left` camera1):
    - change `version: 59` to `version: 60`;
-   - add at the top level: `cameraOrder: [slot3, '24152513', '24152533', '26040425']`
-   (or start the app, open **Preferences → Cameras**, order stimCam, right, left, camera4 and
-   **Confirm order**; do not use **Suggest from calibration** here, since 758099ae holds the old
-   positions);
-   - flip the primary: in the camera with `host: '24152513'` set `primary: 'yes'`, and in the camera
-   with `host: '24152533'` set `primary: 'no'` (Preferences → Cameras does not set the primary).
-   Exactly one enabled reach camera may be primary, or capture refuses to start.
+   - add at the top level: `cameraOrder: [slot3, '26040425', '24152513', '24152533']`
+   (or start the app, open **Preferences → Cameras**, order stimCam, camera4, right, left and
+   **Confirm order**; do not use **Suggest from calibration** here, since 758099ae holds the
+   positions from before the move);
+   - leave `primary: 'yes'` on 24152533 and `primary: 'no'` on the others.
 4. Start the app. No "Camera order" warning should appear; the camera panels read
-   "camera1 · stimCam", "camera2 · right", "camera3 · left", "camera4 · camera4". Capture should
-   start with all three reach cameras delivering frames (the secondaries wait for 24152513's strobe;
-   a secondary that never reports a first frame means the trigger wiring is wrong).
-   Then rerun the NI delivery calibration (section 1).
+   "camera1 · stimCam", "camera2 · camera4", "camera3 · right", "camera4 · left".
 5. **Switch live 3D on and redo the coordinate system.** christielab10 has `live3d: false` in
    `~/reachAQ/calibrations/settings.yaml` today. Switch it on (Preferences → Behavior → Live 3D),
    then run Tools → Calibrate Coordinate System. The current `diamond_triangle_offset.yaml` records
@@ -107,10 +92,7 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
 ## 4. Rollback
 
 v4.1.0 refuses a version-60 configuration. To roll back: restore
-`system_configuration.yaml.bak-before-v60` (version 59), then the code. That backup has the old
-primary (24152533 `primary: 'yes'`, 24152513 `primary: 'no'`), which no longer matches the sync
-wiring: in the restored file set `primary: 'yes'` on 24152513 and `primary: 'no'` on 24152533
-before starting v4.1.0, or the secondaries wait for a trigger that never comes. A DCS redone after the deploy
+`system_configuration.yaml.bak-before-v60` (version 59), then the code. A DCS redone after the deploy
 (`frame: motor`) is read by v4.1.0 as an ordinary DCS for 758099ae, but its raw coordinates are in
 the motor frame, not the left-right frame v4.1.0 uses: **redo the DCS after a rollback.** Sessions
 recorded meanwhile keep their camera1..4 names; v4.1.0's offline analysis does not read them.
