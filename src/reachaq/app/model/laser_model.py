@@ -263,6 +263,7 @@ class ArmedManualPulse:
             self._model.trace_received(
                 self._model._manual_pulse_trace(self._pulse_train, manual))
             self._model._manual_pulse_ended(manual, "completed", "after_output_end")
+            self._model._log_manual_pulse_completed(self._pulse_train, manual)
             return True
         if state is LaserOperationState.CANCELLED:
             # Worded as NidaqLaserController words a waited-for train's: a
@@ -691,6 +692,7 @@ class LaserModel(ObservableObject):
             else self._manual_pulse_trace(pulse_train, manual))
         if manual is not None:
             self._manual_pulse_ended(manual, "completed", "after_output_end")
+            self._log_manual_pulse_completed(pulse_train, manual)
 
     def arm_manual_pulse(
         self,
@@ -1189,6 +1191,45 @@ class LaserModel(ObservableObject):
             context["error"] = str(error)
         self._emit_manual_pulse_event(
             manual, event, timing_confidence, context, time.perf_counter(), time.time())
+
+    def _log_manual_pulse_completed(self, pulse_train, manual) -> None:
+        """INFO: a manual Run Pulse ran to its end; the footer was its only record.
+
+        Logged by the model, on both of its paths (run_pulse_train and an
+        armed pulse's finish), after the "completed" row: the laser and its
+        output, the train, how it was started, the profile, and the time from
+        the request to the end, which includes the write, the start and the
+        cleanup's reset as well as the waveform itself.
+        """
+        try:
+            output = self._configuration.get_channel(pulse_train.channel_id).analog_output
+        except KeyError:
+            output = "no output configured"
+        train = f"{pulse_train.pulse_count} x {pulse_train.duration_ms:g} ms"
+        period_ms = pulse_train.duration_ms
+        if pulse_train.pulse_count > 1:
+            train += f" at {pulse_train.frequency_hz:g} Hz"
+            period_ms = 1000.0 / pulse_train.frequency_hz
+        waveform_ms = (
+            pulse_train.baseline_ms
+            + (pulse_train.pulse_count - 1) * period_ms
+            + pulse_train.duration_ms
+            + pulse_train.post_stim_ms)
+        start = (
+            f"external start on {pulse_train.trigger_source} ({pulse_train.trigger_edge})"
+            if pulse_train.trigger_source else "internal start")
+        profile = manual.context.get("profile_id", "unknown")
+        revision = manual.context.get("profile_revision")
+        if revision is not None:
+            profile = f"{profile} rev {revision}"
+        logger.info(
+            "Laser %s (%s): Run Pulse completed: %g V, %s, baseline %g ms, "
+            "post-stim %g ms, waveform %g ms, %s, profile %s, operation %s; "
+            "%.1f ms from request to end",
+            int(pulse_train.channel_id), output, pulse_train.amplitude_volts, train,
+            pulse_train.baseline_ms, pulse_train.post_stim_ms, waveform_ms, start,
+            profile, manual.operation_id,
+            (time.perf_counter() - manual.perf_time) * 1000.0)
 
     def _emit_manual_pulse_event(
         self, manual, event, timing_confidence, context, perf_time, wall_time,
