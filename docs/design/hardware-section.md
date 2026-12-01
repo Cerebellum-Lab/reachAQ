@@ -1,0 +1,130 @@
+# Hardware section: inventory and connection history (design, 2026-12-01)
+
+Base: feature-dev 78d30fa8. Branch: `feat/hardware-section`.
+
+The Hardware Status panel (`app/view/hardware_status_content.py`) and the Hardware Control
+panel (`hardware_control_content.py`) are meant to show every device the app drives and keep
+track of how each one's connection changed. This note records what they showed on 78d30fa8,
+what this branch adds, where each value comes from and how often it is refreshed.
+
+## 1. Audit (78d30fa8)
+
+"Refresh" means the value only changes on Hardware > Refresh (`AppModel.refresh_hardware_bindings`,
+run on a `RefreshHardware` thread at startup and on demand). "Event" means a model
+property-change event updates it.
+
+| Device / value | Shown on 78d30fa8 | Source | Updated by |
+|---|---|---|---|
+| Cameras: name, serial (binding) | camera1, camera2 and camera3 only (`CameraId` filter) | `VideoCaptureModel.camera_source` | event (`subsystem_statuses`) |
+| Cameras 4-6 | **missing** (filtered out) | | |
+| Camera nickname (e.g. stimCam), stim mode | **missing** | `VideoCaptureModel.nickname`, `active_config.params["stim_mode"]` | |
+| Camera role (primary / sync secondary) | **missing** | `VideoCaptureModel.is_primary` | |
+| Camera capture preset (binning, shape) | **missing** | `effective_capture_binning`, `capture_shape` | |
+| Camera connected / streaming | idle / running / failed / missing | `capture_process_status`, refresh scan | event + refresh (missing is refresh only) |
+| NI-DAQ devices, product type, present/missing | yes | refresh scan (`discover_nidaq_devices`) | refresh only |
+| NI-DAQ stream state, channel bindings | yes | `nidaq_signal_monitor`, `nidaq_ports` | event |
+| CAN adapter, interface up/down | yes | refresh scan (`scan_can_adapters`) | refresh only (stale between refreshes) |
+| CAN connection state (connecting/ready/recovering/failed) | **missing** (only as subsystem health) | `HardwareModel.can_connection_state` | |
+| Pellet firmware version, compatibility | yes | `HardwareModel.pellet_version`, `firmware_compatibility` | event |
+| Pellet boot chain | **missing; not available on the host** (see 4.3) | | |
+| Pellet capabilities, wire schema | **missing** (only inside the compatibility reason) | `HardwareModel._board_capabilities` | |
+| Homed / needs home, driver fault | yes | `pellet_axes_needing_home`, `pellet_axes_with_driver_fault` | event |
+| ESTOP active | **missing** here (alert banner and Hardware Control only) | `HardwareModel.pellet_estop` | |
+| Axis positions | Hardware Control only | `last_position` | event (status frames) |
+| Axis limits (travel) | **missing** (Hardware Control shows a fixed 0-35 UI range) | `motor_configurations.{x,y,z}_config` | |
+| Stage scale | **missing** | active calibration `motor_scale` | |
+| Status timeout (stale stage) | "connection lost" | `pellet_status_timeout_engaged` | event |
+| Lasers: channels, bindings, connected | yes | `laser.configuration`, `laser.is_connected` | event (connected is refresh only) |
+| RFID reader | yes | subsystem status | event |
+| IO module | **not on feature-dev** (`feat/io-module-host` is unmerged) | | |
+| Active calibration: id, date, cameras, calibrated/uncalibrated, DCS stale | **missing** (calibration library window only) | `active_calibration_index`, `uncalibrated_reasons`, `dcs_state` | |
+| GPU identity | yes | refresh scan (`nvidia-smi`, once) | refresh only |
+| Pose model and live inference state | **missing** | `inference.model_location`, `live_inference` subsystem | |
+| Connection history | **missing**; only log lines | | |
+
+## 2. What this branch adds
+
+1. **Generic cameras.** Every configured camera is listed, in camera order, by its id
+   (camera1..N), with its nickname, serial, role (`primary` / `secondary`), capture preset
+   (binning and pixel shape), stim mode, and its state. Nothing is keyed on a name or a
+   `CameraId`; 2 to 6 cameras show the same way.
+2. **Pellet stage.** Adds CAN connection state, capabilities (hex, with the motion-safety bit
+   named) and wire schema, ESTOP, axis positions and per-axis travel limits, and the stage
+   scale of the active calibration.
+3. **Calibration** section: active id, created date, format, cameras in it (name and serial),
+   which configured cameras are 2D only and why, DCS valid / stale / missing, live 3D on/off.
+4. **Pose / GPU** section: the GPU from the last refresh, the pose model path, and the live
+   inference subsystem state.
+5. **Connection history** section: a timestamped log of connect, disconnect, fault and
+   recovery events, newest first, kept for the app's lifetime (last 500), and written into
+   each session's metadata as `hardware.events`.
+
+The rows are built by pure functions in `app/model/hardware_inventory.py` that only read model
+properties, so they are tested without Qt. The log lives in `app/model/hardware_tracking.py`.
+
+## 3. Where it comes from and how often it refreshes
+
+**Events only. No new polling.** Every row is rebuilt from model properties when a model
+property-change event arrives (`subsystem_statuses`, `hardware_scan_results`,
+`camera_calibration`, the configuration load, and the HardwareModel properties). Rebuilds are
+coalesced on the GUI thread to at most one per 250 ms, so the 10-50 Hz pellet status frames
+that carry positions cannot load the GUI during a recording. Building the rows reads cached
+values only; nothing in the view calls a device.
+
+- **CAN**: no new frames. Positions, home bits and faults arrive on the status frames the board
+  already sends; capabilities are the answer to the one request each connect already makes.
+- **GPU**: `nvidia-smi` stays on Refresh only. Every `nvidia-smi` call stalls inference by
+  16-19 ms on the T1000, so it is never polled. The panel says the GPU line is "as of the last
+  refresh".
+- **Cameras, NI-DAQ, CAN adapter presence**: discovery stays on Refresh (it enumerates the
+  Spinnaker system and the NI driver, both expensive and both unsafe during a recording). The
+  runtime state of each (streaming, failed, CAN ready/recovering) is live, from events.
+
+Values that remain refresh-only are labelled with the time of the last refresh.
+
+## 4. Connection history ("keep track")
+
+### 4.1 What is recorded
+
+`HardwareTracker` turns state changes into `HardwareEvent(wallTime, perfTime, source, kind,
+detail)`. It records a change of state, never a repeat of the same state, so a burst of
+identical events adds one line.
+
+| Source | Events |
+|---|---|
+| each `camera.<id>`, `nidaq_stream`, `laser`, `can_pellet`, `rfid_reader`, `live_inference`, `reach_synchronization` subsystem | `ready` → connect, `failed`/`blocked` → fault, `stopped`/`disabled` after ready → disconnect, `starting` after a fault → recovering |
+| CAN connection state | connecting, ready, recovering, failed, stopped |
+| pellet firmware version | appears → connect (with the version), cleared → disconnect |
+| pellet status timeout | engaged → fault "status frames stopped", cleared → recover |
+| ESTOP | set → fault (reason), cleared by a home → recover |
+| driver fault, stepper fault | fault per axis; cleared → recover |
+| Refresh scan | a configured camera serial or NI-DAQ device going missing, or coming back |
+| Active calibration | changed id; DCS becoming stale or valid |
+
+`kind` is one of `connect`, `disconnect`, `fault`, `recover`, `info`.
+
+### 4.2 Where it goes
+
+- The panel's **Connection history** section, newest first.
+- `AppModel.hardware_events` (the whole ring) for the local API and tests.
+- Session metadata: every event between Record and the metadata write is appended to
+  `hardware.events`, beside the existing `hardware.atRecord` and `hardware.changesAtFinalize`
+  (collected like `recording.estops` and `recording.stepperFaults`; reset at Record). The key is additive, so `METADATA_SCHEMA_VERSION` stays 4, as it did for
+  `stepperFaults`.
+- Every event is also logged at INFO (`hardware event | <source> | <kind> | <detail>`).
+
+## 5. Open decisions (defaults used unless the manager says otherwise)
+
+1. **History retention**: in-memory ring of 500 events + per-session metadata. No separate
+   history file (the app log already keeps everything). *Default: as stated.*
+2. **Position refresh in the panel**: coalesced to at most 4 Hz from the existing status frames.
+   Alternative: positions only in Hardware Control. *Default: 4 Hz coalesced.*
+3. **Pellet boot chain**: the host never reads the bootloader version (the bootloader query in
+   `can_interface.py` is not used by HardwareModel). Reading it needs a CAN query at connect in
+   the pellet model, which pellet-idle is changing now. *Default: show "not reported by the
+   host"; leave the query as a follow-up for after pellet-idle lands.*
+4. **IO module**: not on feature-dev. *Default: no section now; the inventory has a generic
+   "other devices" hook the IO module can fill when `feat/io-module-host` merges.*
+5. **Refresh-only values during a recording**: no automatic re-scan, ever. *Default: as stated.*
+6. **Metadata**: events only (`hardware.events`), no full inventory snapshot (`hardware.atRecord` already exists).
+   *Default: as stated.*
