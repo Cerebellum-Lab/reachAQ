@@ -34,6 +34,13 @@
 # report is always printed.
 
 set -o pipefail
+# Python in the conda environment otherwise also sees the operator's user
+# site (~/.local/lib/pythonX.Y/site-packages): pip then counts packages
+# installed there with `pip install --user` as already present, and
+# uninstalls them from ~/.local when it replaces them, breaking whatever else
+# uses them. Seen on a test host: torch's nvidia-*-cu12 wheels were removed
+# from ~/.local. Every `conda run` below inherits this.
+export PYTHONNOUSERSITE=1
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 DEFAULT_REPO=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)

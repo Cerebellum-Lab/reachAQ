@@ -18,6 +18,9 @@
 # printed.
 
 set -o pipefail
+# Keep the operator's ~/.local packages out of the environment's pip, as in
+# reachaq-linux-install.sh.
+export PYTHONNOUSERSITE=1
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 DEFAULT_REPO=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)

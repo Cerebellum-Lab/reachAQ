@@ -432,3 +432,12 @@ def test_documented_conda_application_launches_stream_terminal_output():
         "Long-running conda launches must use --no-capture-output for live terminal logs:\n"
         + "\n".join(missing_live_output)
     )
+
+
+def test_installers_keep_the_user_site_out_of_the_environment():
+    # pip in the conda environment otherwise sees ~/.local and uninstalls the
+    # operator's own --user packages when it replaces them.
+    for script in (INSTALL_SCRIPT, REPO_ROOT / "tools" / "install" / "reachaq-plugin-install.sh"):
+        source = script.read_text()
+        assert "\nexport PYTHONNOUSERSITE=1\n" in source, script.name
+        assert source.index("export PYTHONNOUSERSITE=1") < source.index("conda_run"), script.name
