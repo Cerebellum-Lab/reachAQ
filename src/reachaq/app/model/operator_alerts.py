@@ -212,8 +212,13 @@ _RECORDING_STATES = {"arming", "recording"}
 
 
 _TRACEBACK_HEADER = "Traceback (most recent call last):"
-# "OSError: ", "nidaqmx.errors.DaqError: ": a Python class name in front of the text.
-_EXCEPTION_PREFIX = re.compile(r"^(?:[A-Za-z_][\w]*\.)*[A-Z]\w*(?:Error|Exception|Failure|Timeout):\s+")
+# "OSError: ", "nidaqmx.errors.DaqError: ", "PelletDeviceCommandFailed: ": a Python class
+# name in front of the text. A class name is one word: an Error/Exception/Failure/Timeout
+# name, or CamelCase with two or more capitalised parts. "Communication Error: " (two
+# words) and "Error: " are kept.
+_EXCEPTION_PREFIX = re.compile(
+    r"^(?:[A-Za-z_]\w*\.)*"
+    r"(?:[A-Z]\w*(?:Error|Exception|Failure|Timeout)|[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+):\s+")
 _ERRNO_PREFIX = re.compile(r"\[(?:Errno|WinError) -?\d+\]\s*")
 
 

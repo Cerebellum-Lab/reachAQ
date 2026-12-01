@@ -405,6 +405,11 @@ def test_a_configuration_load_failure_shows_no_traceback():
     ("[Errno 28] No space left on device", "No space left on device"),
     ("nidaqmx.errors.DaqError: Device not present", "Device not present"),
     ("TimeoutError: CAN reply not received", "CAN reply not received"),
+    ("PelletDeviceCommandFailed: SEND not queued", "SEND not queued"),
+    ("reachaq.device.LaserProcessFailed: no reply", "no reply"),
+    ("Communication Error: bus off", "Communication Error: bus off"),
+    ("Error: bus off", "Error: bus off"),
+    ("Timeout: no ack", "Timeout: no ack"),
     # Written for the operator already: kept as it is.
     ("Check the pellet board's power", "Check the pellet board's power"),
     ("camera not ready: Error 1012 from the SDK", "camera not ready: Error 1012 from the SDK"),
