@@ -188,3 +188,17 @@ def test_pellet_ready_transitions_are_logged_once():
         tracker.observe_pellet_ready(ready)
     assert [event.detail.split(":")[0] for event in log.events()] == ["ready", "not ready", "ready"]
     assert all(event.source == "pellet" and event.kind is HardwareEventKind.INFO for event in log.events())
+
+
+def test_dcs_stale_events_carry_the_reason_and_record_a_new_one():
+    tracker, log = _tracker()
+    tracker.observe_calibration("abc", "valid")
+    tracker.observe_calibration("abc", "stale", "measured against another calibration")
+    tracker.observe_calibration("abc", "stale", "measured against another calibration")
+    tracker.observe_calibration("abc", "stale", "does not record the stage scale in use")
+    tracker.observe_calibration("abc", "valid")
+    assert [(e.source, e.kind, e.detail) for e in log.events()][1:] == [
+        ("dcs", HardwareEventKind.FAULT, "DCS stale: measured against another calibration"),
+        ("dcs", HardwareEventKind.FAULT, "DCS stale: does not record the stage scale in use"),
+        ("dcs", HardwareEventKind.RECOVER, "DCS valid"),
+    ]

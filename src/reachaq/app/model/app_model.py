@@ -3625,7 +3625,8 @@ class AppModel(ObservableObject):
             index, folder = self._active_calibration_index, self._active_calibration_dir
             self._hardware_tracker.observe_calibration(
                 index.id if index is not None else (folder.name if folder is not None else None),
-                state.value)
+                state.value,
+                self._dcs_stale_reason)
             if state is prev and self._dcs_stale_reason == prev_reason:
                 return state
             logger.info("coordinate system (DCS) %s -> %s", prev.value, state.value)

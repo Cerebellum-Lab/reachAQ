@@ -12,6 +12,7 @@ import time
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from reachaq.app.model.calibration_geometry import camera_serial
+from reachaq.app.model.dcs_state import STAGE_SCALE_SETTING, stage_scale_of
 from reachaq.app.model.hardware_tracking import HardwareEvent
 from reachaq.device.device_interface import PelletBootChain
 
@@ -48,15 +49,15 @@ def boot_chain_row(hardware) -> Row:
 
 
 def pellet_ready_row(hardware) -> Optional[Row]:
-    """HardwareModel.pellet_ready: True only once this connection's HOME was acknowledged.
-    None for a model without it."""
+    """HardwareModel.pellet_ready: motion may be sent (the connection's configuration and HOME,
+    or a reload, finished). None for a model without it."""
     ready = read_attr(hardware, "pellet_ready")
     if ready is None:
         return None
     if ready:
-        return ("ready", "connect HOME acknowledged", "ready")
-    if read_attr(hardware, "pellet_version"):
-        return ("ready", "connecting / homing", "not ready")
+        return ("ready", "motion allowed", "ready")
+    if read_attr(hardware, "connected"):
+        return ("ready", "connecting, homing or reloading", "not ready")
     return ("ready", "not connected", "not ready")
 
 
@@ -147,7 +148,7 @@ def pellet_rows(
     hardware,
     *,
     can_state: Optional[dict] = None,
-    motor_scale: Optional[float] = None,
+    stage_scale: Optional[Row] = None,
 ) -> List[Row]:
     """The pellet board's link, capabilities, ESTOP, positions, travel and stage scale.
 
@@ -211,11 +212,7 @@ def pellet_rows(
         " · ".join(limits) + " mm" if limits else "not configured",
         "from motor config" if limits else "unlimited" if configurations is not None else "not connected",
     ))
-    rows.append((
-        "stage scale",
-        "not calibrated" if motor_scale is None else f"{float(motor_scale):.4f} (3D mm per motor mm)",
-        "from active calibration" if motor_scale is not None else "none",
-    ))
+    rows.append(stage_scale or ("stage scale", "no active calibration", "none"))
     return rows
 
 
@@ -253,6 +250,9 @@ def calibration_rows(app_model) -> Tuple[List[Row], str]:
     for name, reason in (reasons.items() if isinstance(reasons, dict) else ()):
         rows.append((str(name), "2D only", str(reason)))
     rows.append(("DCS", "coordinate system", dcs or "unknown"))
+    reason = read_attr(app_model, "dcs_stale_reason")
+    if dcs == "stale" and reason:
+        rows.append(("  why", "stale", str(reason)))
     if live_3d is not None:
         rows.append(("live 3D", "library setting", "on" if live_3d else "off"))
     # 2D-only cameras are listed, not warned about: a stim camera or a disabled one is never
@@ -266,12 +266,39 @@ def calibration_rows(app_model) -> Tuple[List[Row], str]:
     return rows, state
 
 
-def active_motor_scale(app_model) -> Optional[float]:
-    scale = read_attr(read_attr(app_model, "active_calibration_index"), "motor_scale")
+_stage_scale_cache: dict = {}
+
+
+def stage_scale_row(app_model) -> Row:
+    """The stage scale moves use (dcs_state.stage_scale_of: true mm per commanded mm, x y z),
+    and where it comes from. Cached per calibration and settings, as stage_scale_of warns
+    about an old affine calibration and positions redraw this section 4 times a second."""
+    index = read_attr(app_model, "active_calibration_index")
+    folder = read_attr(app_model, "active_calibration_dir")
+    settings = read_attr(app_model, "stage_scale_settings") or {}
+    if index is None and folder is None:
+        return ("stage scale", "no active calibration", "none")
+    key = (read_attr(index, "id"), repr(sorted(settings.items())) if isinstance(settings, dict) else "")
+    cached = _stage_scale_cache.get(key)
+    if cached is not None:
+        return cached
     try:
-        return None if scale is None else float(scale)
-    except (TypeError, ValueError):
-        return None
+        scale = stage_scale_of(index, settings)
+    except (ValueError, TypeError, AttributeError) as exc:
+        row = ("stage scale", "unusable", str(exc))
+    else:
+        if index is None:
+            source = "legacy calibration (board only)"
+        elif STAGE_SCALE_SETTING in settings:
+            source = f"measured ({STAGE_SCALE_SETTING})"
+        elif read_attr(index, "stage_axis_scale") is not None:
+            source = "calibration per-axis fit"
+        else:
+            source = "calibration motor_scale"
+        row = ("stage scale", "X {:.4f} · Y {:.4f} · Z {:.4f}".format(*scale), source)
+    _stage_scale_cache.clear()
+    _stage_scale_cache[key] = row
+    return row
 
 
 # -- pose ----------------------------------------------------------------

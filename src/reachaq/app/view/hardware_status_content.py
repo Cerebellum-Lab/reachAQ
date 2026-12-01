@@ -406,7 +406,7 @@ class HardwareStatusContent(ContentWidget):
             rows.extend(inventory.pellet_rows(
                 hardware,
                 can_state=inventory.read_attr(self._app_model, "hardware_can_state", None),
-                motor_scale=inventory.active_motor_scale(self._app_model),
+                stage_scale=inventory.stage_scale_row(self._app_model),
             ))
             if inventory.read_attr(hardware, "pellet_estop", None) and panel_state in {"ok", "warning", "idle"}:
                 panel_state = "error"

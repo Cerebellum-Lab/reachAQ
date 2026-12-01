@@ -138,6 +138,7 @@ class HardwareTracker:
         self._presence: Dict[str, bool] = {}
         self._calibration_id: Optional[str] = None
         self._dcs_state: Optional[str] = None
+        self._dcs_stale_reason: Optional[str] = None
 
     @property
     def log(self) -> HardwareEventLog:
@@ -242,9 +243,9 @@ class HardwareTracker:
         with self._lock:
             previous, self._pellet_ready = self._pellet_ready, ready
             if ready and not previous:
-                pending.append(("pellet", HardwareEventKind.INFO, "ready: connect HOME acknowledged"))
+                pending.append(("pellet", HardwareEventKind.INFO, "ready: motion allowed"))
             elif previous and not ready:
-                pending.append(("pellet", HardwareEventKind.INFO, "not ready: connecting, reloading or disconnected"))
+                pending.append(("pellet", HardwareEventKind.INFO, "not ready: connecting, homing, reloading or disconnecting"))
         self._flush(pending)
 
     def observe_status_timeout(self, engaged: bool) -> None:
@@ -318,22 +319,29 @@ class HardwareTracker:
 
     # -- calibration -------------------------------------------------------
 
-    def observe_calibration(self, calibration_id: Optional[str], dcs_state: Optional[str]) -> None:
+    def observe_calibration(
+        self,
+        calibration_id: Optional[str],
+        dcs_state: Optional[str],
+        stale_reason: Optional[str] = None,
+    ) -> None:
         calibration_id = calibration_id or None
         dcs_state = dcs_state or None
+        stale_reason = stale_reason or None
         pending: _Pending = []
         with self._lock:
             previous_id, self._calibration_id = self._calibration_id, calibration_id
             previous_dcs, self._dcs_state = self._dcs_state, dcs_state
+            previous_reason, self._dcs_stale_reason = self._dcs_stale_reason, stale_reason
             if calibration_id != previous_id and (calibration_id or previous_id):
                 pending.append((
                     "calibration",
                     HardwareEventKind.INFO,
                     f"active calibration {calibration_id}" if calibration_id else "no active calibration",
                 ))
-            if dcs_state != previous_dcs:
-                if dcs_state == "stale":
-                    pending.append(("dcs", HardwareEventKind.FAULT, "DCS stale for the active calibration"))
-                elif dcs_state == "valid" and previous_dcs == "stale":
-                    pending.append(("dcs", HardwareEventKind.RECOVER, "DCS valid"))
+            if dcs_state == "stale" and (previous_dcs != "stale" or stale_reason != previous_reason):
+                # A new reason while still stale (the stage scale, not the calibration) is news too.
+                pending.append(("dcs", HardwareEventKind.FAULT, f"DCS stale: {stale_reason or 'out of date'}"))
+            elif dcs_state == "valid" and previous_dcs == "stale":
+                pending.append(("dcs", HardwareEventKind.RECOVER, "DCS valid"))
         self._flush(pending)

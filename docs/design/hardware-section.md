@@ -50,7 +50,9 @@ property-change event updates it.
    `CameraId`; 2 to 6 cameras show the same way.
 2. **Pellet stage.** Adds the CAN link state, the capabilities the board reported (by name)
    and its wire schema, qualification, boot chain (when the model reports one), ESTOP, axis
-   positions, per-axis travel limits, and the stage scale of the active calibration.
+   positions, per-axis travel limits, and the stage scale moves use (`dcs_state.stage_scale_of`:
+   per axis, with its source: measured `stage_axis_scale`, the calibration's per-axis fit, its
+   `motor_scale`, or 1 for a legacy calibration; "unusable" with the reason when it cannot be used).
 3. **Calibration** section: active id, created date, format, cameras in it (name and serial),
    which configured cameras are 2D only and why, DCS valid / stale / missing, live 3D on/off.
 4. **Pose / GPU** section: the GPU from the last refresh, the pose model path, and the live
@@ -100,7 +102,7 @@ identical events adds one line.
 | ESTOP | set → fault (reason), cleared by a home → recover |
 | driver fault, stepper fault | fault per axis; cleared → recover |
 | Refresh scan | an enabled camera (by its id; the refresh matches its serial) or a configured NI-DAQ device going missing, or coming back |
-| Active calibration | changed id; DCS becoming stale or valid |
+| Active calibration | changed id; DCS becoming stale (with `dcs_stale_reason`, and again when the reason changes) or valid |
 
 `kind` is one of `connect`, `disconnect`, `fault`, `recover`, `info`.
 
@@ -134,9 +136,12 @@ predates the tracker.
    stage 0 present/absent, MCUboot valid (descriptor sequence, SHA-256 prefix) or invalid, the
    running build (`+0` release, `+1` migration image), and `read_error` as a warning (row and
    header). None shows "not reported by host". This branch adds no CAN query.
-   **Pellet ready**: `HardwareModel.pellet_ready` (`PELLET_READY_PROPERTY`), True only once the
-   connect HOME is acknowledged, is a row ("connecting / homing" vs "ready"; the header is a
-   warning while connected and not ready), and each transition is an `info` history event.
+   **Pellet ready**: `HardwareModel.pellet_ready` (`PELLET_READY_PROPERTY`), True once motion may
+   be sent (after the connect HOME, or after a start-time configuration reload), is a row
+   ("connecting, homing or reloading" while connected, "motion allowed" when ready; the header is
+   a warning while connected and not ready), and each transition is an `info` history event. A
+   disconnect therefore logs "not ready" just before "board disconnected", and a reload logs a
+   not ready / ready pair: both are real readiness changes.
 4. **IO module**: no section until `feat/io-module-host` merges.
 5. **Refresh-only values**: the GPU (`nvidia-smi`) and device discovery are read only by a
    refresh, never automatically and never during a recording.

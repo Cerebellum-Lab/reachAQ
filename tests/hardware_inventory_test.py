@@ -84,7 +84,8 @@ def _row(rows, device):
 
 def test_pellet_rows_cover_link_capabilities_estop_position_travel_and_scale():
     rows = inventory.pellet_rows(
-        _hardware(), can_state={"state": "ready", "error": ""}, motor_scale=1.0123)
+        _hardware(), can_state={"state": "ready", "error": ""},
+        stage_scale=("stage scale", "X 1.0000 · Y 1.0000 · Z 1.0000", "calibration motor_scale"))
     assert _row(rows, "CAN link") == ("CAN link", "no error", "ready")
     assert _row(rows, "capabilities") == ("capabilities", "stepper_motion_safety", "wire schema 3")
     assert _row(rows, "qualification") == ("qualification", "k2", "qualified")
@@ -92,7 +93,7 @@ def test_pellet_rows_cover_link_capabilities_estop_position_travel_and_scale():
     assert _row(rows, "ESTOP") == ("ESTOP", "not active", "clear")
     assert _row(rows, "position") == ("position", "X 1.00 · Y 2.50 · Z — mm", "live")
     assert _row(rows, "travel")[1] == "X 0..30 · Y -∞..25 mm"
-    assert _row(rows, "stage scale")[1].startswith("1.0123")
+    assert _row(rows, "stage scale")[2] == "calibration motor_scale"
 
 
 def test_pellet_rows_before_connect_and_with_an_estop():
@@ -106,7 +107,7 @@ def test_pellet_rows_before_connect_and_with_an_estop():
     assert _row(rows, "ESTOP") == ("ESTOP", "operator STOP", "ACTIVE · home to clear")
     assert _row(rows, "position")[2] == "stale"
     assert _row(rows, "travel") == ("travel", "not configured", "not connected")
-    assert _row(rows, "stage scale") == ("stage scale", "not calibrated", "none")
+    assert _row(rows, "stage scale") == ("stage scale", "no active calibration", "none")
 
 
 def _boot_chain(**values):
@@ -141,9 +142,11 @@ def test_boot_chain_none_or_missing_is_not_reported():
 
 
 @pytest.mark.parametrize("values, expected", [
-    (dict(pellet_ready=True, pellet_version="2.4.0"), ("ready", "connect HOME acknowledged", "ready")),
-    (dict(pellet_ready=False, pellet_version="2.4.0"), ("ready", "connecting / homing", "not ready")),
-    (dict(pellet_ready=False, pellet_version=""), ("ready", "not connected", "not ready")),
+    (dict(pellet_ready=True, connected=True), ("ready", "motion allowed", "ready")),
+    # Connected while the firmware has not answered yet (pellet_version still ""): not "not connected".
+    (dict(pellet_ready=False, connected=True, pellet_version=""),
+     ("ready", "connecting, homing or reloading", "not ready")),
+    (dict(pellet_ready=False, connected=False), ("ready", "not connected", "not ready")),
 ])
 def test_pellet_ready_row(values, expected):
     assert _row(inventory.pellet_rows(SimpleNamespace(**values)), "ready") == expected
@@ -176,14 +179,15 @@ def test_calibration_rows_name_the_calibration_cameras_and_stale_dcs():
     assert ("  camera2", "SN 24152533", "not calibrated: board unseen") in rows
     assert ("camera3", "2D only", "not in the active calibration") in rows
     assert ("DCS", "coordinate system", "stale") in rows
-    assert inventory.active_motor_scale(app_model) == pytest.approx(0.998)
+    assert inventory.stage_scale_row(app_model) == (
+        "stage scale", "X 0.9980 · Y 0.9980 · Z 0.9980", "calibration motor_scale")
 
 
 def test_calibration_rows_with_none_active():
     rows, state = inventory.calibration_rows(SimpleNamespace())
     assert state == "idle"
     assert rows[0] == ("calibration", "none active", "no 3D")
-    assert inventory.active_motor_scale(SimpleNamespace()) is None
+    assert inventory.stage_scale_row(SimpleNamespace()) == ("stage scale", "no active calibration", "none")
 
 
 def test_pose_rows_and_history_rows():
@@ -197,3 +201,33 @@ def test_pose_rows_and_history_rows():
     rows = inventory.history_rows(log.events(), limit=2)
     assert [row[1] for row in rows] == ["dev3", "dev2"]  # newest first
     assert rows[0][2] == "fault: d3"
+
+
+def _scale_model(index, settings=None, folder=None):
+    return SimpleNamespace(active_calibration_index=index, active_calibration_dir=folder,
+                           stage_scale_settings=settings or {})
+
+
+def test_stage_scale_row_names_the_scale_moves_use_and_its_source():
+    index = SimpleNamespace(id="a1", motor_scale=1.01, capture={})
+    assert inventory.stage_scale_row(_scale_model(index))[2] == "calibration motor_scale"
+    per_axis = SimpleNamespace(id="a2", motor_scale=1.01, stage_axis_scale=(1.0, 1.02, 0.99), capture={})
+    assert inventory.stage_scale_row(_scale_model(per_axis)) == (
+        "stage scale", "X 1.0000 · Y 1.0200 · Z 0.9900", "calibration per-axis fit")
+    measured = _scale_model(per_axis, {"stage_axis_scale": [1.001, 1.002, 1.003]})
+    assert inventory.stage_scale_row(measured) == (
+        "stage scale", "X 1.0010 · Y 1.0020 · Z 1.0030", "measured (stage_axis_scale)")
+    legacy = _scale_model(None, folder=SimpleNamespace(name="legacy"))
+    assert inventory.stage_scale_row(legacy) == (
+        "stage scale", "X 1.0000 · Y 1.0000 · Z 1.0000", "legacy calibration (board only)")
+    broken = _scale_model(index, {"stage_axis_scale": "oops"})
+    row = inventory.stage_scale_row(broken)
+    assert row[:2] == ("stage scale", "unusable") and "stage_axis_scale" in row[2]
+
+
+def test_calibration_rows_show_why_dcs_is_stale():
+    model = SimpleNamespace(dcs_state=SimpleNamespace(value="stale"),
+                            dcs_stale_reason="it does not record the stage scale in use")
+    rows, state = inventory.calibration_rows(model)
+    assert state == "warning"
+    assert ("  why", "stale", "it does not record the stage scale in use") in rows
