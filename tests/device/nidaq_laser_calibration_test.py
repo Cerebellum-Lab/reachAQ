@@ -555,6 +555,54 @@ def test_each_point_is_the_level_the_step_settled_to(daq):
     assert ramp.settle_sample_count(100_000.0) == 2
 
 
+def _calibration_output(daq):
+    """The ramp's analog output task, as the fake recorded it."""
+    task, = [task for task in daq.tasks if task.label == "laser_1_calibration_ao"]
+    return task
+
+
+@pytest.mark.parametrize("steps, samples_per_step", [(11, 501), (3, 11)])
+def test_a_ramp_of_an_odd_sample_count_is_padded_for_the_6713(daq, steps, samples_per_step):
+    # The PXI-6713 refuses a timed write whose samples per channel times
+    # channels is odd (-200692): Run Pulse's buffers were padded to even
+    # (4043360b), but the ramp's were not, so 11 steps x 501 samples, which
+    # the panel allows, was refused before any output.
+    ramp = LaserCalibrationRamp(
+        channel_id=LaserChannelId.LASER_1, start_volts=0.0, stop_volts=5.0,
+        steps=steps, samples_per_step=samples_per_step, timeout_seconds=5.0,
+        settle_seconds=20e-6)
+    step_samples = steps * samples_per_step
+    levels = [5.0 * index / (steps - 1) for index in range(steps)]
+
+    def read(task, count):
+        # Every sample the input clocked, the pad's included.
+        assert count == step_samples + 1
+        samples = [level for level in levels for _ in range(samples_per_step)] + [0.0]
+        return [list(samples) for _ in task.channels]
+
+    daq.read_samples = read
+    controller = NidaqLaserController(_rig_lasers())
+
+    points = controller.run_calibration_ramp(ramp)
+
+    assert [point.diode_volts for point in points] == pytest.approx(levels)
+    written, = _calibration_output(daq).writes
+    assert len(written) == step_samples + 1
+    # The pad is the laser's minimum, after the last step: the output ends
+    # off, as a pulse train's does, not on the ramp's top level.
+    assert written[:step_samples] == [level for level in levels for _ in range(samples_per_step)]
+    assert written[-1] == 0.0
+
+
+def test_a_ramp_of_an_even_sample_count_is_written_as_it_is(daq):
+    controller = NidaqLaserController(_rig_lasers())
+
+    controller.run_calibration_ramp(RAMP)
+
+    written, = _calibration_output(daq).writes
+    assert len(written) == RAMP.steps * RAMP.samples_per_step
+
+
 # ---------------------------------------------- round 8: the inputs' referencing
 
 

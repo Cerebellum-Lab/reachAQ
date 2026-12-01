@@ -1,4 +1,5 @@
 import json
+import logging
 import queue
 import threading
 import time
@@ -688,6 +689,54 @@ def test_a_manual_run_pulse_is_told_as_requested_then_completed():
     }
     # Returned: its output is back at the minimum.
     assert json.loads(completed.context_json) == {**context, "last_command_volts": 0.0}
+
+
+def _completed_logs(caplog):
+    return [record for record in caplog.records
+            if record.name == "reachaq.app.model.laser_model"
+            and "Run Pulse completed" in record.getMessage()]
+
+
+def test_a_completed_manual_run_pulse_is_logged_at_info(caplog):
+    # Only the panel's footer said "Pulse complete"; the log had nothing of a
+    # pulse that fired, so a session's log could not show one had run.
+    from reachaq.device import LaserChannelId, LaserPulseTrain
+
+    model = _null_hardware_timed_model()
+    output = model.configuration.get_channel(1).analog_output
+    with caplog.at_level(logging.INFO, logger="reachaq.app.model.laser_model"):
+        model.run_pulse_train(LaserPulseTrain(
+            channel_id=LaserChannelId.LASER_1, amplitude_volts=2.5, duration_ms=1.0,
+            baseline_ms=2.0, post_stim_ms=3.0, pulse_count=4, frequency_hz=50.0),
+            manual_context=MANUAL)
+
+    (record,) = _completed_logs(caplog)
+    assert record.levelno == logging.INFO
+    message = record.getMessage()
+    assert message.startswith(f"Laser 1 ({output}): Run Pulse completed: ")
+    # 2 ms + 3 periods of 20 ms + 1 ms + 3 ms.
+    for part in ("2.5 V", "4 x 1 ms at 50 Hz", "baseline 2 ms", "post-stim 3 ms",
+                 "waveform 66 ms", "internal start", "profile burst rev 3"):
+        assert part in message, part
+    assert " ms from request to end" in message
+
+
+def test_a_manual_run_pulse_that_fails_is_not_logged_as_completed(caplog):
+    from reachaq.device import LaserChannelId, LaserPulseTrain
+
+    model = _null_hardware_timed_model()
+
+    def fail(_pulse_train):
+        raise RuntimeError("driver said no")
+
+    model._controller.run_pulse_train = fail
+    with caplog.at_level(logging.INFO, logger="reachaq.app.model.laser_model"):
+        with pytest.raises(RuntimeError):
+            model.run_pulse_train(LaserPulseTrain(
+                channel_id=LaserChannelId.LASER_1, amplitude_volts=2.5,
+                duration_ms=1.0), manual_context=MANUAL)
+
+    assert _completed_logs(caplog) == []
 
 
 def test_a_manual_pulse_that_fails_is_told_as_failed_with_its_error_class():
