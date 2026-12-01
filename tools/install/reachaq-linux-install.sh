@@ -827,8 +827,12 @@ refresh_installed_user_units() {
             replaced=1
         fi
     done
-    if [ "$replaced" = 1 ] && have_command systemctl; then
-        systemctl --user daemon-reload
+    # A failed reload does not stop the install - the new files are in place -
+    # but systemd keeps running the old definitions until it reloads, so say so.
+    if [ "$replaced" = 1 ] && have_command systemctl \
+            && ! systemctl --user daemon-reload; then
+        warn_step "Reload the SoftMouse units" \
+            "systemctl --user daemon-reload failed; run it from the operator's desktop session"
     fi
     return 0
 }

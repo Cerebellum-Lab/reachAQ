@@ -361,6 +361,41 @@ def test_desktop_launcher_installer_creates_terminal_entry(tmp_path):
     assert f"SYSTEM_CONFIG={config_dir / 'system_configuration.yaml'}" in launcher_config
 
 
+def test_desktop_launcher_installer_stops_at_a_failed_command(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_conda = tmp_path / "conda"
+    fake_conda.write_text("#!/bin/sh\nexit 0\n")
+    fake_conda.chmod(0o755)
+    # A file where an icon directory goes: the launcher and commands install,
+    # then creating that directory fails partway through.
+    blocked = home / ".local/share/icons/hicolor/16x16"
+    blocked.parent.mkdir(parents=True)
+    blocked.write_text("not a directory\n")
+    inherited = {key: value for key, value in os.environ.items()
+                 if not key.startswith("REACHAQ_")}
+    env = {
+        **inherited,
+        "HOME": str(home),
+        "REACHAQ_CONDA_BIN": str(fake_conda),
+        "REACHAQ_INSTALL_REPO": str(REPO_ROOT),
+        "REACHAQ_INSTALL_CONFIG_DIR": str(home / "reachAQ"),
+        "REACHAQ_DESKTOP_DIR": str(home / "Desktop"),
+    }
+
+    completed = subprocess.run(
+        [str(DESKTOP_INSTALL_SCRIPT)], cwd=REPO_ROOT, env=env,
+        capture_output=True, text=True, check=False)
+
+    assert completed.returncode != 0
+    assert "install-reachaq-desktop.sh: stopped at line" in completed.stderr
+    assert "mkdir -p" in completed.stderr
+    assert (home / ".local/bin/reachaq-launcher").exists()
+    # Nothing after the failed command ran.
+    assert not (home / ".config/reachaq/launcher.conf").exists()
+    assert not (home / "Desktop/reachAQ.desktop").exists()
+
+
 def test_softmouse_rfid_python_dependencies_are_packaged():
     project = PROJECT.read_text()
 

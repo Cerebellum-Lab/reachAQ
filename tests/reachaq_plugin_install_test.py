@@ -449,3 +449,18 @@ def test_installer_scripts_parse():
         completed = subprocess.run(["bash", "-n", str(script)],
                                    capture_output=True, text=True, check=False)
         assert completed.returncode == 0, (script.name, completed.stderr)
+
+
+def test_an_unreadable_extra_stops_with_that_reason(tmp_path):
+    # The extra used to be read through `< <(...)`, which dropped the reader's
+    # exit status, so a broken read reported "no requirements were found".
+    conda, envs, env = _fake_conda(tmp_path)
+    _make_env(envs, "reachaq")
+
+    completed = _source_lib(
+        f'install_extra "{tmp_path / "missing.toml"}" torch; echo "status=$?"\n', env, conda)
+
+    assert "status=1" in completed.stdout
+    assert f"Cannot read the torch extra from {tmp_path / 'missing.toml'}" in completed.stderr
+    assert "No torch requirements were found" not in completed.stderr
+    assert "-m pip install" not in Path(env["FAKE_CONDA_LOG"]).read_text()

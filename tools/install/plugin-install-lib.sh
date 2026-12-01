@@ -275,10 +275,15 @@ install_extra() {
     local pyproject=$1
     local extra=$2
     shift 2
-    local requirement packages=()
+    local requirement lines packages=()
+    # Read first, not through `< <(...)`, which would hide a failed read.
+    if ! lines=$(pyproject_extra "$pyproject" "$extra"); then
+        printf 'Cannot read the %s extra from %s; see the error above.\n' "$extra" "$pyproject" >&2
+        return 1
+    fi
     while IFS= read -r requirement; do
         [ -n "$requirement" ] && packages+=("$requirement")
-    done < <(pyproject_extra "$pyproject" "$extra")
+    done <<< "$lines"
     if [ "${#packages[@]}" -eq 0 ]; then
         printf 'No %s requirements were found in %s.\n' "$extra" "$pyproject" >&2
         return 1
@@ -387,8 +392,10 @@ install_tensorflow_gpu_runtime() {
     tensorflow_library_path="$tensorflow_library_path:$nvidia_root/curand/lib:$nvidia_root/cusolver/lib:$nvidia_root/cusparse/lib"
 
     local existing_library_path
+    # A failed read stops here: carrying on would overwrite the operator's own
+    # LD_LIBRARY_PATH entries with nothing.
     existing_library_path=$("$CONDA_BIN" env config vars list -n "$INSTALL_ENV" \
-        | sed -n 's/^LD_LIBRARY_PATH = //p')
+        | sed -n 's/^LD_LIBRARY_PATH = //p') || return
     if [ -n "$existing_library_path" ]; then
         local preserved_library_path=""
         local library_directory
