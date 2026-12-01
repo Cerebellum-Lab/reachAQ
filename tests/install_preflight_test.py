@@ -417,3 +417,16 @@ def test_the_conda_lib_scan_skips_the_plugin_runtime_directory(tmp_path):
     assert sorted(cuda_runtime_check.files_in_lib(prefix)) == [
         "libcudart.so.12", "libpython3.10.so.1.0"]
     assert cuda_runtime_check.files_in_lib(tmp_path / "missing") == []
+
+
+def test_a_missing_download_names_the_exact_files_used(tmp_path):
+    sdk = _run("extract-sdk", "--dir", str(tmp_path), "--dest", str(tmp_path / "out"),
+               "--ubuntu", "22.04", "--arch", "amd64")
+    binding = _run("extract-python", "--dir", str(tmp_path), "--dest", str(tmp_path / "out"),
+                   "--sdk-version", "3.2.0.57", "--python", "cp310", "--machine", "x86_64")
+
+    assert sdk.returncode == 1 and binding.returncode == 1
+    assert "The file used from it: spinnaker-3.2.*-amd64-pkg-22.04.tar.gz" in sdk.stderr
+    assert ("The file used from it: spinnaker_python-3.2.*-cp310-cp310-linux_x86_64.tar.gz "
+            "(or the .whl inside it)") in binding.stderr
+    assert "docs/linux-install/flir-spinnaker.md" in sdk.stderr

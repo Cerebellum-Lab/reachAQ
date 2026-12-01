@@ -51,8 +51,9 @@ Its Spinnaker steps:
 If it stops at one of these steps, the output above the report says what is
 missing. The usual causes:
 
-- no download where it looked: it names the folder searched and what to
-  download;
+- no download where it looked: it names the folder searched, what to
+  download and from where, and the exact file it takes from the download
+  (for example `spinnaker-3.2.*-amd64-pkg-22.04.tar.gz`);
 - an installed SDK that is not on the supported list: remove it with the
   `remove_spinnaker.sh` from that release's own download, then rerun;
 - the licence was declined, or the installer was not run in a terminal, so the
