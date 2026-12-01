@@ -816,8 +816,7 @@ def test_the_stage_scale_settings_never_pass_through_empty(app_model, monkeypatc
 
     path = settings_path(app_model.calibration_library_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("stage_axis_scale: [0.98, 1.0
-")
+    path.write_text("stage_axis_scale: [0.98, 1.0\n")
     app_model.reload_calib(app_model.active_calibration_dir)
     assert SETTINGS_UNREADABLE in app_model.stage_scale_settings
     seen = []
@@ -856,8 +855,7 @@ def test_an_unusable_dcs_file_is_held_off_with_its_reason_instead_of_raising(
 
 def test_an_unusable_dcs_file_keeps_the_animals_dcs_position(app_model, stale, dcs_path, user_pref):
     _valid(app_model, dcs_path)
-    dcs_path.write_text(dcs_path.read_text().replace("version: 2", "version: 2
-stage_scale: [0.2, 0.2, 0.2]"))
+    dcs_path.write_text(dcs_path.read_text().replace("version: 2", "version: 2\nstage_scale: [0.2, 0.2, 0.2]"))
     with mock.patch.object(app_model, "on_error"):
         assert app_model.load_configuration() is True
     animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
@@ -868,9 +866,7 @@ stage_scale: [0.2, 0.2, 0.2]"))
 
 def test_redoing_dcs_clears_an_unusable_file(app_model, stale, dcs_path):
     algo = app_model.behavior.algorithm
-    dcs_path.write_text("used_position: [1, 2, 3]
-stage_scale: null
-")
+    dcs_path.write_text("used_position: [1, 2, 3]\nstage_scale: null\n")
     with mock.patch.object(app_model, "on_error"):
         assert app_model.load_configuration() is True
     assert algo.dcs_load_error
@@ -882,8 +878,7 @@ stage_scale: null
 
 def test_load_config_or_error_gives_the_reason(tmp_path):
     path = tmp_path / "dcs.yaml"
-    path.write_text("stage_scale: [0.2, 0.2, 0.2]
-")
+    path.write_text("stage_scale: [0.2, 0.2, 0.2]\n")
     cfg, reason = DiamondTriangleOffsetConfig.load_config_or_error(path)
     assert cfg is None and "stage_scale" in reason and path.as_posix() in reason
     assert DiamondTriangleOffsetConfig.load_config_or_error(tmp_path / "absent.yaml") == (None, None)
