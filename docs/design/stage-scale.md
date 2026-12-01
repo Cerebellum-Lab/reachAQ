@@ -122,8 +122,10 @@ only conversion outside it, and it moves onto the same per-axis factor.
   in DCS is refused, and Record is blocked naming the trial (or the training-plan phase)
   and the part. Before, these DCS values went to the motor by the identity map: no flips,
   so a y or z lane offset went the wrong way, no DCS reference and no stage scale. An
-  animal position in DCS is kept, not zeroed and saved, and not sent; a manual move does
-  not rewrite it. Calibrate Coordinate System needs a loaded DCS file, so a rig with none
+  animal position in DCS is kept, not zeroed and saved, and not sent; presentation is
+  blocked until X, Y and Z are SET (as while the DCS is held off), and a manual move does
+  not rewrite it. An animal position in motor coordinates is used as it is; it was reset
+  to 0 before. Calibrate Coordinate System needs a loaded DCS file, so a rig with none
   gets one by restoring or copying it.
 - **Reload.** In the acquisition app a reloaded DCS file is held off its consumers until
   `refresh_dcs_state` decides it is usable (`hold_dcs_on_reload`), so a stale file never
@@ -133,11 +135,14 @@ only conversion outside it, and it moves onto the same per-axis factor.
   bounds or null, a bad value, YAML that does not parse or is not a mapping, a file that
   cannot be read, or one that loads but is not fully valid: an old version or a value that
   is not finite) no longer fails the configuration load, and is not taken as no DCS. It is held off like a stale DCS,
-  with the file and the error as the reason (notice, Record blocker, refused DCS moves,
-  refused ordered-protocol trials, also between the reload and its refresh), and animal DCS
+  with the file and the error as the reason (notice, Record blocker while live 3D is on,
+  refused DCS moves, refused ordered-protocol trials in both live-3D states, also between
+  the reload and its refresh), and animal DCS
   positions are kept. Calibrate Coordinate System needs a loaded DCS, so the operator fixes
   the file or restores its backup and reloads the configuration. The pellet-delivery app
-  logs it, takes it as no DCS, and refuses a move whose DCS value has no conversion.
+  logs a file that does not load, takes it as no DCS, and refuses a move whose DCS value
+  has no conversion; it has no staleness check, so it still converts with a file that
+  loads but is not fully valid.
 
 ## Not changed
 

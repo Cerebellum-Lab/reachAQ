@@ -96,12 +96,14 @@ All notable changes to reachAQ are recorded here. The format follows
   training-plan pellet offset or an animal position given in the coordinate system is
   refused, and Record is blocked naming the trial and the part. Before, those values went
   to the motor unconverted (a y or z lane offset the wrong way). An animal position given
-  in the coordinate system is kept and not sent, instead of being reset to 0 and saved.
+  in the coordinate system is kept and not sent (presentation is blocked until X, Y and
+  Z are set), instead of being reset to 0 and saved, and one in motor coordinates is used
+  as it is instead of being reset to 0.
 - A coordinate system file that cannot be used (a `stage_scale` out of bounds or null,
   a bad value, an old version, a value that is not finite) no longer stops the
   configuration from loading, and is not taken as no file: the coordinate system is held
-  off as out of date, with the file and the error in the notice and the Record blocker,
-  until the file is fixed or its backup restored and the configuration reloaded. Animal
+  off as out of date, with the file and the error in the notice and, while live 3D is on,
+  the Record blocker (ordered protocols are blocked either way), until the file is fixed or its backup restored and the configuration reloaded. Animal
   positions given in it are kept. A reloaded coordinate system reaches the stage only
   once it is known to fit the active 3D calibration.
 - The 3D calibration capture defaults to 35 fps at 3000 µs exposure. These are the
