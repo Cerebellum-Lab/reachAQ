@@ -91,9 +91,9 @@ def test_portable_installer_checks_the_platform_before_changing_anything():
     check = source[source.index("check_supported_platform() {"):]
     check = check[:check.index("\n}\n")]
     assert 'python3 "$SCRIPT_DIR/platform_check.py"' in check
-    assert 'if [ "$INSTALL_UNSUPPORTED" = "1" ]; then' in check
     assert "warn_step" in check
-    assert "INSTALL_UNSUPPORTED=${REACHAQ_INSTALL_UNSUPPORTED:-0}" in source
+    # Outside the list is a warning, not a stop: there is no override to set.
+    assert "INSTALL_UNSUPPORTED" not in source
 
 
 def test_portable_installer_ships_no_flir_software():
@@ -361,6 +361,41 @@ def test_desktop_launcher_installer_creates_terminal_entry(tmp_path):
     assert f"SYSTEM_CONFIG={config_dir / 'system_configuration.yaml'}" in launcher_config
 
 
+def test_desktop_launcher_installer_stops_at_a_failed_command(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_conda = tmp_path / "conda"
+    fake_conda.write_text("#!/bin/sh\nexit 0\n")
+    fake_conda.chmod(0o755)
+    # A file where an icon directory goes: the launcher and commands install,
+    # then creating that directory fails partway through.
+    blocked = home / ".local/share/icons/hicolor/16x16"
+    blocked.parent.mkdir(parents=True)
+    blocked.write_text("not a directory\n")
+    inherited = {key: value for key, value in os.environ.items()
+                 if not key.startswith("REACHAQ_")}
+    env = {
+        **inherited,
+        "HOME": str(home),
+        "REACHAQ_CONDA_BIN": str(fake_conda),
+        "REACHAQ_INSTALL_REPO": str(REPO_ROOT),
+        "REACHAQ_INSTALL_CONFIG_DIR": str(home / "reachAQ"),
+        "REACHAQ_DESKTOP_DIR": str(home / "Desktop"),
+    }
+
+    completed = subprocess.run(
+        [str(DESKTOP_INSTALL_SCRIPT)], cwd=REPO_ROOT, env=env,
+        capture_output=True, text=True, check=False)
+
+    assert completed.returncode != 0
+    assert "install-reachaq-desktop.sh: stopped at line" in completed.stderr
+    assert "mkdir -p" in completed.stderr
+    assert (home / ".local/bin/reachaq-launcher").exists()
+    # Nothing after the failed command ran.
+    assert not (home / ".config/reachaq/launcher.conf").exists()
+    assert not (home / "Desktop/reachAQ.desktop").exists()
+
+
 def test_softmouse_rfid_python_dependencies_are_packaged():
     project = PROJECT.read_text()
 
@@ -397,3 +432,12 @@ def test_documented_conda_application_launches_stream_terminal_output():
         "Long-running conda launches must use --no-capture-output for live terminal logs:\n"
         + "\n".join(missing_live_output)
     )
+
+
+def test_installers_keep_the_user_site_out_of_the_environment():
+    # pip in the conda environment otherwise sees ~/.local and uninstalls the
+    # operator's own --user packages when it replaces them.
+    for script in (INSTALL_SCRIPT, REPO_ROOT / "tools" / "install" / "reachaq-plugin-install.sh"):
+        source = script.read_text()
+        assert "\nexport PYTHONNOUSERSITE=1\n" in source, script.name
+        assert source.index("export PYTHONNOUSERSITE=1") < source.index("conda_run"), script.name

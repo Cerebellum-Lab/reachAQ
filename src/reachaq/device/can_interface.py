@@ -69,6 +69,7 @@ from .device_interface import (
     Version,
     BoardTimeSync,
     BoardCapabilities,
+    PelletBootChainReport,
     SyncClapObservation,
     SyncBarcodeReport,
     DigitalPulseStatus,
@@ -1739,6 +1740,23 @@ class CanInterface(DeviceInterface):
             return False
         return request(self.pellet_address) == 0
 
+    def request_boot_chain(self) -> bool:
+        """Ask the pellet board for its BOOT_CHAIN report (pellet 2.4.0; moves nothing).
+
+        Firmware without the subcommand, or a board without the stage-0 layout, NACKs it
+        and no report comes. False when this transport cannot send it (only the SocketCAN
+        backend knows the subcommand).
+
+        Sent with a uuid of its own, never 0, which the STOP acknowledgement uses. The 2.4.0
+        firmware answers a bootloader command only with a BOOTLOADER_RESPONSE (the report,
+        or a NACK), never with an ACKNOWLEDGE (bootloader.c returns SEND_NO_ACKNOWLEDGEMENT),
+        so nothing it sends back can be taken for a command's or a STOP's acknowledgement.
+        """
+        boot_chain = getattr(self._bootloader_cmd_cls.SubCommand, "BOOT_CHAIN", None)
+        if boot_chain is None or self.pellet_address is None:
+            return False
+        return self._jc.BootloaderCommand(self.pellet_address, boot_chain, uuid=CanInterface.next_uuid()) == 0
+
     def request_clock_sync(self) -> bool:
         request = getattr(self._jc, "TimeSync", None)
         if request is None or self.pellet_address is None:
@@ -1979,7 +1997,7 @@ class CanInterface(DeviceInterface):
             error=int(status.error),
         )
 
-    def _translate_bootloader(self, message) -> Optional[Version]:
+    def _translate_bootloader(self, message) -> Optional[Union[Version, PelletBootChainReport]]:
         """
         Translate bootloader response messages.
 
@@ -1987,9 +2005,9 @@ class CanInterface(DeviceInterface):
             message: JerryCANMsg with bootloader response data
 
         Returns:
-            Version object if the bootloader response is a version request, None otherwise.
-            BOOT_CHAIN (pellet 2.4.0) is logged; a subcommand this host does not know is
-            logged and dropped, never fatal.
+            Version object if the bootloader response is a version request, a
+            PelletBootChainReport for BOOT_CHAIN (pellet 2.4.0), None otherwise.
+            A subcommand this host does not know is logged and dropped, never fatal.
         """
         response_type = message.bootloader_response.type
         boot_chain = getattr(self._bootloader_cmd_cls.SubCommand, "BOOT_CHAIN", None)
@@ -1999,7 +2017,13 @@ class CanInterface(DeviceInterface):
                 "pellet boot chain: flags=%#04x desc_sequence=%s mcuboot_sha256_prefix=%s running_build_num=%s",
                 int(chain.flags), int(chain.desc_sequence), bytes(chain.mcuboot_sha256_prefix).hex(),
                 int(chain.running_build_num))
-            return None
+            return PelletBootChainReport(
+                target=_addr2tgt(message.dst_id),
+                flags=int(chain.flags),
+                desc_sequence=int(chain.desc_sequence),
+                mcuboot_sha256_prefix=bytes(chain.mcuboot_sha256_prefix),
+                running_build_num=int(chain.running_build_num),
+            )
         if isinstance(response_type, int) and not isinstance(response_type, self._bootloader_cmd_cls.SubCommand):
             logger.info("Ignoring a bootloader response with unknown subcommand %s", response_type)
             return None

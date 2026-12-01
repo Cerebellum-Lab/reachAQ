@@ -7,6 +7,10 @@ pose training, laser process isolation, simulation mode, config hygiene, rig de-
 pluggable animal metadata sources and the NI delivery calibration (config version 59).
 Do it between studies, with Ben at the rig or on call.
 
+The steps below are the v3.1.0 deploy as it was run, with the v3 paths of the time
+(`~/Autotrainer`, `~/.config/Colorado/Auto Trainer.conf`). Since v4.0.0 they are
+`~/reachAQ` and `~/.config/reachAQ/reachAQ.conf`; see the addendum.
+
 Run every command as the operator `christielab10`, from `~/Documents/reachAQ`. Steps 1
 to 8 need reachAQ closed. Every step lists how to check it and how to undo it. To roll
 back the whole deploy, see [Rolling back](#rolling-back).
@@ -57,9 +61,26 @@ on were not part of it. Its report is kept outside the repository.
    flock /tmp/reachaq-rig-exclusive.lock bash
    ```
 
+   That shell only works over an interactive `ssh -t`. When each step is its own
+   non-interactive `ssh christielab10 '...'` call, the lock ends with each call. Either
+   wrap every call (`ssh christielab10 'flock /tmp/reachaq-rig-exclusive.lock bash -c "..."'`),
+   or hold it in the background for the whole window and do not wrap the steps, since
+   a wrapped step would then wait on your own holder:
+
+   ```bash
+   ssh christielab10 'nohup flock /tmp/reachaq-rig-exclusive.lock sleep 14400 >/dev/null 2>&1 & echo $!'
+   ```
+
+   The printed PID is the `flock`. Its `sleep` child inherits the lock, so to release
+   it, find the child (`pgrep -P <pid>`) and kill both PIDs. Never kill by pattern.
+
 4. Have the release ready: `feature-dev` merged into `develop` with an annotated tag,
    and `origin/devel` fast-forwarded to it. This is the same path as v3.0.1. Pushing and
-   tagging are Ben's call.
+   tagging are Ben's call. Make it a merge commit
+   (`git switch develop && git merge --no-ff feature-dev`), not a fast-forward: at
+   v3.1.0 `devel` was not an ancestor of `feature-dev`, so a fast-forward was
+   impossible. `devel` then fast-forwards to that merge; check with
+   `git merge-base --is-ancestor origin/devel develop` before pushing.
 
 **Check:** the `ps` list is empty and the `flock` shell has returned a prompt.
 
@@ -350,7 +371,9 @@ These steps are not part of the deploy window. Do them only after Ben's live che
 ## Rolling back
 
 Roll back everything together. The old code cannot read the version 59 config or the
-schema-2 registry.
+schema-2 registry. This section is for the v3.1.0 deploy as it was. To roll back a
+later build (v3.2.0 and up has the calibration library, v4 the rename), see
+[Rolling back past the calibration library](#rolling-back-past-the-calibration-library-to-v31x-or-devel-before-v320).
 
 ```bash
 # reachAQ closed; B is the step-1 backup directory
@@ -383,9 +406,16 @@ systemctl --user daemon-reload
 
 ## Clean-up after a successful deploy
 
-After the new build has run a study:
+After the new build has run a study. Since v4.0.0 `~/Autotrainer` is `~/reachAQ`, and
+the preferences moved to `~/.config/reachAQ/reachAQ.conf` (the old
+`~/.config/Colorado` files were copied, not moved, and stay where they were), so the
+paths below are the current ones:
 - `conda env remove -n reachaq-v301-<date>`;
 - `~/deploy-backups/<date>-phase1`;
+- `~/reachAQ/system_configuration.yaml.bak-before-v59` (step 6; it was
+  `~/Autotrainer/...` when written);
+- `~/.config/Colorado/Auto Trainer.conf.bak-before-phase1` (step 7) and
+  `~/.config/Colorado/Auto Trainer.conf.bad-setup-20261119` (the failed first step 8);
 - the rig scratch left by the Phase 1 sessions, which is Ben's call:
   - `~/pose-training-1p7` and `~/pt-scratch` (keep the model
     `~/pt-scratch/models/christie/20261118-161624` until it has been reviewed);
@@ -433,8 +463,8 @@ are already in place, hence `REACHAQ_INSTALL_SYSTEM=0`):
    `reachaq-softmouse-publisher.service.bak`; its drop-in stays). It must end with no
    FAIL; it is safe to rerun.
    It stops at the first failed step and names it. Besides the steps above it now
-   checks the platform list (Ubuntu 22.04, driver 570.26+; `REACHAQ_INSTALL_UNSUPPORTED=1`
-   overrides), that the installed Spinnaker SDK and binding are 3.2, and that the
+   checks the platform list (Ubuntu 22.04, driver 570.26+; a host outside it is a WARN,
+   not a stop), that the installed Spinnaker SDK and binding are 3.2, and that the
    environment carries one CUDA runtime per engine. A stop after the migration leaves
    `~/reachAQ` in place with the `auto-trainer*` distributions possibly still installed;
    fix the cause and rerun, and the migration then reports nothing to migrate.
@@ -469,3 +499,44 @@ With reachAQ closed and the publisher stopped (step 2):
    ```
 5. If anything is off, the step-3 tarball holds the pre-deploy settings. Return to
    `devel` (`git switch devel`) before deploying v4 again.
+
+### Rolling back past the calibration library (to v3.1.x or `devel` before v3.2.0)
+
+The calibration library and format-3 calibrations came in v3.2.0. Every build before it
+(v3.1.3 and older, including the `devel` this runbook started from) reads no
+`calibrations/` entry at all, at format 2 or 3. It loads only the legacy folder
+`4mm_6r_8c_4x` in the configuration folder and that folder's `camera_offsets.pkl`.
+Format 2 existed only during development and never on a rig, so there is no format-2
+calibration to keep active: what keeps an older build usable is the legacy folder.
+The full reference is "Deploying and rolling back" in
+[stereo-calibration.md](../acquisition/stereo-calibration.md#deploying-and-rolling-back).
+
+**Before a deploy that brings the library** (christielab10 is past it; this is for
+other rigs):
+
+1. Leave `<configuration folder>/4mm_6r_8c_4x` as it is. v3.2.0 and later never write
+   it, and the step-1 tarball includes it.
+2. Back up `<configuration folder>/diamond_triangle_offset.yaml`. A DCS redone on the
+   new build records the calibration id, which an older build cannot load.
+
+**Rolling back from v4 to v3.1.x, in order** (reachAQ closed, publisher stopped):
+
+1. If the system configuration is at version 60, restore the version-59 backup
+   (`system_configuration.yaml.bak-before-v60`). v3.1.x reads version 59 and refuses 60.
+2. Undo the rename exactly as in steps 1 and 2 of the rollback to v3.2.3:
+   `reachaq-migrate-settings --reverse` while v4 is still installed, then uninstall
+   `reachaq`, `reachaq-pose-deeplabcut` and `reachaq-pose-yolo`.
+3. If `~/Autotrainer/diamond_triangle_offset.yaml` contains a `calibration_id:` or
+   `frame:` line, put back the pre-deploy copy or remove the file. Otherwise v3.1.x
+   fails to load its configuration.
+4. `git checkout v3.1.3`, then `REACHAQ_INSTALL_SYSTEM=0 ./tools/install/reachaq-linux-install.sh`,
+   and put the v3 SoftMouse unit back as in step 4 above.
+5. Start the app. It runs on the last legacy calibration made before the library
+   deploy. On christielab10 that is stale: the cameras have moved since (2026-11-30).
+   Keep live 3D off and record 2D only, or make a new calibration with the old build
+   and redo Calibrate Coordinate System, before any session that needs 3D.
+6. Sessions recorded on v3.2.0 and later validate only with v3.2.0 or later.
+
+Rolling forward again imports the calibrations the old build made, without making
+them active; set one active in the calibration library if wanted, then redo Calibrate
+Coordinate System.

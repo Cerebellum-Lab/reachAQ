@@ -165,6 +165,61 @@ class BoardCapabilities(Source):
     boot_id: int = 0
 
 
+#: jerrycan_cmd_bootloader_boot_chain_t.flags (pellet 2.4.0, reachAQ-hardware jerrycan_types.h)
+BOOT_CHAIN_STAGE0 = 1 << 0  # page 0 holds a reachAQ stage 0
+BOOT_CHAIN_MCUBOOT_VALID = 1 << 1  # stage 0 would start the MCUboot its descriptor describes
+BOOT_CHAIN_HEADER_OK = 1 << 2  # the running (slot 0) image header was read
+BOOT_CHAIN_READ_ERROR = 1 << 7  # a boot-region read failed: the other flags are incomplete
+
+
+@dataclass
+class PelletBootChainReport(Source):
+    """A BOOT_CHAIN bootloader response as received (pellet 2.4.0 boards with the stage-0 layout)."""
+    flags: int = 0
+    desc_sequence: int = 0
+    mcuboot_sha256_prefix: bytes = bytes(4)
+    running_build_num: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class PelletBootChain:
+    """The pellet board's boot chain, decoded from its BOOT_CHAIN report.
+
+    The board reports no MCUboot version or signing-key id: the MCUboot image is identified
+    by the first 4 bytes of its SHA-256 (from the boot descriptor) and the descriptor's
+    sequence number. A value the board marks as not read is None.
+    """
+    stage0_present: bool
+    mcuboot_valid: bool
+    #: Boot-descriptor sequence; None unless mcuboot_valid.
+    descriptor_sequence: Optional[int]
+    #: First 4 bytes of the MCUboot image's SHA-256, 8 lowercase hex digits; None unless mcuboot_valid.
+    mcuboot_sha256_prefix: Optional[str]
+    #: Build number of the running image's header (2.4.0+1 is the migration image, +0 the
+    #: release); None unless the header was read.
+    running_build_number: Optional[int]
+    #: A boot-region read failed on the board, so the other fields may be incomplete.
+    read_error: bool
+    #: The raw flags byte.
+    flags: int
+
+    @classmethod
+    def from_report(cls, report: "PelletBootChainReport") -> "PelletBootChain":
+        flags = int(report.flags)
+        valid = bool(flags & BOOT_CHAIN_MCUBOOT_VALID)
+        return cls(
+            stage0_present=bool(flags & BOOT_CHAIN_STAGE0),
+            mcuboot_valid=valid,
+            descriptor_sequence=int(report.desc_sequence) if valid else None,
+            mcuboot_sha256_prefix=bytes(report.mcuboot_sha256_prefix).hex() if valid else None,
+            running_build_number=(
+                int(report.running_build_num) if flags & BOOT_CHAIN_HEADER_OK else None
+            ),
+            read_error=bool(flags & BOOT_CHAIN_READ_ERROR),
+            flags=flags,
+        )
+
+
 #: Capability bit 9 (pellet 2.4.0): STEPPER_STOP, STEPPER_FAULT, the per-move watchdog, the
 #: limit-fault rules and STEPPER_STATUS bits NEEDS_HOME / HOMED_SINCE_BOOT. The same bit is
 #: "stepper_motion_safety" in firmware_compatibility.CAPABILITY_BITS.

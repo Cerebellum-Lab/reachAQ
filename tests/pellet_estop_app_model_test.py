@@ -87,6 +87,7 @@ def _stopped_app(app_model):
     board = _StoppedBoard(hardware)
     hardware._can_device = board
     hardware._device_conn = board
+    hardware._set_pellet_ready(True)  # as after a connect
     hardware.estop("MOVE_Z was not acknowledged within 3 s")
     return hardware, board
 
@@ -173,6 +174,9 @@ def test_closing_the_window_stops_a_moving_stage_before_the_capture_stop(monkeyp
         _timer_calibrate_diamond_triangle=SimpleNamespace(cancel=lambda: None),
         _finish_close=lambda: None,
     )
+    window._execute_close = lambda: MainWindow._execute_close(window)
+    # The GUI-thread hand-off itself is close_thread_widgets_test's.
+    window._start_capture_stop_on_gui_thread = lambda: window._on_capture_start_stop(False)
 
     MainWindow.close(window)
 
@@ -187,6 +191,7 @@ def test_the_session_end_home_after_an_operator_stop_does_not_release_it(app_mod
     hardware = app_model.hardware
     board = _StoppedBoard(hardware)
     hardware._can_device = hardware._device_conn = board
+    hardware._set_pellet_ready(True)  # as after a connect
     hardware.estop(OPERATOR_STOP_REASON)
     try:
         with mock.patch.object(type(hardware), "connected", new_callable=mock.PropertyMock,
@@ -211,6 +216,7 @@ def test_the_session_end_home_after_an_operator_stop_and_a_failure_stop_does_not
     hardware = app_model.hardware
     board = _StoppedBoard(hardware)
     hardware._can_device = hardware._device_conn = board
+    hardware._set_pellet_ready(True)  # as after a connect
     hardware.estop(OPERATOR_STOP_REASON)
     hardware.estop("calibration waypoint 3 was not reached within 0.88 s")
     try:

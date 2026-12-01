@@ -1499,7 +1499,7 @@ class NidaqLaserController:
             raise NotImplementedError("PMT shutter delays for calibration ramps are not implemented yet")
         sample_rate_hz = self._require_sample_rate()
         settle_samples = ramp.settle_sample_count(sample_rate_hz)
-        waveform = self._build_calibration_ramp_waveform(ramp)
+        waveform = self._build_calibration_ramp_waveform(ramp, channel)
         timeout_seconds = ramp.timeout_seconds
         if timeout_seconds is None:
             timeout_seconds = len(waveform) / sample_rate_hz + 5.0
@@ -2547,7 +2547,9 @@ class NidaqLaserController:
         pulse_samples = min(total_samples - 1, max(1, _samples_from_ms(pulse_ms, sample_rate_hz)))
         return [True] * pulse_samples + [False] * (total_samples - pulse_samples)
 
-    def _build_calibration_ramp_waveform(self, ramp: LaserCalibrationRamp) -> List[float]:
+    def _build_calibration_ramp_waveform(
+        self, ramp: LaserCalibrationRamp, channel: LaserChannelConfiguration,
+    ) -> List[float]:
         waveform = []
         for index in range(ramp.steps):
             fraction = index / (ramp.steps - 1)
@@ -2555,6 +2557,15 @@ class NidaqLaserController:
             waveform.extend([command_volts] * ramp.samples_per_step)
         if not waveform:
             raise ValueError("laser calibration ramp waveform is empty")
+        if len(waveform) % 2:
+            # The 6713 refuses a timed write whose samples per channel times
+            # channels is odd (-200692), as for a pulse train
+            # (_pulse_train_samples); the ramp's one channel made 11 steps x
+            # 501 samples, which the panel allows, a refused ramp. One sample
+            # at the minimum after the last step: the points read only the
+            # steps' samples (_build_calibration_points), and the output ends
+            # off rather than on the ramp's last level.
+            waveform.append(channel.minimum_command_volts)
         return waveform
 
     def _build_calibration_points(

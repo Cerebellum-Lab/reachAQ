@@ -95,7 +95,7 @@ _STATIC_RATIO = 2.0
 # allows for the threshold catching the slow end of a move a frame or two apart.
 _MAX_START_OFFSET_FRAMES = 3
 # The same rule for segments from the logged dwells, in seconds between the cameras' frame
-# times at a dwell's start: three frames at the capture's 40 fps. Each camera's dwell starts
+# times at a dwell's start: three frames at the old 40 fps default (2.6 at today's 35 fps). Each camera's dwell starts
 # at its first frame after the logged arrival, so two cameras' starts differ by less than the
 # slower camera's frame period. That is within 75 ms for any camera faster than about 13 fps.
 _MAX_START_OFFSET_S = 0.075

@@ -43,6 +43,7 @@ from reachaq.app.model.trial_protocol_schedule import (
 )
 from reachaq.app.view.protocol_check_dialog import ProtocolCheckDialog
 from reachaq.app.view.protocol_set_sidebar import ProtocolSetSidebar
+from reachaq.app.model.operator_alerts import operator_text
 
 
 class _EnumDelegate(QStyledItemDelegate):
@@ -1040,7 +1041,7 @@ class ProtocolContent(ContentWidget):
         try:
             action(*args, **kwargs)
         except (FileExistsError, KeyError, RuntimeError, TypeError, ValueError) as error:
-            QMessageBox.warning(self, "Protocol action failed", str(error))
+            QMessageBox.warning(self, "Protocol action failed", operator_text(error))
 
     @invoke_method
     def _on_app_model_property_changed(self, name, value, _previous):

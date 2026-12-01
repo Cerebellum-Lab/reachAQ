@@ -191,8 +191,8 @@ def test_pending_command_and_connection_share_one_availability_rule(
     hardware = app_model.hardware
     content = HardwareControlContent(app_model)
     try:
-        content._capture_active = True
         hardware._pellet_version = "test"
+        hardware._device_initialization_complete = True
         hardware._firmware_compatibility = hardware._firmware_policy.evaluate("2.0.0")
         hardware._pending_tokens.clear()
 
@@ -211,19 +211,21 @@ def test_pending_command_and_connection_share_one_availability_rule(
     finally:
         hardware._pending_tokens.clear()
         hardware._pellet_version = ""
+        hardware._device_initialization_complete = False
         content.deleteLater()
         qapp.processEvents()
 
 
 def _connected(content, hardware):
-    content._capture_active = True
     hardware._pellet_version = "test"
+    hardware._device_initialization_complete = True
     hardware._firmware_compatibility = hardware._firmware_policy.evaluate("2.0.0")
 
 
 def _released(content, hardware, qapp):
     hardware._pending_tokens.clear()
     hardware._pellet_version = ""
+    hardware._device_initialization_complete = False
     hardware._estop_record = None
     content.deleteLater()
     qapp.processEvents()
@@ -240,9 +242,34 @@ def test_stop_stays_enabled_while_a_command_is_running(qapp, app_model):
         assert not content._x_set_button.isEnabled()
         assert content._stop_button.isEnabled()
         assert content._stop_button not in content._commands_widgets
+    finally:
+        _released(content, hardware, qapp)
 
-        content._capture_active = False  # outside a capture as well
+
+@pytest.mark.parametrize("status", ["idle", "running"])
+def test_manual_pellet_commands_follow_the_connection_in_idle_and_running(qapp, app_model, status):
+    """Idle is no longer a reason to refuse jog, Set and Home: the board stays connected
+    across a System Mode Stop. The ESTOP, travel and needs-home gates are the hardware
+    model's and do not depend on the mode."""
+    from reachaq.app.model.app_model_status import AppModelStatus
+
+    hardware = app_model.hardware
+    content = HardwareControlContent(app_model)
+    try:
+        _connected(content, hardware)
+        content._on_app_model_property_changed(
+            app_model.Props.STATUS, AppModelStatus(status), AppModelStatus.IDLE)
+        content.set_is_capture_active(status != "idle")
+        qapp.processEvents()
+
+        assert content.isEnabled()
+        assert content._stop_button.isEnabled()
+        assert content._x_set_button.isEnabled()
+        assert _home_button(content).isEnabled()
+
+        hardware._firmware_compatibility = hardware._firmware_policy.evaluate("1.2.5")
         content._refresh_enabled_state()
+        assert not content._x_set_button.isEnabled()  # an incompatible firmware still refuses
         assert content._stop_button.isEnabled()
     finally:
         _released(content, hardware, qapp)
@@ -288,5 +315,29 @@ def test_home_after_a_stop_releases_the_latch_through_the_hardware_model(qapp, a
         QTest.mouseClick(_home_button(content), Qt.MouseButton.LeftButton)
 
         assert calls == ["move_home", "home_after_estop"]
+    finally:
+        _released(content, hardware, qapp)
+
+
+def test_manual_commands_wait_until_the_connect_has_configured_and_homed(qapp, app_model):
+    """The version and compatibility are known before the connect writes the motion
+    configuration and homes: the panel shows the board, STOP works, but no command can
+    be clicked until pellet_ready, and the panel follows that property."""
+    hardware = app_model.hardware
+    content = HardwareControlContent(app_model)
+    try:
+        _connected(content, hardware)
+        hardware._device_initialization_complete = False  # connecting: configuring and homing
+        content._refresh_enabled_state()
+
+        assert content.isEnabled()
+        assert content._stop_button.isEnabled()
+        assert not content._x_set_button.isEnabled()
+        assert not _home_button(content).isEnabled()
+
+        hardware._set_pellet_ready(True)  # the connect HOME was acknowledged: published,
+        qapp.processEvents()               # and the panel's subscription re-enables it
+        assert content._x_set_button.isEnabled()
+        assert _home_button(content).isEnabled()
     finally:
         _released(content, hardware, qapp)

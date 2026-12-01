@@ -53,25 +53,66 @@ def _fake_script_dir(tmp_path, **exit_codes):
     return script_dir
 
 
-@pytest.mark.parametrize("code,override,expected,warned", [
-    (0, "0", 0, False),
-    (1, "0", 1, False),
-    (1, "1", 0, True),
-    (2, "1", 2, False),   # a broken check is never overridden
-    (3, "1", 3, False),
+@pytest.mark.parametrize("code,expected,warned", [
+    (0, 0, False),
+    (1, 0, True),    # outside the list: a warning, and the install goes on
+    (2, 2, False),   # a broken check always stops
+    (3, 3, False),
 ])
-def test_platform_check_result_maps_to_the_step(tmp_path, code, override, expected, warned):
+def test_platform_check_result_maps_to_the_step(tmp_path, code, expected, warned):
     conda, envs, env = _fake_conda(tmp_path)
-    script_dir = _fake_script_dir(tmp_path, platform_check=code)
+    script_dir = tmp_path / "script_dir"
+    script_dir.mkdir()
+    finding = "print('unsupported: operating system Ubuntu 24.04 LTS')\n" if code == 1 else ""
+    (script_dir / "platform_check.py").write_text(f"import sys\n{finding}sys.exit({code})\n")
 
     completed = _run(
-        f'SCRIPT_DIR="{script_dir}"; INSTALL_UNSUPPORTED={override}\n'
+        f'SCRIPT_DIR="{script_dir}"\n'
         'check_supported_platform; echo "status=$? warns=$WARN_COUNT"\n',
         env, functions=("check_supported_platform",))
 
     assert f"status={expected} warns={1 if warned else 0}" in completed.stdout, completed.stderr
-    if expected == 1:
-        assert "REACHAQ_INSTALL_UNSUPPORTED=1" in completed.stderr
+    if warned:
+        assert "Installing anyway, untested" in completed.stderr
+
+
+def test_exit_1_without_a_finding_is_a_broken_check(tmp_path):
+    # Python exits 1 on an uncaught error too, such as a host python3 too old
+    # to import the check; that must stop, not pass as an unsupported host.
+    conda, envs, env = _fake_conda(tmp_path)
+    script_dir = tmp_path / "script_dir"
+    script_dir.mkdir()
+    (script_dir / "platform_check.py").write_text(
+        "import sys\nprint('Traceback: SyntaxError', file=sys.stderr)\nsys.exit(1)\n")
+
+    completed = _run(
+        f'SCRIPT_DIR="{script_dir}"\n'
+        'check_supported_platform; echo "status=$? warns=$WARN_COUNT"\n',
+        env, functions=("check_supported_platform",))
+
+    assert "status=2 warns=0" in completed.stdout, completed.stderr
+    assert "failed without reporting a result" in completed.stderr
+
+
+def test_the_platform_warning_names_what_is_outside_the_list(tmp_path):
+    conda, envs, env = _fake_conda(tmp_path)
+    script_dir = tmp_path / "script_dir"
+    script_dir.mkdir()
+    (script_dir / "platform_check.py").write_text(
+        "import sys\n"
+        "print('ok: architecture x86_64')\n"
+        "print('unsupported: operating system Ubuntu 24.04 LTS; supported: Ubuntu 22.04 LTS')\n"
+        "print('unsupported: no NVIDIA driver')\n"
+        "sys.exit(1)\n")
+
+    completed = _run(
+        f'SCRIPT_DIR="{script_dir}"\n'
+        'check_supported_platform; print_report\n',
+        env, functions=("check_supported_platform",))
+
+    assert ("WARN  Test | Host is outside the supported platform list (operating system "
+            "Ubuntu 24.04 LTS; supported: Ubuntu 22.04 LTS | no NVIDIA driver)") in completed.stdout
+    assert "completed with warnings" in completed.stdout
 
 
 def _fake_dpkg(tmp_path, env, status_line):
@@ -202,3 +243,40 @@ def test_the_installer_refuses_to_run_under_sudo():
 
     assert guard < source.index('begin_category "Preflight"')
     assert "Do not run reachaq-linux-install.sh with sudo" in source
+
+
+def _fake_process(root, pid, cmdline, maps=""):
+    process = root / str(pid)
+    process.mkdir(parents=True)
+    (process / "cmdline").write_bytes(b"\0".join(part.encode() for part in cmdline) + b"\0")
+    (process / "maps").write_text(maps)
+
+
+def test_camera_users_are_spinnaker_holders_and_running_apps(tmp_path):
+    conda, envs, env = _fake_conda(tmp_path)
+    proc = tmp_path / "proc"
+    _fake_process(proc, 101, ["python", "scripts/capture.py"],
+                  "7f00-7f01 r-xp 0 08:05 1 /opt/spinnaker/lib/libSpinnaker.so.3.2.0.57\n")
+    _fake_process(proc, 102, ["python", "-m", "reachaq.app", "-c", "cfg.yaml"])
+    _fake_process(proc, 103, ["/env/bin/python", "/env/bin/reachaq-headless", "-c", "x"])
+    _fake_process(proc, 201, ["bash", "-c", "pytest tests/"],
+                  "7f00-7f01 r-xp 0 08:05 1 /usr/lib/libc.so.6\n")
+    _fake_process(proc, 202, ["python", "-m", "reachaq.app_other"])
+    (proc / "self").mkdir()
+
+    completed = _run(f'camera_users "{proc}"\n', env, functions=("camera_users",))
+
+    pids = sorted(line.split()[0] for line in completed.stdout.splitlines())
+    assert pids == ["101", "102", "103"], completed.stdout + completed.stderr
+
+
+def test_the_camera_check_waits_for_cameras_not_in_use():
+    source = MAIN_SCRIPT.read_text()
+    block = source[source.index('run_step "Install Spinnaker Python binding"'):]
+    block = block[:block.index("\nfi\n")]
+
+    # Checked right before enumerating, and a WARN rather than a stop or a kill.
+    assert block.index("CAMERA_USERS=$(camera_users)") < block.index(
+        'run_step "Verify Spinnaker cameras" verify_spinnaker_binding')
+    assert 'warn_step "Verify Spinnaker cameras"' in block
+    assert "kill" not in source[source.index("camera_users() {"):].split("\n}\n")[0]

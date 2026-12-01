@@ -3,8 +3,9 @@
 # reachAQ Linux host setup.
 #
 # It first checks the host against tools/install/supported-platforms.json
-# (docs/linux-install/supported-platforms.md) and refuses an unsupported one;
-# REACHAQ_INSTALL_UNSUPPORTED=1 installs anyway, with a WARN in the report.
+# (docs/linux-install/supported-platforms.md). A host that is not on the list
+# is installed anyway, untested, with a WARN in the report naming what is
+# outside it; only a check that cannot run stops the install.
 #
 # This script excludes the NI-DAQ/PXI and PEAK CAN drivers, NVIDIA kernel
 # drivers and channel mappings. The single no-argument workflow installs every
@@ -33,6 +34,13 @@
 # report is always printed.
 
 set -o pipefail
+# Python in the conda environment otherwise also sees the operator's user
+# site (~/.local/lib/pythonX.Y/site-packages): pip then counts packages
+# installed there with `pip install --user` as already present, and
+# uninstalls them from ~/.local when it replaces them, breaking whatever else
+# uses them. Seen on a test host: torch's nvidia-*-cu12 wheels were removed
+# from ~/.local. Every `conda run` below inherits this.
+export PYTHONNOUSERSITE=1
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 DEFAULT_REPO=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)
@@ -46,7 +54,6 @@ INSTALL_PYTHON=${REACHAQ_INSTALL_PYTHON:-3.10}
 INSTALL_SYSTEM=${REACHAQ_INSTALL_SYSTEM:-1}
 INSTALL_CONFIG_DIR=${REACHAQ_INSTALL_CONFIG_DIR:-${REACHAQ_CONFIG_DIR:-$HOME/reachAQ}}
 INSTALL_DATA_DIR=${REACHAQ_INSTALL_DATA_DIR:-$HOME/Documents/rawdatalocal}
-INSTALL_UNSUPPORTED=${REACHAQ_INSTALL_UNSUPPORTED:-0}
 INSTALL_SPINNAKER=${REACHAQ_INSTALL_SPINNAKER:-1}
 SPINNAKER_DOWNLOADS=${REACHAQ_SPINNAKER_DOWNLOADS:-$HOME/Downloads}
 INSTALL_OPERATOR=${SUDO_USER:-${USER:-$(id -un)}}
@@ -108,30 +115,36 @@ run_as_root() {
 
 # The list is data (supported-platforms.json), read with the host's python3
 # because nothing else is installed yet. Exit 1 from the check means the host
-# is not on the list; anything else means the check itself broke.
+# is not on the list: a warning, not a stop, because the list records what has
+# been tested rather than what cannot work. Anything else means the check
+# itself broke, and that stops the install.
 check_supported_platform() {
     if ! have_command python3; then
         printf 'python3 is required to check the platform (Ubuntu ships it: apt install python3).\n' >&2
         return 127
     fi
-    python3 "$SCRIPT_DIR/platform_check.py"
-    local result=$?
-    # 1 is "not on the list", the only result the override may accept; 2 or a
-    # crash is a broken check and always stops.
+    local output result outside
+    output=$(python3 "$SCRIPT_DIR/platform_check.py")
+    result=$?
+    [ -n "$output" ] && printf '%s\n' "$output"
     if [ "$result" -ne 1 ]; then
         return "$result"
     fi
-    if [ "$INSTALL_UNSUPPORTED" = "1" ]; then
-        warn_step "Install on an unsupported platform" \
-            "REACHAQ_INSTALL_UNSUPPORTED=1; see the unsupported lines above"
-        return 0
+    outside=$(printf '%s\n' "$output" \
+        | awk 'sub(/^unsupported: /, "") { printf "%s%s", sep, $0; sep = " | " }')
+    # Python also exits 1 on an uncaught error (a host python3 too old to even
+    # import the check, for one). Exit 1 means "outside the list" only when
+    # the check said what is outside it; otherwise the check broke.
+    if [ -z "$outside" ]; then
+        printf 'The platform check failed without reporting a result (exit 1); see its error above.\n' >&2
+        return 2
     fi
+    warn_step "Host is outside the supported platform list" "$outside"
     printf '%s\n' \
-        '' \
         'This host is not on the supported platform list (tools/install/supported-platforms.json,' \
-        'explained in docs/linux-install/supported-platforms.md); nothing has been changed.' \
-        'To install anyway, untested, rerun with REACHAQ_INSTALL_UNSUPPORTED=1.' >&2
-    return 1
+        'explained in docs/linux-install/supported-platforms.md). Installing anyway, untested;' \
+        'a later step may fail because of it (with no NVIDIA driver, the GPU checks will).' >&2
+    return 0
 }
 
 apt_update() {
@@ -679,6 +692,23 @@ install_spinnaker_binding() {
     return "$result"
 }
 
+# camera_users [proc root]: "PID command" for each other process that has the
+# Spinnaker library loaded or is a running reachAQ app. Enumerating cameras
+# under one can disturb its acquisition, so the camera check is not run then.
+# Nothing is stopped; processes this user cannot read are not seen.
+camera_users() {
+    local root=${1:-/proc} dir pid command
+    for dir in "$root"/[0-9]*; do
+        pid=${dir##*/}
+        [ "$pid" = "$$" ] && continue
+        command=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null)
+        if grep -q 'libSpinnaker[^/]*\.so' "$dir/maps" 2>/dev/null \
+                || [[ "$command" =~ -m\ reachaq\.app( |$)|/reachaq-headless( |$) ]]; then
+            printf '%s %s\n' "$pid" "${command:0:120}"
+        fi
+    done
+}
+
 verify_spinnaker_binding() {
     conda_run python - <<'PY'
 import PySpin
@@ -827,8 +857,12 @@ refresh_installed_user_units() {
             replaced=1
         fi
     done
-    if [ "$replaced" = 1 ] && have_command systemctl; then
-        systemctl --user daemon-reload
+    # A failed reload does not stop the install - the new files are in place -
+    # but systemd keeps running the old definitions until it reloads, so say so.
+    if [ "$replaced" = 1 ] && have_command systemctl \
+            && ! systemctl --user daemon-reload; then
+        warn_step "Reload the SoftMouse units" \
+            "systemctl --user daemon-reload failed; run it from the operator's desktop session"
     fi
     return 0
 }
@@ -994,7 +1028,15 @@ if [ "$INSTALL_SPINNAKER" = "0" ]; then
     skip_step "Verify Spinnaker cameras" "$SPINNAKER_SKIPPED"
 else
     run_step "Install Spinnaker Python binding" install_spinnaker_binding
-    run_step "Verify Spinnaker cameras" verify_spinnaker_binding
+    # Checked right before the cameras are enumerated, not at the start.
+    CAMERA_USERS=$(camera_users)
+    if [ -n "$CAMERA_USERS" ]; then
+        printf 'Cameras in use; not enumerating them under:\n%s\n' "$CAMERA_USERS" >&2
+        warn_step "Verify Spinnaker cameras" \
+            "not run: cameras in use by PID $(printf '%s\n' "$CAMERA_USERS" | awk '{print $1}' | paste -sd, -); rerun when they have stopped"
+    else
+        run_step "Verify Spinnaker cameras" verify_spinnaker_binding
+    fi
 fi
 
 begin_category "Portable verification"

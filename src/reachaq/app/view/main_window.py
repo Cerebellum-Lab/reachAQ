@@ -55,7 +55,8 @@ from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingS
 from reachaq.app.model.calibration_install import decide_install, install_calibration, override_record
 from reachaq.app.model.calibration_reminder import (
     MAKE_CALIBRATION_MENU_PATH, calibration_due, due_label_text, reminder_text)
-from reachaq.app.model.dcs_state import DcsState
+from reachaq.app.model.dcs_state import DcsState, stage_scale_of
+from reachaq.app.model.helpers import get_config_location
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
 from reachaq.app.model.nidaq_discovery import discover_nidaq_devices
@@ -221,10 +222,13 @@ class MainWindow(QMainWindow):
         self._previous_intersession_analysis_rsp: Optional[Tuple[ProjectInfo, IntersessionResponse]] = None
 
         # A simulation's calibration is in its home; a rig run passes none, as before.
+        # The file the load below reads: the first project opens the log and
+        # the event file in its output root, not in the default one.
+        startup_config = get_config_location(prefs, config_file)
         if calib_dir is None:
-            app_model = self._app_model = AppModel(prefs)
+            app_model = self._app_model = AppModel(prefs, config_file=startup_config)
         else:
-            app_model = self._app_model = AppModel(prefs, calib_dir=calib_dir)
+            app_model = self._app_model = AppModel(prefs, config_file=startup_config, calib_dir=calib_dir)
         self._notes_save_timer = QTimer(self)
         self._notes_save_timer.setSingleShot(True)
         self._notes_save_timer.setInterval(500)
@@ -735,6 +739,16 @@ class MainWindow(QMainWindow):
             logger.error("%s", refusal)
             QMessageBox.warning(self, "Calibrate Coordinate System", refusal)
             return
+        # The scale is decided here, before anything says it succeeded, and recorded below with
+        # the id of this same calibration.
+        checked_index = app_model.active_calibration_index
+        try:
+            stage_scale = stage_scale_of(checked_index, app_model.stage_scale_settings)
+        except ValueError as error:
+            self._post_api_event(ApiEventKind.calibrationDcsFailed, dict(reason="StageScale"))
+            logger.error("Coordinate-system calibration failed: %s", error)
+            QMessageBox.warning(self, "Calibrate Coordinate System", str(error))
+            return
         # success
         self._post_api_event(ApiEventKind.calibrationDcsCompleted)
         algo = app_model.behavior.algorithm
@@ -774,6 +788,11 @@ class MainWindow(QMainWindow):
         # no id to record. There is an active folder: dcs_refusal said so above.
         calibration_index = app_model.active_calibration_index
         calib_dir = app_model.active_calibration_dir
+        if calibration_index is not checked_index:
+            message = "The active 3D calibration changed while the coordinate system was being saved; nothing was saved. Redo it."
+            logger.error("%s", message)
+            QMessageBox.warning(self, "Calibrate Coordinate System", message)
+            return
         motor_frame = calibration_index is not None and calibration_index.format >= 3
         new_cfg = DiamondTriangleOffsetConfig(
             used_position=avg_pos,
@@ -785,6 +804,8 @@ class MainWindow(QMainWindow):
             raw_diamond_coord=avg_rawdia_loc3,
             version=DiamondTriangleOffsetConfig.current_config_version,
             calibration_id=None if calibration_index is None else calibration_index.id,
+            # DCS is in true mm, the motor in commanded mm: the calibration's measured stage scale converts.
+            stage_scale=Offset3DTuple(*stage_scale),
             # A format-3 calibration's raw 3D is in the motor frame.
             frame=MOTOR_FRAME_MARKER if motor_frame else None,
         )
@@ -806,7 +827,20 @@ class MainWindow(QMainWindow):
         logger.info("Wrote new camera-offsets %s to file %s", cam_offsets, cam_offsets_path)
         #
         app_model = self._app_model
-        app_model.reload_calib(calib_dir)
+        try:
+            app_model.reload_calib(calib_dir)
+        except Exception as err:
+            # As after an install: reload_calib has turned live 3D off, and the saved
+            # coordinate system is loaded with the calibration on the next start.
+            # Raised from this slot it reached only sys.excepthook.
+            logger.exception("coordinate system saved, but calibration %s could not be loaded", calib_dir)
+            reason = str(err) or type(err).__name__
+            self._show_msg_box(
+                "3D calibration not loaded",
+                f"Coordinate system saved, but the 3D calibration could not be loaded: {reason}. "
+                "Restart the app.",
+                QMessageBox.Icon.Warning)
+            return
         algo = app_model.behavior.algorithm
         algo.diamond_triangle_config = new_cfg
         # Measured against the active calibration, so a stale DCS is valid again and its
@@ -1069,7 +1103,7 @@ class MainWindow(QMainWindow):
         if self._app_model.dcs_state is DcsState.STALE:
             self._show_msg_box(
                 "Coordinate system out of date",
-                "Redo Tools → Calibrate Coordinate System before running sessions.",
+                f"{self._app_model.dcs_stale_reason or 'Redo Tools → Calibrate Coordinate System'} before running sessions.",
                 QMessageBox.Icon.Warning)
 
     def _end_3d_calib(self, prev_status: AppModelStatus) -> None:
@@ -1259,7 +1293,7 @@ class MainWindow(QMainWindow):
         if app_model.dcs_state is DcsState.STALE:
             self._show_msg_box(
                 "Coordinate system out of date",
-                "Redo Tools → Calibrate Coordinate System before running sessions.",
+                f"{self._app_model.dcs_stale_reason or 'Redo Tools → Calibrate Coordinate System'} before running sessions.",
                 QMessageBox.Icon.Warning)
         return None
 
@@ -1394,23 +1428,58 @@ class MainWindow(QMainWindow):
                 self._close_event = None
             self._closing = True
 
-        def execute_close():
-            # First: the stop below can wait on a long session save, and a stepper
-            # still moving runs on (AppModel.on_close stops it too, for a headless close).
-            try:
-                self._app_model.hardware.estop_if_moving("reachAQ is closing")
-            except Exception:
-                logger.exception("Pellet ESTOP on close failed")
-            self._on_capture_start_stop(False)
-            stop_thread = self._stop_capture_thread
-            self._timer_calibrate_diamond_triangle.cancel()
-            if stop_thread is not None:
-                logger.debug("joining stop capture thread")
-                stop_thread.join()
-            self._app_model.on_close()
-            InvokeMethod(self._finish_close)
-        close_thread = threading.Thread(target=execute_close)
+        close_thread = threading.Thread(target=self._execute_close)
         close_thread.start()
+
+    def _execute_close(self):
+        """The close thread: ESTOP, stop the capture, close the model, then finish on the GUI thread."""
+        # First: the stop below can wait on a long session save, and a stepper
+        # still moving runs on (AppModel.on_close stops it too, for a headless close).
+        try:
+            self._app_model.hardware.estop_if_moving("reachAQ is closing")
+        except Exception:
+            logger.exception("Pellet ESTOP on close failed")
+        self._start_capture_stop_on_gui_thread()
+        stop_thread = self._stop_capture_thread
+        self._timer_calibrate_diamond_triangle.cancel()
+        if stop_thread is not None:
+            logger.debug("joining stop capture thread")
+            stop_thread.join()
+        self._app_model.on_close()
+        InvokeMethod(self._finish_close)
+
+    def _start_capture_stop_on_gui_thread(self, *, timeout: float = 10.0) -> bool:
+        """From the close thread: run _on_capture_start_stop(False) on the GUI thread, and wait for it.
+
+        It enables and disables the actions and the System Mode combo and refreshes the UI,
+        which only the GUI thread may do; called from the close thread it changed them while
+        the GUI thread ran, and a close could freeze. It starts the StopAcquisition thread,
+        which the close thread joins next. False when the GUI thread has not run it within
+        `timeout`: the close carries on (AppModel.on_close stops the capture too), and the
+        call, if it runs later, does nothing.
+        """
+        done = threading.Event()
+        lock = threading.Lock()  # it either runs or is abandoned, never both
+        abandoned = False
+
+        def start_stop():
+            with lock:
+                if abandoned:
+                    return
+                try:
+                    self._on_capture_start_stop(False)
+                finally:
+                    done.set()
+
+        InvokeMethod(start_stop)
+        if done.wait(timeout):
+            return True
+        with lock:
+            if done.is_set():
+                return True
+            abandoned = True
+        logger.error("the GUI thread did not start the capture stop within %.0f s; closing without it", timeout)
+        return False
 
     def closeEvent(self, event):
         logger.debug("received closeEvent: %s", event)

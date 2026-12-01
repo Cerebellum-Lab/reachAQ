@@ -1,9 +1,23 @@
 #!/usr/bin/env bash
 
-set -u
+# Install the reachAQ desktop launcher, icon and the reachaq / reachaq-sync
+# terminal commands for the operator. Run by reachaq-linux-install.sh, or on
+# its own.
+#
+# Any failed command stops it, naming the line and the command; it exits with
+# that command's status. Before this, only `set -u` was set, so a failed copy
+# was passed over and the script still exited 0. The commands that may fail
+# without harm say so with `|| true`. A desktop entry that
+# desktop-file-validate rejects stops it too.
+
+set -euo pipefail
+trap 'status=$?; printf "install-reachaq-desktop.sh: stopped at line %d (exit %d): %s\n" "$LINENO" "$status" "$BASH_COMMAND" >&2' ERR
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-REPO_DEFAULT=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)
+# Outside a git checkout, the folder this script sits two levels inside, as
+# reachaq-linux-install.sh does.
+REPO_DEFAULT=$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null) \
+    || REPO_DEFAULT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 INSTALL_REPO=${REACHAQ_INSTALL_REPO:-$REPO_DEFAULT}
 INSTALL_ENV=${REACHAQ_INSTALL_ENV:-reachaq}
 INSTALL_CONFIG_DIR=${REACHAQ_INSTALL_CONFIG_DIR:-${REACHAQ_CONFIG_DIR:-$HOME/reachAQ}}

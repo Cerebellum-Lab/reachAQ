@@ -71,7 +71,7 @@ NAN = float("nan")
 _REPORT = QualityReport(created="2026-11-20T12:00:00-06:00", verdict="pass", metrics=[], thresholds={}, notes=[])
 # The live 256 preset's camera configuration: bin 4, 256x256 at ROI offset (52, 6).
 LIVE_PARAMS = dict(hbin=4, vbin=4, width=256, height=256, offsetx=52, offsety=6, exposure=140, fps=150)
-SETTINGS = {"gain_db": 1.0, "gamma": None, "exposure_us": 4500, "fps": 40}
+SETTINGS = {"gain_db": 1.0, "gamma": None, "exposure_us": 3000, "fps": 35}
 
 
 def _dcs(used=(10, 40, 30), offset=(0, 0, 0), **overrides) -> DiamondTriangleOffsetConfig:
@@ -394,7 +394,7 @@ def test_capture_settings_record_only_the_params_the_capture_sets():
     # gamma would not open SpinCam at all). default_params sets gamma to None explicitly,
     # which is recorded.
     without_gamma = {k: v for k, v in default_params.items() if k != "gamma"}
-    assert h3d.capture_settings_of(without_gamma) == {"gain_db": 1.0, "exposure_us": 4500, "fps": 40}
+    assert h3d.capture_settings_of(without_gamma) == {"gain_db": 1.0, "exposure_us": 3000, "fps": 35}
     assert h3d.capture_settings_of(default_params) == SETTINGS
     assert h3d.capture_settings_of({}) == {}
 

@@ -30,8 +30,9 @@ def capture_duration():
 
 
 @pytest.fixture
-def output_location():
-    return None
+def output_location(tmp_path):
+    # A project without a root stops the capture child's record thread.
+    return str(tmp_path)
 
 
 def test_video_capture_model(camera_url: CaptureCameraAttrs, iterations: int, capture_duration: int, output_location: str):
@@ -39,7 +40,7 @@ def test_video_capture_model(camera_url: CaptureCameraAttrs, iterations: int, ca
 
     model = VideoCaptureModel("camera-1")
     model.camera_source = camera_url
-    model.set_display_fcn(lambda x, y: None)
+    model.set_display_fcn(lambda data, fps, frame_id: None)
 
     count = 0
 
@@ -48,11 +49,15 @@ def test_video_capture_model(camera_url: CaptureCameraAttrs, iterations: int, ca
 
         project_info = ProjectInfo(root=output_location)
 
-        assert model.on_prepare_capture(project_info, None)
+        model.project = project_info
+        assert model.on_prepare_capture()
 
         model.on_capture_start()
 
         time.sleep(capture_duration)
+
+        # Frames reached the model, so the capture child really started.
+        assert model._video_frame_index.value >= 0
 
         model.on_capture_notify_end()
 

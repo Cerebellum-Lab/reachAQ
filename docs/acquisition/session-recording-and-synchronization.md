@@ -169,6 +169,15 @@ makes a full connection, home included.
 Explicit System Mode stop still attempts to stop every domain even when one cleanup
 operation fails.
 
+**System Mode Stop does not stop the pellet stage.** The pellet board stays
+connected in Idle, so a move, home or pellet sequence still running when you
+press Stop finishes under its acknowledgement deadline. To halt the stage, press
+**STOP** in Hardware Control (it is available whenever the board is connected),
+then Home before continuing. Hardware Control commands are available in Idle
+once the board has finished connecting and homing. If you edit
+`motor_config.yaml` or `move_config.yaml` in Idle, the next System Mode start
+writes them to the board and **homes the stage** before anything else moves.
+
 ## Canonical session boundary
 
 Record reuses the existing camera acquisition and video-writing implementation.

@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from reachaq.core.logging import get_verbose_logger
 from reachaq.app.model import first_run
 from reachaq.app.model.first_run import FirstRunAssessment, HardwareCheck
+from reachaq.app.model.operator_alerts import operator_text
 
 logger = get_verbose_logger(__name__)
 
@@ -256,7 +257,7 @@ class FirstRunDialog(QDialog):
                 logger.notice("First run: configuration created at %s with data folder %s",
                               self.written_path, check.path)
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, "Configuration not written", str(error))
+            QMessageBox.warning(self, "Configuration not written", operator_text(error))
             return
         self.accept()
 

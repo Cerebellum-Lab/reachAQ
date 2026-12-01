@@ -14,6 +14,7 @@ from reachaq.device import (
     CanTransportKind,
     ColorLed,
     Motor,
+    PelletBootChainReport,
     ServoStatus,
     Target,
     BoardTimeSync,
@@ -647,8 +648,47 @@ def test_a_boot_chain_response_from_the_pellet_does_not_end_the_reader(caplog):
     assert [m.type for m in messages] == [JerryCANCmdType.BOOTLOADER_RESPONSE, JerryCANCmdType.HEARTBEAT]
     interface = _socketcan_interface()
     with caplog.at_level(logging.INFO, logger="reachaq.device.can_interface"):
-        assert interface._translate(messages[0]) is None
+        report = interface._translate(messages[0])
     assert "pellet boot chain: flags=0x07 desc_sequence=3 mcuboot_sha256_prefix=01020304" in caplog.text
+    assert isinstance(report, PelletBootChainReport)
+    assert (report.target, report.flags, report.desc_sequence, report.mcuboot_sha256_prefix,
+            report.running_build_num) == (Target.PELLET_DEVICE, 0x07, 3, b"\x01\x02\x03\x04", 1)
+
+
+def test_request_boot_chain_sends_bootloader_subcommand_7_to_the_pellet():
+    interface = _socketcan_interface()
+    interface._pellet_addr = 0
+    sent = []
+    interface._jc = types.SimpleNamespace(
+        BootloaderCommand=lambda dst, subcmd, uuid=0: sent.append((dst, subcmd, uuid)) or 0)
+
+    assert interface.request_boot_chain() is True
+    (dst, subcmd, uuid), = sent
+    assert (dst, subcmd) == (0, socketcan_jerrycan.JerryCANBootloaderCmd.SubCommand.BOOT_CHAIN)
+    assert int(subcmd) == 7
+    assert uuid != 0, "uuid 0 is the STOP acknowledgement's"
+
+
+def test_a_bootloader_command_frame_carries_its_uuid():
+    backend = SocketCanJerryCAN(CanTransportConfiguration(kind="socketcan", fd=True))
+    sent = []
+    backend.SendMessage = lambda msg, dst: sent.append(msg) or 0
+
+    backend.BootloaderCommand(0, socketcan_jerrycan.JerryCANBootloaderCmd.SubCommand.BOOT_CHAIN, uuid=42)
+    backend.BootloaderCommand(0, socketcan_jerrycan.JerryCANBootloaderCmd.SubCommand.VERSION)
+
+    assert [m.uuid for m in sent] == [42, 0]
+    can_id, payload = socketcan_jerrycan.encode_frame(sent[0], 0)
+    assert payload == bytes([7, 42])  # subcommand, then the uuid
+
+
+def test_request_boot_chain_is_not_sent_before_the_pellet_is_located():
+    interface = _socketcan_interface()
+    sent = []
+    interface._jc = types.SimpleNamespace(BootloaderCommand=lambda dst, subcmd, uuid=0: sent.append(subcmd) or 0)
+
+    assert interface.request_boot_chain() is False
+    assert sent == []
 
 
 def test_an_unknown_bootloader_subcommand_is_kept_as_a_number_and_dropped(caplog):

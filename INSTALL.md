@@ -46,13 +46,16 @@ end lists each step as PASS, FAIL, SKIP or WARN, names the step that stopped
 it and its command, and the output just above the report says why. Fix that
 and run it again; the steps that passed are safe to repeat.
 
-Three environment variables change what it does:
+On a host that is not on the [supported platform list](docs/linux-install/supported-platforms.md)
+it installs anyway, untested, and the report carries a WARN naming what is
+outside the list.
+
+Two environment variables change what it does:
 
 | Variable | Effect |
 |---|---|
 | `REACHAQ_SPINNAKER_DOWNLOADS=<folder>` | Where to find the Spinnaker download (default `~/Downloads`). |
 | `REACHAQ_INSTALL_SPINNAKER=0` | A host without FLIR cameras: the Spinnaker steps are SKIP. |
-| `REACHAQ_INSTALL_UNSUPPORTED=1` | Install on a host that is not on the supported list, untested; reported as WARN. |
 
 No pose plugin is installed by default. Add one to the existing environment at
 any time, with the same kind of report:

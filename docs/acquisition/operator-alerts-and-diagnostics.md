@@ -29,6 +29,15 @@ most once a minute for the same alert, and only one dialog is open at a time.
 **Help ▸ Alerts…** lists every alert since the app started, including the
 ones that cleared or were dismissed.
 
+An alert's detail never shows a traceback, a Python exception class name or an
+errno tag; the log keeps the full message. Where raw exception text can still
+reach the screen outside alerts is listed in
+[operator-raw-errors-audit.md](operator-raw-errors-audit.md).
+
+A configured RFID reader that is absent is logged when its state or reason
+changes, then at most every ten minutes while it stays the same; its status and
+reason stay in the Hardware Status panel throughout.
+
 ## First-run setup
 
 A dialog opens before the main window when:
