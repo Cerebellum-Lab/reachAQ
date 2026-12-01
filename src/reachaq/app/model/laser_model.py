@@ -1198,8 +1198,11 @@ class LaserModel(ObservableObject):
         Logged by the model, on both of its paths (run_pulse_train and an
         armed pulse's finish), after the "completed" row: the laser and its
         output, the train, how it was started, the profile, and the time from
-        the request to the end, which includes the write, the start and the
-        cleanup's reset as well as the waveform itself.
+        the request to the end, which includes the write, the start (and an
+        external start's wait for its edge) and the cleanup's reset as well
+        as the waveform itself. The waveform length is the train's nominal
+        one: the controller rounds each part to whole samples and may pad
+        one or two more (_pulse_train_samples).
         """
         try:
             output = self._configuration.get_channel(pulse_train.channel_id).analog_output
@@ -1224,7 +1227,7 @@ class LaserModel(ObservableObject):
             profile = f"{profile} rev {revision}"
         logger.info(
             "Laser %s (%s): Run Pulse completed: %g V, %s, baseline %g ms, "
-            "post-stim %g ms, waveform %g ms, %s, profile %s, operation %s; "
+            "post-stim %g ms, nominal waveform %g ms, %s, profile %s, operation %s; "
             "%.1f ms from request to end",
             int(pulse_train.channel_id), output, pulse_train.amplitude_volts, train,
             pulse_train.baseline_ms, pulse_train.post_stim_ms, waveform_ms, start,
