@@ -96,8 +96,9 @@ All notable changes to reachAQ are recorded here. The format follows
   training-plan pellet offset or an animal position given in the coordinate system is
   refused, and Record is blocked naming the trial and the part. Before, those values went
   to the motor unconverted (a y or z lane offset the wrong way). An animal position given
-  in the coordinate system is kept and not sent (presentation is blocked until X, Y and
-  Z are set), instead of being reset to 0 and saved, and one in motor coordinates is used
+  in the coordinate system is kept and not sent (presentation, and so Record, is blocked
+  until X, Y and Z are set or the animal is selected again with a usable coordinate
+  system), instead of being reset to 0 and saved, and one in motor coordinates is used
   as it is instead of being reset to 0.
 - A coordinate system file that cannot be used (a `stage_scale` out of bounds or null,
   a bad value, an old version, a value that is not finite) no longer stops the

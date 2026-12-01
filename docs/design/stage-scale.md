@@ -123,8 +123,10 @@ only conversion outside it, and it moves onto the same per-axis factor.
   and the part. Before, these DCS values went to the motor by the identity map: no flips,
   so a y or z lane offset went the wrong way, no DCS reference and no stage scale. An
   animal position in DCS is kept, not zeroed and saved, and not sent; presentation is
-  blocked until X, Y and Z are SET (as while the DCS is held off), and a manual move does
-  not rewrite it. An animal position in motor coordinates is used as it is; it was reset
+  blocked until X, Y and Z are SET (as while the DCS is held off), which blocks Record
+  while it lasts, and a manual move does not rewrite it. It is not re-sent by itself when
+  the DCS becomes usable (that would move the stage on a live-3D toggle): the operator
+  selects the animal again. An animal position in motor coordinates is used as it is; it was reset
   to 0 before. Calibrate Coordinate System needs a loaded DCS file, so a rig with none
   gets one by restoring or copying it.
 - **Reload.** In the acquisition app a reloaded DCS file is held off its consumers until
