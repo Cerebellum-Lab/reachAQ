@@ -10,6 +10,7 @@ from reachaq.app.model.operator_alerts import (
     OperatorAlertCenter,
     alert_for_error,
     alert_for_subsystem,
+    operator_text,
 )
 from reachaq.app.model.subsystem_status import (
     SubsystemId,
@@ -375,3 +376,54 @@ def test_an_unwritten_stop_names_the_frame_it_tried(wired):
 
     (alert,) = center.active_alerts()
     assert "The STOP could not be written to the CAN bus." in alert.message
+
+
+# -- what an operator sees of a raw exception -----------------------------------
+
+def test_a_configuration_load_failure_shows_no_traceback():
+    # The window passed the traceback into the CRITICAL dialog.
+    message = (
+        "\nConfiguration file /home/op/reachAQ/system_configuration.yaml has issue,\n\n"
+        "please check and fix following error:\n\n"
+        "version 58 is not supported\n\n"
+        "Traceback (most recent call last):\n"
+        '  File "/x/main_window.py", line 260, in __init__\n'
+        "    app_model.load_configuration(config_file)\n"
+        "ValueError: version 58 is not supported\n"
+    )
+    alert = alert_for_error("Failed load configuration", message)
+
+    assert "Traceback" not in alert.message
+    assert 'File "' not in alert.message
+    assert "system_configuration.yaml" in alert.message
+    assert alert.message.endswith("version 58 is not supported")
+    assert alert.needs_dialog
+
+
+@pytest.mark.parametrize("raw, shown", [
+    ("PermissionError: [Errno 13] Permission denied: '/data/s1'", "Permission denied: '/data/s1'"),
+    ("[Errno 28] No space left on device", "No space left on device"),
+    ("nidaqmx.errors.DaqError: Device not present", "Device not present"),
+    ("TimeoutError: CAN reply not received", "CAN reply not received"),
+    # Written for the operator already: kept as it is.
+    ("Check the pellet board's power", "Check the pellet board's power"),
+    ("camera not ready: Error 1012 from the SDK", "camera not ready: Error 1012 from the SDK"),
+])
+def test_exception_class_names_and_errno_tags_are_dropped(raw, shown):
+    assert operator_text(raw) == shown
+
+
+def test_a_failed_subsystem_alert_shows_the_plain_reason():
+    status = SubsystemStatus(
+        subsystem_id=SubsystemId.CAN_PELLET.value,
+        state=SubsystemState.FAILED,
+        reason="failed",
+        error="OSError: [Errno 19] No such device",
+    )
+    alert = alert_for_subsystem(status, recording=False)
+    assert alert.message == "No such device"
+
+
+def test_an_error_that_is_only_a_traceback_falls_back_to_the_title():
+    alert = alert_for_error("Internal software error", "Traceback (most recent call last):\n  x")
+    assert alert.message == "Internal software error"

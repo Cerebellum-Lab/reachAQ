@@ -22,6 +22,7 @@ import collections
 import dataclasses
 import enum
 import itertools
+import re
 import threading
 import time
 
@@ -210,6 +211,31 @@ EARLY_STOP_MESSAGES: Mapping[str, Tuple[str, str]] = {
 _RECORDING_STATES = {"arming", "recording"}
 
 
+_TRACEBACK_HEADER = "Traceback (most recent call last):"
+# "OSError: ", "nidaqmx.errors.DaqError: ": a Python class name in front of the text.
+_EXCEPTION_PREFIX = re.compile(r"^(?:[A-Za-z_][\w]*\.)*[A-Z]\w*(?:Error|Exception|Failure|Timeout):\s+")
+_ERRNO_PREFIX = re.compile(r"\[(?:Errno|WinError) -?\d+\]\s*")
+
+
+def operator_text(text: str) -> str:
+    """The part of an error message an operator can use.
+
+    Messages often carry an exception's own text: a traceback, a class name
+    ("PermissionError: ..."), an errno tag ("[Errno 13]"). The log keeps the
+    full message; the alert drops those parts, and keeps the rest as written.
+    """
+    text = str(text or "")
+    cut = text.find(_TRACEBACK_HEADER)
+    if cut >= 0:
+        text = text[:cut]
+    lines = []
+    for line in text.splitlines():
+        line = _EXCEPTION_PREFIX.sub("", line.strip())
+        line = _ERRNO_PREFIX.sub("", line)
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def _first_line(text: str, fallback: str = "") -> str:
     return next((line.strip() for line in str(text or "").splitlines() if line.strip()), fallback)
 
@@ -258,7 +284,7 @@ def alert_for_subsystem(
         key=f"subsystem:{subsystem_id}",
         severity=AlertSeverity.ERROR,
         title=f"{name} failed",
-        message=str(detail),
+        message=operator_text(detail) or status.state.value,
         remedy=subsystem_remedy(subsystem_id),
         note=(
             "The recording continues without it; review this session before analysis."
@@ -281,7 +307,7 @@ def alert_for_error(title: str, message: str) -> Optional[OperatorAlert]:
         key=f"error:{title}",
         severity=rule.severity,
         title=str(title),
-        message=str(message or "").strip() or str(title),
+        message=operator_text(message) or str(title),
         remedy=rule.remedy,
         needs_dialog=rule.needs_dialog,
     )
