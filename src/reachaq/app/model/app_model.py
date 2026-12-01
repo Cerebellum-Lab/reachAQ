@@ -906,7 +906,16 @@ def _configured_output_location(config_file: Path, default: str) -> str:
         logger.warning("could not read the output location from %s; using %s until it loads: %s",
                        path, default, err)
         return default
-    return configuration.persistence.output_location or default
+    root = configuration.persistence.output_location or default
+    try:
+        # The first project creates it; one that cannot be created (an offline share, a
+        # drive not mounted) would raise in the constructor, before any window exists.
+        Path(root).expanduser().mkdir(parents=True, exist_ok=True)
+    except OSError as err:
+        logger.warning("the output location %s of %s cannot be used; using %s until it loads: %s",
+                       root, path, default, err)
+        return default
+    return root
 
 
 class AppModel(ObservableObject):

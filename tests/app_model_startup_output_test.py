@@ -59,3 +59,21 @@ def test_an_unreadable_configuration_starts_on_the_default_root(
         assert Path(app.project.root) == PersistenceConfiguration.get_default_output_path()
     finally:
         _release(app)
+
+
+def test_an_output_root_that_cannot_be_created_starts_on_the_default_root(
+        monkeypatch, tmp_path, user_pref, mock_system, calib_dir, fake_system_msg_handler,
+        system_config, trainer_config_dir, config_file_path):
+    # An offline share or an unplugged drive: the first project would raise inside
+    # AppModel's constructor, before the window exists. The load reports it instead.
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("")
+    system_config.persistence.output_location = (blocker / "Data").as_posix()
+    system_config.save_default(trainer_config_dir)
+
+    app = _make_app(monkeypatch, user_pref, mock_system, calib_dir, fake_system_msg_handler,
+                    config_file=config_file_path)
+    try:
+        assert Path(app.project.root) == PersistenceConfiguration.get_default_output_path()
+    finally:
+        _release(app)
