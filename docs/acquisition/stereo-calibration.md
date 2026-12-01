@@ -41,7 +41,7 @@ used, see
    press **Start** (see
    [Choosing cameras, the library, and the recording warning](#choosing-cameras-the-library-and-the-recording-warning)).
 3. Wait while the stage runs. The cameras record the full sensor (1440 x 1080,
-   binning 1, gain 1.0 dB, gamma off, 4500 µs exposure, 40 fps) while the stage
+   binning 1, gain 1.0 dB, gamma off, 3000 µs exposure, 35 fps) while the stage
    homes, goes to the start position, and then visits **37 positions**. Waypoint
    0 is the start and the other 36 are single-axis moves; one move repeats the
    previous position, so 36 are distinct. At each position the app commands the
@@ -625,6 +625,53 @@ out of date against any format-2 calibration. A legacy calibration has no id: a
 DCS without one is accepted with it, but a DCS that records an id was measured
 in a format-2 calibration's frame and is out of date under a legacy one, for
 example after rolling back to a legacy backup.
+
+### Stage scale: true mm and commanded mm
+
+3D and DCS values are in true mm, because the board's squares set the scale. Motor
+positions are in commanded mm, the controller's nominal unit (48/19.7 mm per turn).
+The calibration measures how far the stage really moves per commanded mm: that is
+`motor_scale` in calibration.yaml, plus `stage_axis_scale` per axis from a per-view
+fit. A similarity fit forces one scale on all three axes. Where the stage is not
+uniform, a per-axis scale measured on the rig goes in `calibrations/settings.yaml` as
+`stage_axis_scale: [x, y, z]`, and it replaces the calibration's. christielab10 measures
+x 0.985, y 0.999 and z 0.987 (`docs/rigs/christielab10.md`).
+
+DCS records that scale as `stage_scale` in `diamond_triangle_offset.yaml` when it is
+measured. Every DCS-to-motor conversion divides by it, so a DCS move of 30 mm moves the
+stage 30 true mm:
+- the animal's pellet position;
+- protocol lane offsets;
+- moves given in DCS;
+- the intersession shift;
+- drift monitoring.
+
+The DCS readouts show true mm.
+
+These stay in commanded mm:
+- Set, Send and Move in motor coordinates;
+- the travel limits;
+- the move_config sequences;
+- the calibration waypoints.
+
+A DCS whose recorded `stage_scale` is not the active calibration's scale is out of
+date. That includes a DCS saved before the scale was recorded, under any calibration that
+measures a scale other than 1. Record is blocked until DCS is redone, as for a DCS
+measured against another calibration. A legacy calibration has scale 1, so its DCS is
+unaffected. A calibration whose scale is more than 10 % from 1 on any axis is refused
+for DCS, because its stage fit is not usable for moves. The same bound holds for the
+`stage_scale` in a DCS file: one outside it (a hand edit) cannot be loaded. The setting must
+be a list of three plain numbers; a null, a string or booleans are refused, never read as a
+scale. Under a legacy calibration a DCS that records a scale other than 1 is out of date.
+While the DCS is held off (out of date, or live 3D off), an ordered protocol cannot record
+and its trials are not sent: their pellet targets are DCS values, which would otherwise go
+to the motor unconverted. With no usable DCS, the
+intersession shift is refused, not sent by the axis signs alone. Animal positions and
+shift y-limits saved in DCS keep their values, so after the redo a position d mm from
+the DCS reference lands about d·1.5 % from where it did.
+That is about 0.15 mm at 10 mm on christielab10. Shear between the stage axes (axis
+angles other than 90°) is not corrected; the quality report warns about it. Design:
+`docs/design/stage-scale.md`.
 
 ## The monthly reminder
 

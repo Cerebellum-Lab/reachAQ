@@ -55,7 +55,7 @@ from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingS
 from reachaq.app.model.calibration_install import decide_install, install_calibration, override_record
 from reachaq.app.model.calibration_reminder import (
     MAKE_CALIBRATION_MENU_PATH, calibration_due, due_label_text, reminder_text)
-from reachaq.app.model.dcs_state import DcsState
+from reachaq.app.model.dcs_state import DcsState, stage_scale_of
 from reachaq.app.model.helpers import get_config_location
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
@@ -739,6 +739,16 @@ class MainWindow(QMainWindow):
             logger.error("%s", refusal)
             QMessageBox.warning(self, "Calibrate Coordinate System", refusal)
             return
+        # The scale is decided here, before anything says it succeeded, and recorded below with
+        # the id of this same calibration.
+        checked_index = app_model.active_calibration_index
+        try:
+            stage_scale = stage_scale_of(checked_index, app_model.stage_scale_settings)
+        except ValueError as error:
+            self._post_api_event(ApiEventKind.calibrationDcsFailed, dict(reason="StageScale"))
+            logger.error("Coordinate-system calibration failed: %s", error)
+            QMessageBox.warning(self, "Calibrate Coordinate System", str(error))
+            return
         # success
         self._post_api_event(ApiEventKind.calibrationDcsCompleted)
         algo = app_model.behavior.algorithm
@@ -778,6 +788,11 @@ class MainWindow(QMainWindow):
         # no id to record. There is an active folder: dcs_refusal said so above.
         calibration_index = app_model.active_calibration_index
         calib_dir = app_model.active_calibration_dir
+        if calibration_index is not checked_index:
+            message = "The active 3D calibration changed while the coordinate system was being saved; nothing was saved. Redo it."
+            logger.error("%s", message)
+            QMessageBox.warning(self, "Calibrate Coordinate System", message)
+            return
         motor_frame = calibration_index is not None and calibration_index.format >= 3
         new_cfg = DiamondTriangleOffsetConfig(
             used_position=avg_pos,
@@ -789,6 +804,8 @@ class MainWindow(QMainWindow):
             raw_diamond_coord=avg_rawdia_loc3,
             version=DiamondTriangleOffsetConfig.current_config_version,
             calibration_id=None if calibration_index is None else calibration_index.id,
+            # DCS is in true mm, the motor in commanded mm: the calibration's measured stage scale converts.
+            stage_scale=Offset3DTuple(*stage_scale),
             # A format-3 calibration's raw 3D is in the motor frame.
             frame=MOTOR_FRAME_MARKER if motor_frame else None,
         )
@@ -1086,7 +1103,7 @@ class MainWindow(QMainWindow):
         if self._app_model.dcs_state is DcsState.STALE:
             self._show_msg_box(
                 "Coordinate system out of date",
-                "Redo Tools → Calibrate Coordinate System before running sessions.",
+                f"{self._app_model.dcs_stale_reason or 'Redo Tools → Calibrate Coordinate System'} before running sessions.",
                 QMessageBox.Icon.Warning)
 
     def _end_3d_calib(self, prev_status: AppModelStatus) -> None:
@@ -1276,7 +1293,7 @@ class MainWindow(QMainWindow):
         if app_model.dcs_state is DcsState.STALE:
             self._show_msg_box(
                 "Coordinate system out of date",
-                "Redo Tools → Calibrate Coordinate System before running sessions.",
+                f"{self._app_model.dcs_stale_reason or 'Redo Tools → Calibrate Coordinate System'} before running sessions.",
                 QMessageBox.Icon.Warning)
         return None
 

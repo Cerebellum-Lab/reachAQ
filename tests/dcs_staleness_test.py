@@ -241,6 +241,44 @@ def test_the_record_button_is_told_when_dcs_goes_stale(app_model, dcs_path, user
     assert published and STALE_BLOCKER in published[-1]
 
 
+def test_an_ordered_protocol_cannot_record_or_send_while_the_dcs_is_held_off(app_model, stale, monkeypatch):
+    # Its trial targets are DCS values; with the DCS held off (stale, or live 3D off) they
+    # would be sent as motor positions, so Record is blocked and a trial compile refuses.
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    assert ORDERED_PROTOCOL_DCS_BLOCKER not in app_model.recording_blockers
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    assert ORDERED_PROTOCOL_DCS_BLOCKER in app_model.recording_blockers
+    app_model.live_3d_enabled = False
+    assert STALE_BLOCKER not in app_model.recording_blockers
+    assert ORDERED_PROTOCOL_DCS_BLOCKER in app_model.recording_blockers
+    with pytest.raises(RuntimeError, match="unavailable"):
+        app_model._compile_protocol_trial(None, 1)
+
+
+def test_an_ordered_protocol_records_with_a_valid_dcs(app_model, stale, dcs_path, monkeypatch):
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    _config(calibration_id=app_model.active_calibration_index.id).to_file(dcs_path)
+    assert app_model.load_configuration() is True
+    assert app_model.dcs_state is DcsState.VALID
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    assert ORDERED_PROTOCOL_DCS_BLOCKER not in app_model.recording_blockers
+
+
+def test_an_ordered_protocol_without_any_dcs_is_unchanged_with_live_3d_off(app_model, monkeypatch):
+    # No DCS file at all: DCS-valued offsets are motor values, as before; only a DCS that
+    # exists but is held off is refused.
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    assert app_model.dcs_state is DcsState.MISSING
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    app_model.live_3d_enabled = False
+    assert ORDERED_PROTOCOL_DCS_BLOCKER not in app_model.recording_blockers
+    with pytest.raises(RuntimeError, match="selected protocol and subject"):
+        app_model._compile_protocol_trial(None, 1)
+
+
 def test_stale_hides_config_from_consumers(app_model, stale):
     folder, on_error = stale
     algo = app_model.behavior.algorithm

@@ -120,6 +120,7 @@ from reachaq.inference.multires_calibration.library import (
     pointer_id,
     read_settings,
     set_active,
+    settings_path,
     update_settings,
     write_offsets,
 )
@@ -224,7 +225,10 @@ INTERTRIAL_ANALYSIS_BLOCK_NAME = "intertrial_analysis"
 # The name a training plan's between-trials pause holds the pellet send under.
 TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
-from reachaq.app.model.dcs_state import STALE_NOTICE, STALE_RECORDING_BLOCKER, DcsState, dcs_state
+from reachaq.app.model.dcs_state import (
+    ORDERED_PROTOCOL_DCS_BLOCKER, SETTINGS_UNREADABLE, STAGE_SCALE_SETTING, STALE_RECORDING_BLOCKER, DcsState,
+    dcs_state, stale_reason,
+)
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
 from reachaq.app.model.hardware_model import HardwareModel
@@ -701,6 +705,24 @@ def _load_camera_offsets(
     data = path_offsets.read_bytes()
     logger.info("live 3D camera offsets from %s", path_offsets)
     return pickle.loads(data), {"name": path_offsets.name, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _unreadable_settings(path: Path) -> Optional[str]:
+    """Why the library settings file at `path` cannot be read as a mapping; None when it is
+    missing, empty, or reads. read_settings gives {} for all of these alike."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as err:
+        return f"{type(err).__name__}: {err}"
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as err:
+        return f"YAML error: {' '.join(str(err).split())[:200]}"
+    if data is None or isinstance(data, dict):
+        return None
+    return f"not a mapping ({type(data).__name__})"
 
 
 def _readable_index(folder: Path) -> Optional[CalibrationIndex]:
@@ -1302,6 +1324,9 @@ class AppModel(ObservableObject):
         self._active_calibration_format: Optional[Union[int, str]] = None
         self._calibration_unreadable: Optional[str] = None
         self._live_3d_setting: Optional[bool] = None
+        # The library settings' measured stage scale, read with the live 3D setting (once per
+        # calibration load and by the live 3D setter): {STAGE_SCALE_SETTING: value} when set.
+        self._stage_scale_settings: Dict[str, Any] = {}
         # {name, sha256} of the camera offsets file the active calibration loaded, None for zero offsets.
         self._active_offsets_file: Optional[Dict[str, str]] = None
         # What the operator confirmed (SetupDifference.confirmable), for one recording start:
@@ -1315,6 +1340,8 @@ class AppModel(ObservableObject):
         # No DCS configuration is loaded before the first configuration load, which
         # recomputes this (refresh_dcs_state), as every later calibration or DCS load does.
         self._dcs_state = DcsState.MISSING
+        # Why it is STALE, as the operator is told (dcs_state.stale_reason); None otherwise.
+        self._dcs_stale_reason: Optional[str] = None
         self._dcs_state_lock = threading.RLock()
         # A note about the 3D calibration for the operator, from a load that could not report it
         # (the constructor's): the next load that reports gives it (_load_calibration).
@@ -2599,9 +2626,25 @@ class AppModel(ObservableObject):
         return library_root(Path(self._preferences.configuration_location).expanduser())
 
     def _read_live_3d_setting(self) -> bool:
-        self._live_settings = read_settings(self.calibration_library_root)
-        value = self._live_settings.get(_LIVE_3D_SETTING, True)
+        settings = read_settings(self.calibration_library_root)
+        self._live_settings = settings
+        # Read here, so the stage scale follows the same once-per-load rule (stage_scale_settings).
+        self._stage_scale_settings = (
+            {STAGE_SCALE_SETTING: settings[STAGE_SCALE_SETTING]} if STAGE_SCALE_SETTING in settings else {})
+        if not settings:
+            # read_settings gives {} for a missing, empty or unreadable file alike; only the
+            # last hides a stage_axis_scale, and a DCS redo would then record the wrong scale.
+            unreadable = _unreadable_settings(settings_path(self.calibration_library_root))
+            if unreadable:
+                self._stage_scale_settings = {SETTINGS_UNREADABLE: unreadable}
+        value = settings.get(_LIVE_3D_SETTING, True)
         return value if isinstance(value, bool) else True
+
+    @property
+    def stage_scale_settings(self) -> Dict[str, Any]:
+        """The library settings' measured stage scale as the last calibration load read it
+        (dcs_state.stage_scale_of): what DCS records when measured and is checked against."""
+        return dict(self._stage_scale_settings)
 
     @property
     def live_3d_enabled(self) -> bool:
@@ -2633,7 +2676,7 @@ class AppModel(ObservableObject):
         self._live_3d_setting = self._read_live_3d_setting()
         if enabled == self._live_3d_setting:
             return
-        update_settings(self.calibration_library_root, **{_LIVE_3D_SETTING: enabled})
+        self._write_library_settings(RuntimeError, **{_LIVE_3D_SETTING: enabled})
         self._live_3d_setting = enabled
         logger.notice("live 3D is now %s", "on" if enabled else "off")
         self._reload_calib_guarded(self._active_calibration_dir, report=True)
@@ -2677,6 +2720,12 @@ class AppModel(ObservableObject):
     def _dcs_held_off(self) -> bool:
         """The loaded DCS configuration is kept but not used: stale, or live 3D is off."""
         return self._dcs_state is DcsState.STALE or not self.live_3d_enabled
+
+    @property
+    def _dcs_unusable(self) -> bool:
+        """A DCS configuration exists but is held off, so DCS values cannot be converted. With
+        none at all (MISSING) DCS-valued offsets are used as motor values, as they always were."""
+        return self._dcs_state is not DcsState.MISSING and self._dcs_held_off
 
     def _resolve_calibration(self, calib_dir: Optional[Path]) -> Tuple[Optional[Path], Optional[str]]:
         """(the folder reload_calib loads, None), or (None, why there is none).
@@ -3432,9 +3481,19 @@ class AppModel(ObservableObject):
     def reference_image_check_enabled(self, enabled: bool) -> None:
         """Switch the reference-image check on or off, keeping its limits and every other setting."""
         root = self.calibration_library_root
-        update_settings(root, **{reference_image_check.CHECKS_KEY: reference_image_check.with_enabled(
+        self._write_library_settings(OSError, **{reference_image_check.CHECKS_KEY: reference_image_check.with_enabled(
             read_settings(root), enabled)})
         logger.notice("the reference-image check is now %s", "on" if enabled else "off")
+
+    def _write_library_settings(self, error: type, **changes) -> None:
+        """update_settings, refused with `error` (the type the caller's UI shows) when
+        settings.yaml exists but cannot be read: update_settings would replace it with the
+        changes alone, losing every other key, stage_axis_scale included."""
+        path = settings_path(self.calibration_library_root)
+        unreadable = _unreadable_settings(path)
+        if unreadable:
+            raise error(f"{path} cannot be read ({unreadable}); fix it first, so no other setting in it is lost")
+        update_settings(self.calibration_library_root, **changes)
 
     def library_settings(self) -> Dict[str, Any]:
         """<library>/settings.yaml as it is now ({} when missing or unreadable), read afresh."""
@@ -3450,7 +3509,7 @@ class AppModel(ObservableObject):
         section = dict(section) if isinstance(section, Mapping) else {}
         section.update(values)
         checks[check] = section
-        update_settings(root, **{reference_image_check.CHECKS_KEY: checks})
+        self._write_library_settings(OSError, **{reference_image_check.CHECKS_KEY: checks})
         logger.notice("checks.%s: %s", check, ", ".join(f"{key} = {value!r}" for key, value in values.items()))
 
     def check_reference_images(
@@ -3522,6 +3581,11 @@ class AppModel(ObservableObject):
         """Whether the loaded DCS configuration fits the active 3D calibration (refresh_dcs_state)."""
         return self._dcs_state
 
+    @property
+    def dcs_stale_reason(self) -> Optional[str]:
+        """Why dcs_state is STALE, as the operator is told; None when it is not."""
+        return self._dcs_stale_reason
+
     def refresh_dcs_state(self) -> DcsState:
         """Recompute dcs_state from the loaded DCS configuration and the active 3D calibration.
 
@@ -3534,7 +3598,11 @@ class AppModel(ObservableObject):
         with self._dcs_state_lock:
             algo = self._behavior.algorithm
             loaded = algo.loaded_diamond_triangle_config
-            state = dcs_state(loaded, self._active_calibration_index, self._same_fit_ids(loaded))
+            same_fit = self._same_fit_ids(loaded)
+            settings = self._stage_scale_settings  # read with the calibration, not here
+            state = dcs_state(loaded, self._active_calibration_index, same_fit, settings)
+            prev_reason = self._dcs_stale_reason
+            self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit, settings)
             prev, self._dcs_state = self._dcs_state, state
             # Held off while stale, and with live 3D off: there are no 3D offsets to measure against.
             algo.set_dcs_suppressed(state is DcsState.STALE or not self.live_3d_enabled)
@@ -3544,11 +3612,12 @@ class AppModel(ObservableObject):
             # Every calibration and configuration load ends here, so the cameras' "2D only"
             # tags follow them.
             self.property_changed(self.Props.CAMERA_CALIBRATION, self.uncalibrated_reasons, None)
-            if state is prev:
+            if state is prev and self._dcs_stale_reason == prev_reason:
                 return state
             logger.info("coordinate system (DCS) %s -> %s", prev.value, state.value)
             if state is DcsState.STALE:
-                self.on_error("Coordinate system", STALE_NOTICE)
+                logger.warning("coordinate system out of date: %s", self._dcs_stale_reason)
+                self.on_error("Coordinate system", f"{self._dcs_stale_reason or STALE_RECORDING_BLOCKER} before running sessions.")
             self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
             return state
 
@@ -3574,7 +3643,7 @@ class AppModel(ObservableObject):
         if cfg is None and not self.live_3d_enabled:
             reason = LIVE_3D_OFF
         elif cfg is None and self._dcs_state is DcsState.STALE:
-            reason = STALE_RECORDING_BLOCKER
+            reason = self._dcs_stale_reason or STALE_RECORDING_BLOCKER
         self._hardware.set_diamond_triangle_config(cfg, unavailable_reason=reason)
 
     def _calibration3d_metadata(self) -> Dict[str, Any]:
@@ -4436,7 +4505,10 @@ class AppModel(ObservableObject):
             # With live 3D switched off the DCS is held off anyway, stale or not, and
             # moves given in DCS refuse with "live 3D is off" (_hand_dcs_to_hardware), as
             # with a valid DCS and live 3D off, which records: a stale one need not block.
-            blockers.append(STALE_RECORDING_BLOCKER)
+            blockers.append(self._dcs_stale_reason or STALE_RECORDING_BLOCKER)
+        if self._selected_ordered_protocol is not None and self._dcs_unusable:
+            # Its trial targets are DCS values; _compile_protocol_trial refuses them too.
+            blockers.append(ORDERED_PROTOCOL_DCS_BLOCKER)
         if self._protocol_runner.protocol_complete:
             blockers.append("Selected protocol is complete")
         if self._selected_protocol_requires_stim_camera():
@@ -7267,6 +7339,10 @@ class AppModel(ObservableObject):
         token: SessionGeneration,
         trial_id: int,
     ):
+        if self._dcs_unusable:
+            # The DCS is kept but unusable: without it the DCS targets below would be sent
+            # as motor positions (no flips, no used_position, no stage scale).
+            raise RuntimeError(ORDERED_PROTOCOL_DCS_BLOCKER)
         document = self._selected_ordered_protocol
         animal = self._selected_animal
         if document is None or animal is None:

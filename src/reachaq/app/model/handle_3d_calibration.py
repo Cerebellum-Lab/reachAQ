@@ -143,8 +143,11 @@ default_params = dict(
     hbin=1,
     width=1440,
     height=1080,
-    exposure=4500,
-    fps=40,
+    # What christielab10's calibration 758099ae (2026-11-25) was captured at, with left, right
+    # and camera4. camera4 refuses 40 fps at full sensor ("maximum is 38.6 fps", 2026-11-30),
+    # so the previous 40 fps / 4500 us stopped any capture that included it at camera start.
+    exposure=3000,
+    fps=35,
     # primary=cam is left,
     offsetx=0,
     offsety=0,
@@ -523,7 +526,7 @@ SCOUT = "scout"
 HANDWRITTEN = "handwritten"
 # The scout's list replaces the hand-written one only with at least this many chosen points.
 MIN_SCOUT_POINTS = MIN_VIEWS
-# The scout's pause at each grid point: about 12 frames at 40 fps, of which one is searched.
+# The scout's pause at each grid point: about 10 frames at 35 fps, of which one is searched.
 SCOUT_DWELL_S = 0.3
 SCOUT_DIR_NAME = "scout"
 

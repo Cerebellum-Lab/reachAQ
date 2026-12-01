@@ -66,6 +66,36 @@ All notable changes to reachAQ are recorded here. The format follows
   names it; before, a failed copy was passed over and the step reported PASS.
   A failed read of a pose extra or of the environment's `LD_LIBRARY_PATH` now
   stops the install with that reason too.
+- Moves given in true mm now move the stage by that distance. This covers DCS moves,
+  the animal's pellet position, lane offsets, the intersession shift and drift
+  monitoring. Each one divides by the stage scale that the 3D calibration measured,
+  which DCS records as `stage_scale` when it is measured. Before, the stage moved
+  `motor_scale` times the distance: 1.5 % short on christielab10. A DCS file without
+  `stage_scale` is out of date under a calibration that measures a scale, which blocks
+  Record until DCS is redone, and the notice says so. A calibration whose scale is
+  more than 10 % from 1 is refused for DCS and blocks Record until another 3D
+  calibration is made or activated. With no usable DCS the intersession shift is
+  refused. Code before this cannot read a DCS that holds `stage_scale`, so a rollback
+  restores the pre-redo DCS. New calibrations record the per-axis `stage_axis_scale`
+  from a per-view fit. A per-axis scale measured on the rig, `stage_axis_scale: [x, y, z]`
+  in `calibrations/settings.yaml`, replaces the calibration's. christielab10's stage is
+  1.5 % short on x and z but true on y, so its single calibration scale would over-drive y.
+  An unreadable `calibrations/settings.yaml` now holds the DCS out of date, which blocks
+  Record, instead of silently falling back to the calibration's scale. The app also
+  refuses to write settings over such a file. A DCS file whose `stage_scale` is more
+  than 10 % from 1 cannot be loaded, and under a legacy calibration a DCS recording a
+  scale other than 1 is out of date. `stage_axis_scale` must be three plain numbers.
+  Animal pellet positions saved in DCS are not migrated. After the DCS redo, each
+  one lands about 1.5 % of its distance from the DCS reference away from where it
+  used to: about 0.15 mm at 10 mm on christielab10.
+- An ordered protocol no longer sends its DCS pellet targets to the motor unconverted
+  while the coordinate system is held off (out of date, or live 3D off). Record is
+  blocked for an ordered protocol in that state, and a trial is refused. A rig with
+  no coordinate system file is unchanged.
+- The 3D calibration capture defaults to 35 fps at 3000 µs exposure. These are the
+  settings christielab10's calibration 758099ae was captured with. camera4 refuses the
+  old 40 fps at full sensor (its maximum is 38.6 fps), so a capture that included it
+  stopped at camera start.
 
 ## [4.1.0] - 2026-11-25
 
