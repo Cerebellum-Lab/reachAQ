@@ -899,3 +899,67 @@ def test_an_unreadable_dcs_file_is_an_error_not_an_exception(tmp_path):
     with mock.patch.object(DiamondTriangleOffsetConfig, "from_file", side_effect=PermissionError("denied")):
         cfg, reason = DiamondTriangleOffsetConfig.load_config_or_error(path)
     assert cfg is None and "denied" in reason
+
+
+# A DCS file that loads but is not fully valid is held off, not taken as no DCS (Ben, 2026-12-01).
+
+@pytest.mark.parametrize("change, expected", [
+    ({"version": 1}, "version 1, expected 2"),
+    ({"used_position": [float("nan"), 0, 0]}, "used_position not finite"),
+])
+def test_a_dcs_file_that_is_not_fully_valid_is_held_off_with_its_reason(
+        app_model, stale, dcs_path, user_pref, monkeypatch, change, expected):
+    from reachaq.app.model.dcs_state import DCS_FILE_UNUSABLE, ORDERED_PROTOCOL_DCS_BLOCKER
+
+    _valid(app_model, dcs_path)
+    data = yaml.safe_load(dcs_path.read_text())
+    data.update(change)
+    dcs_path.write_text(yaml.safe_dump(data))
+    with mock.patch.object(app_model, "on_error") as on_error:
+        assert app_model.load_configuration() is True
+    assert app_model.dcs_state is DcsState.STALE
+    reason = app_model.dcs_stale_reason
+    assert reason == f"{DCS_FILE_UNUSABLE} ({expected})"
+    assert _titled(on_error, "Coordinate system") == [f"{reason} before running sessions."]
+    assert reason in app_model.recording_blockers
+    assert app_model.behavior.algorithm.diamond_triangle_config is None
+    with pytest.raises(RuntimeError) as refused:
+        app_model.hardware.set_dcs_y(1.0)
+    assert reason in str(refused.value)
+    # Ordered protocols are blocked, and their trials refuse.
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    assert ORDERED_PROTOCOL_DCS_BLOCKER in app_model.recording_blockers
+    with pytest.raises(RuntimeError, match="unavailable"):
+        app_model._compile_protocol_trial(None, 1)
+    # The animal's DCS position is kept, not zeroed or saved.
+    animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    saved = Path(user_pref.animal_location) / f"{animal.id}.json"
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
+    assert not saved.exists()
+
+
+# No DCS file at all: a DCS animal position is kept and not sent (Ben, 2026-12-01).
+
+def test_with_no_dcs_file_a_dcs_animal_position_is_kept_and_not_sent(app_model, user_pref, monkeypatch):
+    assert app_model.dcs_state is DcsState.MISSING
+    sent = []
+    monkeypatch.setattr(app_model.hardware, "refuse_xyz_outside_travel", lambda xyz: sent.append(xyz) or False)
+    animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    saved = Path(user_pref.animal_location) / f"{animal.id}.json"
+    with mock.patch.object(app_model, "on_error") as on_error:
+        app_model.selected_animal = animal
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
+    assert not saved.exists()
+    assert sent == []
+    assert any("kept but not sent" in call.args[1] for call in on_error.call_args_list)
+
+
+def test_with_no_dcs_file_a_manual_move_keeps_the_animals_dcs_position(app_model, user_pref, monkeypatch):
+    animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    _manual_move(app_model, monkeypatch, (10.0, 20.0, 30.0))
+    assert app_model.hardware.last_set_position == Offset3DTuple(10.0, 20.0, 30.0)
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)

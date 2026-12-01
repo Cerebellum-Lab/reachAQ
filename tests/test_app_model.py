@@ -349,12 +349,25 @@ def test_ordered_protocol_trial_compiles_absolute_target(app_model, tmp_path):
         token=token,
     )
     app_model._protocol_session_seed = 7
+    _use_dcs(app_model)
 
     recipe = app_model._compile_protocol_trial(token, 1)
 
     assert recipe.logical_trial_id == 1
     assert recipe.resolved_dcs_target == (1.5, 2.0, 3.0)
     assert recipe.requested_row["enabled"] is True
+
+
+def _use_dcs(app_model):
+    """A DCS for the compile tests: with none, a manual shift or a plan offset (DCS values) is
+    refused. Unit scale, no offsets: DCS targets convert by the axis flips only."""
+    from reachaq.core import Offset3DTuple
+    from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
+
+    zero = Offset3DTuple(0.0, 0.0, 0.0)
+    app_model.behavior.algorithm.diamond_triangle_config = DiamondTriangleOffsetConfig(
+        used_position=zero, measured_offset=zero, diamond_coord=zero, raw_diamond_coord=zero,
+        version=DiamondTriangleOffsetConfig.current_config_version)
 
 
 def test_protocol_automatic_shift_updates_future_absolute_target(app_model, tmp_path):

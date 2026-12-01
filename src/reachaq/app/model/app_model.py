@@ -172,6 +172,7 @@ from reachaq.behavior import (
 )
 
 from reachaq.behavior.training import TrainingPlan, TrainingPhase, PlanRepository, PlanInfo, LoadProgressResult
+from reachaq.behavior.training.schema import JitterPelletTarget, MovePelletTarget
 
 from reachaq.core.api import (
     RpcService,
@@ -227,7 +228,7 @@ TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
 from reachaq.app.model.dcs_state import (
     DCS_FILE_UNUSABLE, ORDERED_PROTOCOL_DCS_BLOCKER, SETTINGS_UNREADABLE, STAGE_SCALE_SETTING,
-    STALE_RECORDING_BLOCKER, DcsState, dcs_state, stale_reason,
+    STALE_RECORDING_BLOCKER, DcsState, dcs_state, invalid_file_reason, stale_reason,
 )
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
@@ -938,6 +939,32 @@ def _configured_output_location(config_file: Path, default: str) -> str:
                        root, path, default, err)
         return default
     return root
+
+
+def _no_dcs_part(row, animal) -> Optional[str]:
+    """The part of protocol `row` (with `animal`'s base) given in the coordinate system, which
+    cannot be sent with no DCS file; None when the row sends motor positions only."""
+    if animal is not None and animal.is_pellet_dcs:
+        return f"{animal.name}'s pellet position"
+    if row.position_lane.value != "center":
+        return f"the {row.position_lane.value} lane offset"
+    if row.position_mode.value == "reach_derived_automatic":
+        return "automatic positioning"
+    if row.position_mode.value == "fixed_manual" and any((row.shift_x_mm, row.shift_y_mm, row.shift_z_mm)):
+        return "a manual pellet shift"
+    return None
+
+
+def _no_dcs_refusal(trial_id: int, part: str) -> str:
+    return (f"Trial {trial_id} uses {part}, which is given in the coordinate system, and there is no "
+            "coordinate system file")
+
+
+def _phase_moves_pellet_target(document) -> bool:
+    """Whether a training-plan phase offsets the pellet target (a DCS value)."""
+    offset = document.device.send_offset
+    return bool(offset is not None and any(offset)) or any(
+        isinstance(action, (MovePelletTarget, JitterPelletTarget)) for action in document.trial_actions)
 
 
 class AppModel(ObservableObject):
@@ -3607,11 +3634,13 @@ class AppModel(ObservableObject):
             same_fit = self._same_fit_ids(loaded)
             settings = self._stage_scale_settings  # read with the calibration, not here
             prev_reason = self._dcs_stale_reason
-            if algo.dcs_load_error:
-                # A DCS file that exists but cannot be used is held off like a stale one, not
-                # taken as no DCS: DCS positions are kept and DCS-valued moves refuse.
+            unusable_file = algo.dcs_load_error or invalid_file_reason(loaded)
+            if unusable_file:
+                # A DCS file that exists but cannot be used (it did not load, or loaded but is not
+                # fully valid) is held off like a stale one, not taken as no DCS: DCS positions are
+                # kept, and DCS-valued moves and ordered-protocol trials refuse.
                 state = DcsState.STALE
-                self._dcs_stale_reason = f"{DCS_FILE_UNUSABLE} ({algo.dcs_load_error})"
+                self._dcs_stale_reason = f"{DCS_FILE_UNUSABLE} ({unusable_file})"
             else:
                 state = dcs_state(loaded, self._active_calibration_index, same_fit, settings)
                 self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit, settings)
@@ -4521,6 +4550,10 @@ class AppModel(ObservableObject):
         if self._selected_ordered_protocol is not None and self._dcs_unusable:
             # Its trial targets are DCS values; _compile_protocol_trial refuses them too.
             blockers.append(ORDERED_PROTOCOL_DCS_BLOCKER)
+        elif self._selected_ordered_protocol is not None:
+            no_dcs = self._no_dcs_protocol_blocker()
+            if no_dcs is not None:
+                blockers.append(no_dcs)
         if self._protocol_runner.protocol_complete:
             blockers.append("Selected protocol is complete")
         if self._selected_protocol_requires_stim_camera():
@@ -6018,7 +6051,12 @@ class AppModel(ObservableObject):
             diamond_cfg = algo.diamond_triangle_config
             # A stale DCS is held off (None) but not gone: the position is kept for when
             # DCS is redone, and _set_animal_base_positions does not send it meanwhile.
-            if not self._dcs_held_off and (diamond_cfg is None or not diamond_cfg.fully_valid):
+            if animal.is_pellet_dcs and diamond_cfg is None and not self._dcs_held_off:
+                # No DCS file: kept for when one is measured, and not sent meanwhile
+                # (_set_animal_base_positions).
+                self.on_error("Notice", f"{animal.name}'s pellet position is in the coordinate system, and there "
+                                        "is no coordinate system file: it is kept but not sent")
+            elif not self._dcs_held_off and (diamond_cfg is None or not diamond_cfg.fully_valid):
                 self.on_error("Notice", "Animal Send Pos reset to 0 due to not fully valid diamond-triangle config")
                 animal.is_pellet_dcs = False
                 animal.pellet_x = animal.pellet_y = animal.pellet_z = 0
@@ -7346,6 +7384,25 @@ class AppModel(ObservableObject):
                     self._protocol_action_thread = None
             self._notify_trial_protocol_state()
 
+    def _no_dcs_protocol_blocker(self) -> Optional[str]:
+        """With no DCS file, why the selected ordered protocol cannot record: the first enabled
+        row with a DCS-valued part, or a training plan that moves the pellet target; None
+        when there is a DCS, or nothing needs one."""
+        if self._behavior.algorithm.diamond_triangle_config is not None:
+            return None
+        animal = self._selected_animal
+        for row in self._trial_protocol_schedule.rows:
+            if row.enabled:
+                part = _no_dcs_part(row, animal)
+                if part is not None:
+                    return _no_dcs_refusal(row.trial_id, part)
+        plan = self._protocol_runner.plan
+        for phase in () if plan is None else plan.phases:
+            if _phase_moves_pellet_target(phase.document):
+                return (f"Training plan phase {phase.phase_id} moves the pellet target, which is given in the "
+                        "coordinate system, and there is no coordinate system file")
+        return None
+
     def _compile_protocol_trial(
         self,
         token: SessionGeneration,
@@ -7371,6 +7428,11 @@ class AppModel(ObservableObject):
         if document is None or animal is None:
             raise RuntimeError("A selected protocol and subject are required")
         row = self._trial_protocol_schedule.row(trial_id)
+        if diamond is None:
+            # No DCS file (a held-off one refused above): only motor positions can be sent.
+            part = _no_dcs_part(row, animal)
+            if part is not None:
+                raise RuntimeError(_no_dcs_refusal(row.trial_id, part))
         attempts = () if self._trial_ledger is None else self._trial_ledger.attempts
         attempt_id = 1 + max(
             (item.attempt_id for item in attempts if item.trial_id == trial_id),
@@ -7397,6 +7459,8 @@ class AppModel(ObservableObject):
         directive = self._protocol_runner.next_trial_directive(
             self._training_draw_key(trial_id, attempt_id)
         )
+        if diamond is None and directive is not None and any(directive.target_offset_dcs):
+            raise RuntimeError(_no_dcs_refusal(row.trial_id, "a training-plan pellet offset"))
         context = TrialCompileContext(
             session_id=token.session_id,
             session_generation=token.generation,
@@ -11694,10 +11758,11 @@ class AppModel(ObservableObject):
                            "which is unavailable (out of date, or live 3D is off)", animal.name)
             return
         if diamond_cfg is None and animal.is_pellet_dcs:
-            logger.warning("loaded animal with pellet DCS, but no diamond-triangle config, forcing to 0")
-            animal.is_pellet_dcs = False
-            animal.pellet_x = animal.pellet_y = animal.pellet_z = 0
-            self._save_animal_metadata(animal, backup_previous=True, sender="selected_animal")
+            # No DCS file at all: kept, not zeroed or saved, as while held off; it means the
+            # same place once a DCS is measured.
+            logger.warning("Not sending %s's pellet position: it is in the coordinate system, and there is "
+                           "no coordinate system file", animal.name)
+            return
         if animal.is_pellet_dcs:
             assert diamond_cfg is not None
             _xyz = xyz
@@ -12706,9 +12771,10 @@ class AppModel(ObservableObject):
             # the animal's manually configured base position.
             if self._attached_plan is not None or self._protocol_positioning_active:
                 return
-            if animal.is_pellet_dcs and self._dcs_held_off:
-                # A DCS held off (None: stale, or live 3D off) would rewrite the saved DCS
-                # position as a motor one below; it is kept for when DCS is usable again.
+            if animal.is_pellet_dcs and (self._dcs_held_off
+                                         or self._behavior.algorithm.diamond_triangle_config is None):
+                # A DCS held off (None: stale, or live 3D off) or absent would rewrite the saved
+                # DCS position as a motor one below; it is kept for when DCS is usable again.
                 logger.warning("Not saving %s's pellet position from a motor move: the coordinate "
                                "system is unavailable (out of date, or live 3D is off)", animal.name)
                 return

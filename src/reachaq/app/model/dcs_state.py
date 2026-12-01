@@ -109,6 +109,18 @@ def stage_scale_of(index: Optional[CalibrationIndex],
     return scale
 
 
+def invalid_file_reason(cfg: Optional[DiamondTriangleOffsetConfig]) -> Optional[str]:
+    """Why a DCS configuration that loaded is not fully valid (an old version, or a value that
+    is not finite), for DCS_FILE_UNUSABLE; None when it is, or when none loaded."""
+    if cfg is None or cfg.fully_valid:
+        return None
+    if cfg.version != cfg.current_config_version:
+        return f"version {cfg.version}, expected {cfg.current_config_version}"
+    bad = [name for name in ("used_position", "measured_offset", "diamond_coord", "raw_diamond_coord")
+           if not all(math.isfinite(v) for v in getattr(cfg, name))]
+    return f"{', '.join(bad)} not finite"
+
+
 class DcsState(Enum):
     VALID = "valid"
     # measured against another 3D calibration than the active one, or recorded another
