@@ -1411,23 +1411,58 @@ class MainWindow(QMainWindow):
                 self._close_event = None
             self._closing = True
 
-        def execute_close():
-            # First: the stop below can wait on a long session save, and a stepper
-            # still moving runs on (AppModel.on_close stops it too, for a headless close).
-            try:
-                self._app_model.hardware.estop_if_moving("reachAQ is closing")
-            except Exception:
-                logger.exception("Pellet ESTOP on close failed")
-            self._on_capture_start_stop(False)
-            stop_thread = self._stop_capture_thread
-            self._timer_calibrate_diamond_triangle.cancel()
-            if stop_thread is not None:
-                logger.debug("joining stop capture thread")
-                stop_thread.join()
-            self._app_model.on_close()
-            InvokeMethod(self._finish_close)
-        close_thread = threading.Thread(target=execute_close)
+        close_thread = threading.Thread(target=self._execute_close)
         close_thread.start()
+
+    def _execute_close(self):
+        """The close thread: ESTOP, stop the capture, close the model, then finish on the GUI thread."""
+        # First: the stop below can wait on a long session save, and a stepper
+        # still moving runs on (AppModel.on_close stops it too, for a headless close).
+        try:
+            self._app_model.hardware.estop_if_moving("reachAQ is closing")
+        except Exception:
+            logger.exception("Pellet ESTOP on close failed")
+        self._start_capture_stop_on_gui_thread()
+        stop_thread = self._stop_capture_thread
+        self._timer_calibrate_diamond_triangle.cancel()
+        if stop_thread is not None:
+            logger.debug("joining stop capture thread")
+            stop_thread.join()
+        self._app_model.on_close()
+        InvokeMethod(self._finish_close)
+
+    def _start_capture_stop_on_gui_thread(self, *, timeout: float = 10.0) -> bool:
+        """From the close thread: run _on_capture_start_stop(False) on the GUI thread, and wait for it.
+
+        It enables and disables the actions and the System Mode combo and refreshes the UI,
+        which only the GUI thread may do; called from the close thread it changed them while
+        the GUI thread ran, and a close could freeze. It starts the StopAcquisition thread,
+        which the close thread joins next. False when the GUI thread has not run it within
+        `timeout`: the close carries on (AppModel.on_close stops the capture too), and the
+        call, if it runs later, does nothing.
+        """
+        done = threading.Event()
+        lock = threading.Lock()  # it either runs or is abandoned, never both
+        abandoned = False
+
+        def start_stop():
+            with lock:
+                if abandoned:
+                    return
+                try:
+                    self._on_capture_start_stop(False)
+                finally:
+                    done.set()
+
+        InvokeMethod(start_stop)
+        if done.wait(timeout):
+            return True
+        with lock:
+            if done.is_set():
+                return True
+            abandoned = True
+        logger.error("the GUI thread did not start the capture stop within %.0f s; closing without it", timeout)
+        return False
 
     def closeEvent(self, event):
         logger.debug("received closeEvent: %s", event)

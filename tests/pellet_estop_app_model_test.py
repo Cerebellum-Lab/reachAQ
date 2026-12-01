@@ -173,6 +173,9 @@ def test_closing_the_window_stops_a_moving_stage_before_the_capture_stop(monkeyp
         _timer_calibrate_diamond_triangle=SimpleNamespace(cancel=lambda: None),
         _finish_close=lambda: None,
     )
+    window._execute_close = lambda: MainWindow._execute_close(window)
+    # The GUI-thread hand-off itself is close_thread_widgets_test's.
+    window._start_capture_stop_on_gui_thread = lambda: window._on_capture_start_stop(False)
 
     MainWindow.close(window)
 
