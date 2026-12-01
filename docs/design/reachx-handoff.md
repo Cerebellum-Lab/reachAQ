@@ -27,11 +27,12 @@ christielab10's mapping (for reading its old and new sessions side by side):
 | old name | serial | slot (`id`) | new id |
 |---|---|---|---|
 | stimCam | (its own) | 3 | camera1 |
-| camera4 | 26040425 | 4 | camera2 |
+| right | 24152513 | 1 | camera2 |
 | left | 24152533 | 0 | camera3 |
-| right | 24152513 | 1 | camera4 |
+| camera4 | 26040425 | 4 | camera4 |
 
-Note the overlap: the old `camera4` is now `camera2`, and the new `camera4` is the old `right`.
+The order is as of the 2026-11-30 mount fix, when the cameras were moved. Note the overlap: the old
+`right` is now `camera2`, while the old `camera4` keeps the name `camera4` at a different position.
 
 ## 2. Reading reachAQ metadata (schema 4)
 
