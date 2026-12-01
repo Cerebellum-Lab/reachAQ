@@ -380,6 +380,7 @@ def test_a_hand_edited_scale_outside_the_bound_cannot_be_loaded(tmp_path):
 def test_a_dcs_recording_a_scale_under_a_legacy_calibration_is_stale():
     legacy = dataclasses.replace(_dcs(), calibration_id=None)
     assert dcs_state(legacy, None) is DcsState.STALE
+    assert stale_reason(legacy, None) == STAGE_SCALE_RECORDING_BLOCKER
     assert dcs_state(dataclasses.replace(legacy, stage_scale=Offset3DTuple(1, 1, 1)), None) is DcsState.VALID
 
 

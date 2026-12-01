@@ -2688,6 +2688,12 @@ class AppModel(ObservableObject):
         """The loaded DCS configuration is kept but not used: stale, or live 3D is off."""
         return self._dcs_state is DcsState.STALE or not self.live_3d_enabled
 
+    @property
+    def _dcs_unusable(self) -> bool:
+        """A DCS configuration exists but is held off, so DCS values cannot be converted. With
+        none at all (MISSING) DCS-valued offsets are used as motor values, as they always were."""
+        return self._dcs_state is not DcsState.MISSING and self._dcs_held_off
+
     def _resolve_calibration(self, calib_dir: Optional[Path]) -> Tuple[Optional[Path], Optional[str]]:
         """(the folder reload_calib loads, None), or (None, why there is none).
 
@@ -4467,7 +4473,7 @@ class AppModel(ObservableObject):
             # moves given in DCS refuse with "live 3D is off" (_hand_dcs_to_hardware), as
             # with a valid DCS and live 3D off, which records: a stale one need not block.
             blockers.append(self._dcs_stale_reason or STALE_RECORDING_BLOCKER)
-        if self._selected_ordered_protocol is not None and self._dcs_held_off:
+        if self._selected_ordered_protocol is not None and self._dcs_unusable:
             # Its trial targets are DCS values; _compile_protocol_trial refuses them too.
             blockers.append(ORDERED_PROTOCOL_DCS_BLOCKER)
         if self._protocol_runner.protocol_complete:
@@ -7300,7 +7306,7 @@ class AppModel(ObservableObject):
         token: SessionGeneration,
         trial_id: int,
     ):
-        if self._dcs_held_off:
+        if self._dcs_unusable:
             # The DCS is kept but unusable: without it the DCS targets below would be sent
             # as motor positions (no flips, no used_position, no stage scale).
             raise RuntimeError(ORDERED_PROTOCOL_DCS_BLOCKER)

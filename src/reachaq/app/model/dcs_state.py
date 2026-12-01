@@ -158,6 +158,9 @@ def stale_reason(
     if (active_index is not None and _in_frame(cfg, active_index)
             and (cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids))):
         return stage_scale_reason(cfg, active_index, settings)
+    if active_index is None and cfg.calibration_id is None:
+        # Stale under a legacy calibration only by recording a scale other than its 1.
+        return STAGE_SCALE_RECORDING_BLOCKER
     return STALE_RECORDING_BLOCKER
 
 
