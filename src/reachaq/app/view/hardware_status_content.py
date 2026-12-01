@@ -404,10 +404,10 @@ class HardwareStatusContent(ContentWidget):
         if is_enabled:
             rows.extend(inventory.pellet_rows(
                 hardware,
-                can_state=getattr(self._app_model, "hardware_can_state", None),
+                can_state=inventory.read_attr(self._app_model, "hardware_can_state", None),
                 motor_scale=inventory.active_motor_scale(self._app_model),
             ))
-            if getattr(hardware, "pellet_estop", None) and panel_state in {"ok", "warning", "idle"}:
+            if inventory.read_attr(hardware, "pellet_estop", None) and panel_state in {"ok", "warning", "idle"}:
                 panel_state = "error"
                 self._set_enabled("pellet", is_enabled, panel_state)
         self._set_info(
@@ -425,7 +425,7 @@ class HardwareStatusContent(ContentWidget):
         rows.append((
             "GPU read",
             inventory.refresh_age_text(
-                getattr(self._app_model, "hardware_refreshed_wall_time", None)),
+                inventory.read_attr(self._app_model, "hardware_refreshed_wall_time", None)),
             "refresh only",
         ))
         rows.extend(inventory.pose_rows(self._app_model))
@@ -510,7 +510,7 @@ class HardwareStatusContent(ContentWidget):
         self._set_info("calibration", self._format_device_rows(rows), state)
 
     def _refresh_history(self) -> None:
-        events = tuple(getattr(self._app_model, "hardware_events", ()) or ())
+        events = tuple(inventory.read_attr(self._app_model, "hardware_events", ()) or ())
         rows = inventory.history_rows(events, limit=_HISTORY_ROWS)
         if not rows:
             rows = [("-", "-", "no connection changes yet")]
@@ -574,7 +574,7 @@ class HardwareStatusContent(ContentWidget):
     @staticmethod
     def _camera_binding(camera) -> str:
         """Serial, sync role, capture preset and stim mode (hardware_inventory.camera_details)."""
-        if getattr(camera, "camera_source", None) is None:
+        if inventory.read_attr(camera, "camera_source") is None:
             return "not bound"
         return inventory.camera_details(camera)
 

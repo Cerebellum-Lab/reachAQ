@@ -26,7 +26,7 @@ BOOT_CHAIN_FIELDS = ("pellet_boot_chain", "boot_chain")
 def boot_chain_text(hardware) -> Optional[str]:
     """The boot chain the hardware model reports, as text, or None when it reports none."""
     for name in BOOT_CHAIN_FIELDS:
-        value = _read(hardware, name)
+        value = read_attr(hardware, name)
         if value is None or value == "" or value == {}:
             continue
         if isinstance(value, dict):
@@ -37,7 +37,9 @@ def boot_chain_text(hardware) -> Optional[str]:
     return None
 
 
-def _read(obj, name: str, default=None):
+def read_attr(obj, name: str, default=None):
+    """getattr that also falls back on an ObservableObject, whose __getattr__ raises
+    EventsException (not AttributeError) for a name it does not have."""
     try:
         return getattr(obj, name, default)
     except Exception:
@@ -49,17 +51,17 @@ def _read(obj, name: str, default=None):
 
 def camera_display_name(camera) -> str:
     """The camera's id with its nickname beside it, as "camera3 (stimCam)"."""
-    name = str(_read(camera, "name", "") or "camera")
-    nickname = str(_read(camera, "nickname", "") or "")
+    name = str(read_attr(camera, "name", "") or "camera")
+    nickname = str(read_attr(camera, "nickname", "") or "")
     return f"{name} ({nickname})" if nickname and nickname != name else name
 
 
 def camera_serial_of(camera) -> Optional[str]:
-    serial = camera_serial(_read(camera, "active_config"))
+    serial = camera_serial(read_attr(camera, "active_config"))
     if serial:
         return serial
-    source = _read(camera, "camera_source")
-    url = str(_read(source, "url", "") or "")
+    source = read_attr(camera, "camera_source")
+    url = str(read_attr(source, "url", "") or "")
     if url.lower().startswith("spinnaker://"):
         return url[len("spinnaker://"):].split("?", 1)[0].split("/", 1)[0] or None
     return None
@@ -72,14 +74,14 @@ def camera_details(camera) -> str:
     if serial:
         parts.append(f"SN {serial}")
         # The role only means anything for a hardware-synchronized Spinnaker camera.
-        is_primary = _read(camera, "is_primary")
+        is_primary = read_attr(camera, "is_primary")
         if is_primary is not None:
             parts.append("primary" if is_primary else "secondary")
     else:
-        source = _read(camera, "camera_source")
-        parts.append(str(_read(source, "name", "") or _read(source, "url", "") or "not bound"))
-    binning = _read(camera, "effective_capture_binning")
-    shape = _read(camera, "capture_shape")
+        source = read_attr(camera, "camera_source")
+        parts.append(str(read_attr(source, "name", "") or read_attr(source, "url", "") or "not bound"))
+    binning = read_attr(camera, "effective_capture_binning")
+    shape = read_attr(camera, "capture_shape")
     preset = []
     if binning:
         preset.append(f"bin{int(binning)}")
@@ -88,7 +90,7 @@ def camera_details(camera) -> str:
         preset.append(f"{int(cols)}x{int(rows)}")
     if preset:
         parts.append(" ".join(preset))
-    params = _read(_read(camera, "active_config"), "params", None) or {}
+    params = read_attr(read_attr(camera, "active_config"), "params", None) or {}
     if isinstance(params, dict) and params.get("stim_mode") == "stimulation":
         fps = params.get("fps")
         parts.append(f"stim mode{f' {fps} fps' if fps else ''}")
@@ -99,7 +101,7 @@ def configured_camera_serials(cameras: Iterable) -> Tuple[Tuple[str, str], ...]:
     """(display name, serial) of every enabled camera that names a Spinnaker serial."""
     out = []
     for camera in cameras:
-        if not _read(camera, "is_enabled", False):
+        if not read_attr(camera, "is_enabled", False):
             continue
         serial = camera_serial_of(camera)
         if serial:
@@ -134,7 +136,7 @@ def pellet_rows(
             str(can_state.get("error", "") or "no error"),
             str(can_state.get("state", "") or "unknown"),
         ))
-    compatibility = _read(hardware, "firmware_compatibility") or {}
+    compatibility = read_attr(hardware, "firmware_compatibility") or {}
     if not isinstance(compatibility, dict):
         compatibility = {}
     reported = tuple(compatibility.get("reported_capabilities") or ())
@@ -157,27 +159,27 @@ def pellet_rows(
         boot_chain or BOOT_CHAIN_NOT_REPORTED,
         "reported" if boot_chain else "unknown",
     ))
-    estop = _read(hardware, "pellet_estop")
+    estop = read_attr(hardware, "pellet_estop")
     if estop:
         event = estop.get("event", estop) if isinstance(estop, dict) else {}
         rows.append(("ESTOP", str((event or {}).get("reason", "") or "stopped"), "ACTIVE · home to clear"))
     else:
         rows.append(("ESTOP", "not active", "clear"))
-    position = _read(hardware, "last_position")
-    stale = bool(_read(hardware, "pellet_status_timeout_engaged", False))
+    position = read_attr(hardware, "last_position")
+    stale = bool(read_attr(hardware, "pellet_status_timeout_engaged", False))
     if position is not None:
         try:
             x, y, z = (_format_mm(value) for value in position)
             rows.append(("position", f"X {x} · Y {y} · Z {z} mm", "stale" if stale else "live"))
         except (TypeError, ValueError):
             pass
-    configurations = _read(hardware, "motor_configurations")
+    configurations = read_attr(hardware, "motor_configurations")
     limits = []
     for axis in "xyz":
-        pair = _read(configurations, f"{axis}_config")
+        pair = read_attr(configurations, f"{axis}_config")
         config = pair[1] if isinstance(pair, tuple) and len(pair) == 2 else None
-        low = _read(config, "minimum_position")
-        high = _read(config, "maximum_position")
+        low = read_attr(config, "minimum_position")
+        high = read_attr(config, "maximum_position")
         if low is None and high is None:
             continue
         limits.append(
@@ -201,17 +203,17 @@ def pellet_rows(
 
 def calibration_rows(app_model) -> Tuple[List[Row], str]:
     """The active 3D calibration and the DCS state, and the panel state ("ok", "warning", "idle")."""
-    index = _read(app_model, "active_calibration_index")
-    folder = _read(app_model, "active_calibration_dir")
-    dcs = _read(_read(app_model, "dcs_state"), "value", None)
-    live_3d = _read(app_model, "live_3d_enabled")
+    index = read_attr(app_model, "active_calibration_index")
+    folder = read_attr(app_model, "active_calibration_dir")
+    dcs = read_attr(read_attr(app_model, "dcs_state"), "value", None)
+    live_3d = read_attr(app_model, "live_3d_enabled")
     rows: List[Row] = []
     if index is not None:
-        created = _read(index, "created")
+        created = read_attr(index, "created")
         created_text = created.strftime("%Y-%m-%d %H:%M") if hasattr(created, "strftime") else str(created or "?")
-        rows.append(("calibration", str(_read(index, "id", "?")), f"format {_read(index, 'format', '?')}"))
-        rows.append(("created", created_text, str(_read(index, "verdict", "") or "no verdict")))
-        for camera in _read(index, "cameras", None) or ():
+        rows.append(("calibration", str(read_attr(index, "id", "?")), f"format {read_attr(index, 'format', '?')}"))
+        rows.append(("created", created_text, str(read_attr(index, "verdict", "") or "no verdict")))
+        for camera in read_attr(index, "cameras", None) or ():
             if not isinstance(camera, dict):
                 continue
             name = str(camera.get("name", "?"))
@@ -226,7 +228,7 @@ def calibration_rows(app_model) -> Tuple[List[Row], str]:
         rows.append(("calibration", str(getattr(folder, "name", folder)), "legacy"))
     else:
         rows.append(("calibration", "none active", "no 3D"))
-    reasons = _read(app_model, "uncalibrated_reasons") or {}
+    reasons = read_attr(app_model, "uncalibrated_reasons") or {}
     for name, reason in (reasons.items() if isinstance(reasons, dict) else ()):
         rows.append((str(name), "2D only", str(reason)))
     rows.append(("DCS", "coordinate system", dcs or "unknown"))
@@ -244,7 +246,7 @@ def calibration_rows(app_model) -> Tuple[List[Row], str]:
 
 
 def active_motor_scale(app_model) -> Optional[float]:
-    scale = _read(_read(app_model, "active_calibration_index"), "motor_scale")
+    scale = read_attr(read_attr(app_model, "active_calibration_index"), "motor_scale")
     try:
         return None if scale is None else float(scale)
     except (TypeError, ValueError):
@@ -255,10 +257,10 @@ def active_motor_scale(app_model) -> Optional[float]:
 
 
 def pose_rows(app_model) -> List[Row]:
-    inference = _read(app_model, "inference")
-    location = str(_read(inference, "model_location", "") or "")
-    status = _read(inference, "status")
-    status_text = str(_read(status, "name", None) or status or "unknown").lower()
+    inference = read_attr(app_model, "inference")
+    location = str(read_attr(inference, "model_location", "") or "")
+    status = read_attr(inference, "status")
+    status_text = str(read_attr(status, "name", None) or status or "unknown").lower()
     if not location:
         return [("pose model", "not configured", status_text)]
     return [("pose model", location, status_text)]
