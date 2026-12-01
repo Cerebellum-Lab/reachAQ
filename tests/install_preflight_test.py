@@ -394,7 +394,7 @@ def test_cuda_libraries_from_conda_packages_are_a_second_runtime(tmp_path):
     ok, lines = _assess(tmp_path, conda_libraries=libraries)
 
     assert not ok
-    assert "libcudart.so.11.0, libcublasLt.so.11, libcudnn.so.8, libcudnn_ops_infer.so.8" in lines[0]
+    assert "libcublasLt.so.11, libcudart.so.11.0, libcudnn.so.8, libcudnn_ops_infer.so.8" in lines[0]
     assert "libpython" not in lines[0] and "libssl" not in lines[0]
     assert f"conda remove -p {tmp_path / 'env'}" in lines[0]
 
