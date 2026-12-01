@@ -205,13 +205,21 @@ def build(tag: str, repository: Path, out: Path, isolation: bool) -> list[Path]:
                                            INSTALLER_NEEDS if distribution == "reachaq" else ())
             if problems:
                 raise BuildError("the wheels are not releasable:\n  " + "\n  ".join(problems))
-            archive = git(repository, "-c", "core.autocrlf=false", "archive", "--format=tar",
+            # tar.umask 022: the committed 0755/0644, not git's default
+            # group-writable 0775/0664.
+            archive = git(repository, "-c", "core.autocrlf=false", "-c", "tar.umask=022",
+                          "archive", "--format=tar",
                           f"--prefix=reachaq-installer-{version}/", tag, *INSTALLER_PATHS,
                           capture_output=True).stdout
             tarball = temporary / f"reachaq-installer-{version}.tar.gz"
             installer_tarball(archive, tag, tarball)
         finally:
-            git(repository, "worktree", "remove", "--force", str(worktree))
+            # A failed removal must not hide the error that got here.
+            removed = subprocess.run(["git", "-C", str(repository), "worktree", "remove", "--force",
+                                      str(worktree)], check=False)
+            if removed.returncode != 0:
+                print(f"build_release: could not remove the worktree {worktree}; "
+                      "run `git worktree prune`", file=sys.stderr)
 
         out.mkdir(parents=True, exist_ok=True)
         names = []

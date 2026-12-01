@@ -534,7 +534,7 @@ install_desktop_launcher() {
     REACHAQ_INSTALL_ENV="$INSTALL_ENV" \
     REACHAQ_INSTALL_CONFIG_DIR="$INSTALL_CONFIG_DIR" \
     REACHAQ_CONDA_BIN="$CONDA_BIN" \
-        "$SCRIPT_DIR/install-reachaq-desktop.sh"
+        "${INSTALL_REPO:-${SCRIPT_DIR%/tools/install}}/tools/install/install-reachaq-desktop.sh"
 }
 
 # install-reachaq-desktop.sh installs `reachaq` and `reachaq-sync` beside the
@@ -548,7 +548,8 @@ verify_terminal_commands() {
             printf 'Missing terminal command: %s\n' "$bin_dir/reachaq" >&2
             return 1
         fi
-        return 0
+        bash -n "$bin_dir/reachaq"
+        return
     fi
     for command_name in reachaq reachaq-sync; do
         if [ ! -x "$bin_dir/$command_name" ]; then
@@ -947,9 +948,13 @@ PY
 # and are kept. Units not installed stay uninstalled.
 refresh_installed_user_units() {
     local unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+    local units_dir="$PACKAGE_DIR/softmouse_sync/systemd"
     local source name replaced=0
-    for source in "$PACKAGE_DIR"/softmouse_sync/systemd/*.service \
-                  "$PACKAGE_DIR"/softmouse_sync/systemd/*.timer; do
+    if [ -n "$INSTALL_RELEASE" ]; then
+        release_softmouse_units || return
+        units_dir="$RELEASE_DIR/systemd"
+    fi
+    for source in "$units_dir"/*.service "$units_dir"/*.timer; do
         [ -f "$source" ] || continue
         name=${source##*/}
         [ -f "$unit_dir/$name" ] || continue
@@ -971,9 +976,48 @@ refresh_installed_user_units() {
 }
 
 verify_softmouse_systemd_units() {
+    local units_dir="$PACKAGE_DIR/softmouse_sync/systemd"
+    if [ -n "$INSTALL_RELEASE" ]; then
+        release_softmouse_units || return
+        units_dir="$RELEASE_DIR/systemd"
+    fi
     systemd-analyze --user verify \
-        "$PACKAGE_DIR/softmouse_sync/systemd/reachaq-softmouse-publisher.service" \
-        "$PACKAGE_DIR/softmouse_sync/systemd/reachaq-softmouse-publisher.timer"
+        "$units_dir/reachaq-softmouse-publisher.service" \
+        "$units_dir/reachaq-softmouse-publisher.timer"
+}
+
+# The release's SoftMouse units, in RELEASE_DIR/systemd, with the checkout
+# working directory (%h/Documents/reachAQ) replaced by the home directory: a
+# release host has no checkout, and `python -m` needs none.
+release_softmouse_units() {
+    local target="$RELEASE_DIR/systemd" source
+    mkdir -p "$target" || return
+    for source in "$PACKAGE_DIR"/softmouse_sync/systemd/*.service \
+                  "$PACKAGE_DIR"/softmouse_sync/systemd/*.timer; do
+        [ -f "$source" ] || continue
+        sed 's|^WorkingDirectory=%h/Documents/reachAQ$|WorkingDirectory=%h|' \
+            "$source" > "$target/${source##*/}" || return
+    done
+}
+
+# C1 of the release-mode review: the application reads data from the
+# repository root (config/pellet-firmware-compatibility.yaml, through
+# FirmwareCompatibilityPolicy.load) that a wheel does not carry. Building the
+# hardware model needs it, so a release install whose wheel lacks it cannot
+# start; this says so rather than passing the install.
+verify_release_runtime_data() {
+    conda_run python - <<'PY'
+from reachaq.app.model.firmware_compatibility import FirmwareCompatibilityPolicy
+
+try:
+    FirmwareCompatibilityPolicy.load()
+except FileNotFoundError as error:
+    raise SystemExit(
+        f"The installed package cannot find its runtime data: {error.filename}. "
+        "This release's wheel does not carry it; the application cannot build its hardware model."
+    )
+print("Pellet firmware compatibility policy loads from the installed package")
+PY
 }
 
 run_focused_tests() {
@@ -1119,7 +1163,13 @@ if [ -n "$INSTALL_RELEASE" ]; then
     run_step "Verify installed release versions" verify_installed_release
 fi
 run_step "Install reachAQ desktop launcher and terminal commands" install_desktop_launcher
-run_step "Verify reachaq and reachaq-sync commands" verify_terminal_commands
+if [ -n "$INSTALL_RELEASE" ]; then
+    run_step "Verify reachaq command" verify_terminal_commands
+    skip_step "Verify reachaq-sync command" \
+        "$RELEASE_SKIPPED: not installed; a release install is updated by a newer release's installer"
+else
+    run_step "Verify reachaq and reachaq-sync commands" verify_terminal_commands
+fi
 
 begin_category "Pose engine GPU runtimes"
 run_step "Verify one CUDA runtime per engine" verify_single_cuda_runtime
@@ -1170,6 +1220,7 @@ run_step "Verify headless CLI" conda_run reachaq-headless -h
 run_step "Verify SoftMouse systemd units" verify_softmouse_systemd_units
 if [ -n "$INSTALL_RELEASE" ]; then
     skip_step "Run focused non-hardware tests" "$RELEASE_SKIPPED: the tests do not ship in the wheel"
+    run_step "Verify release runtime data" verify_release_runtime_data
     run_step "Remove release download" remove_release_download
 else
     run_step "Run focused non-hardware tests" run_focused_tests

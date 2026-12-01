@@ -123,7 +123,8 @@ check_installed_release() {
 if [ -n "$INSTALL_RELEASE" ]; then
     begin_category "Release"
     run_step "Check GitHub token" check_release_token
-    INSTALL_PYTHON=$(conda_run python -c 'import sys; print("%d.%d" % sys.version_info[:2])' \
+    INSTALL_PYTHON=$(env -u REACHAQ_UPDATER_GITHUB_TOKEN "$CONDA_BIN" run -n "$INSTALL_ENV" \
+        python -c 'import sys; print("%d.%d" % sys.version_info[:2])' \
         | tail -n 1)
     run_step "Download and verify release $INSTALL_RELEASE" fetch_release
     run_step "Check installed reachaq is $RELEASE_TAG" check_installed_release

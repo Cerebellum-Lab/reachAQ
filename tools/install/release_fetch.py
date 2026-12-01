@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -68,6 +69,9 @@ class ReleaseError(Exception):
 
 def read_token() -> str:
     token = os.environ.get(TOKEN_VARIABLE, "").strip()
+    if token and not all(33 <= ord(character) < 127 for character in token):
+        raise ReleaseError(f"{TOKEN_VARIABLE} holds characters a GitHub token cannot have "
+                           "(spaces or control characters); set it again.")
     if not token:
         raise ReleaseError(
             f"{TOKEN_VARIABLE} is not set. Release mode downloads the release from the private "
@@ -95,6 +99,35 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _same_origin(url: str, base: str) -> bool:
+    one, two = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base)
+    return (one.scheme, one.netloc) == (two.scheme, two.netloc)
+
+
+class _SecureRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows only redirects to https (or loopback http, for the test stand-in).
+
+    SHA256SUMS comes the same way as the wheels, so a redirect downgraded to
+    http would let both be replaced together.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urlsplit(newurl)
+        if target.scheme != "https" and not (
+                target.scheme == "http" and _is_loopback(target.hostname or "")):
+            raise ReleaseError(f"GitHub redirected a download to {target.scheme}://{target.hostname}; "
+                               "only https is followed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _opener(base: str):
+    handlers = [_SecureRedirects()]
+    if _is_loopback(urllib.parse.urlsplit(base).hostname or ""):
+        # A test stand-in: keep its requests (and token) away from any proxy.
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers)
 
 
 def _request(url: str, token: str, accept: str) -> urllib.request.Request:
@@ -131,24 +164,32 @@ def fetch_release_metadata(base: str, repository: str, release: str, token: str)
         path = f"/repos/{repository}/releases/tags/{urllib.parse.quote(release)}"
         what = f"release {release}"
     try:
-        with urllib.request.urlopen(_request(base + path, token, "application/vnd.github+json"),
-                                    timeout=TIMEOUT_SECONDS) as response:
-            return json.load(response)
+        with _opener(base).open(_request(base + path, token, "application/vnd.github+json"),
+                                timeout=TIMEOUT_SECONDS) as response:
+            metadata = json.load(response)
     except urllib.error.HTTPError as error:
         raise _http_failure(error, what, repository) from None
     except (urllib.error.URLError, OSError) as error:
         raise ReleaseError(f"Cannot reach the GitHub API at {base}: {error}") from None
-    except ValueError:
+    except (ValueError, http.client.HTTPException):
         raise ReleaseError(f"The GitHub API at {base} did not answer with JSON for {what}") from None
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("assets", []), list):
+        raise ReleaseError(f"The GitHub API at {base} answered {what} with an unexpected document")
+    return metadata
 
 
-def download_asset(asset: dict, destination: Path, token: str, repository: str) -> str:
+def download_asset(asset: dict, destination: Path, token: str, repository: str,
+                   base: str) -> str:
     """Streams the asset to destination; returns its sha256 hex digest."""
+    url = asset.get("url") if isinstance(asset, dict) else None
+    if not isinstance(url, str) or not _same_origin(url, base):
+        raise ReleaseError(f"Asset {asset.get('name') if isinstance(asset, dict) else asset!r} "
+                           f"is not served by {base}; not sending the token elsewhere")
     digest = hashlib.sha256()
     size = 0
     try:
-        with urllib.request.urlopen(_request(asset["url"], token, "application/octet-stream"),
-                                    timeout=TIMEOUT_SECONDS) as response, \
+        with _opener(base).open(_request(url, token, "application/octet-stream"),
+                                timeout=TIMEOUT_SECONDS) as response, \
                 open(destination, "wb") as stream:
             while True:
                 block = response.read(1 << 20)
@@ -159,7 +200,7 @@ def download_asset(asset: dict, destination: Path, token: str, repository: str) 
                 size += len(block)
     except urllib.error.HTTPError as error:
         raise _http_failure(error, f"asset {asset['name']}", repository) from None
-    except (urllib.error.URLError, OSError) as error:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
         raise ReleaseError(f"Downloading {asset['name']} failed: {error}") from None
     print(f"Downloaded {asset['name']} ({size} bytes)")
     return digest.hexdigest()
@@ -330,7 +371,8 @@ def _fetch(release, dest, python, installer_version, token) -> str:
             f"Install {tag} with its own installer (reachaq-installer-{tag[1:]}.tar.gz).")
     version = match["version"]
 
-    assets = {asset["name"]: asset for asset in metadata.get("assets", [])}
+    assets = {asset["name"]: asset for asset in metadata.get("assets", [])
+              if isinstance(asset, dict) and isinstance(asset.get("name"), str)}
     # ReachX's check: every wheel in the release carries the tag's version.
     for name in sorted(assets):
         wheel = WHEEL_PATTERN.match(name)
@@ -343,12 +385,15 @@ def _fetch(release, dest, python, installer_version, token) -> str:
     if missing:
         raise ReleaseError(f"Release {tag} is missing {', '.join(missing)}")
 
-    download_asset(assets[CHECKSUMS], dest / CHECKSUMS, token, repository)
-    sums = parse_checksums((dest / CHECKSUMS).read_text(encoding="utf-8"))
+    download_asset(assets[CHECKSUMS], dest / CHECKSUMS, token, repository, base)
+    try:
+        sums = parse_checksums((dest / CHECKSUMS).read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        raise ReleaseError(f"{CHECKSUMS} is not text") from None
     # Every file is downloaded and verified before any is checked further or
     # unpacked; nothing from the release is used until all of them pass.
     for name in wanted:
-        digest = download_asset(assets[name], dest / name, token, repository)
+        digest = download_asset(assets[name], dest / name, token, repository, base)
         try:
             verify_checksum(name, digest, sums)
         except ReleaseError:

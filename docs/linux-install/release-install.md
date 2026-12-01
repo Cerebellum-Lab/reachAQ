@@ -62,6 +62,12 @@ The installer of a release installs that release and no other. It:
 - reports Git LFS, the focused tests and `reachaq-sync` as SKIPs naming
   release mode: they need a checkout. The report names the release instead of
   a repository;
+- installs the SoftMouse units (when already installed) with the home
+  directory as their working directory, since there is no checkout;
+- checks the installed package can load the data it reads at start
+  (`Verify release runtime data`). Until that data ships inside the wheel
+  (the pellet firmware compatibility list is read from the repository's
+  `config/`), this step fails: a release install cannot yet start the app;
 - removes the downloads when it finishes or stops.
 
 The token is used only to talk to `api.github.com`. It is never printed, in

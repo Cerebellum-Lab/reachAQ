@@ -499,3 +499,115 @@ def test_reachaq_sync_explains_a_release_install(tmp_path):
 
     assert completed.returncode == 2
     assert "installed from a release, not a checkout" in completed.stderr
+
+
+# --- executed checks (review follow-up) ---------------------------------------------
+
+def _cut(script, name):
+    source = script.read_text()
+    body = source[source.index(f"{name}() {{"):]
+    return body[:body.index("\n}\n") + 3]
+
+
+def _dist(env_root, name, version, editable=False):
+    info = env_root / f"{name.replace('-', '_')}-{version}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    if editable:
+        (info / "direct_url.json").write_text(
+            '{"url": "file:///checkout", "dir_info": {"editable": true}}')
+
+
+@pytest.mark.parametrize("dists,ok,message", [
+    ([("reachaq", VERSION, False), ("reachaq-pose-yolo", VERSION, False)], True,
+     f"reachaq-pose-yolo {VERSION} installed from the release"),
+    ([("reachaq", "9.0.0", False), ("reachaq-pose-yolo", VERSION, False)], False,
+     f"reachaq 9.0.0 is installed, not the release's {VERSION}"),
+    ([("reachaq", VERSION, True), ("reachaq-pose-yolo", VERSION, False)], False,
+     "reachaq is still an editable install of file:///checkout"),
+])
+def test_verify_installed_release_checks_version_and_editable(tmp_path, dists, ok, message):
+    conda, envs, env = _fake_conda(tmp_path)
+    root = _make_env(envs, "reachaq")
+    for name, version, editable in dists:
+        _dist(root, name, version, editable)
+
+    completed = _source_lib(
+        f'RELEASE_VERSION={VERSION}; PLUGINS_TO_RESTORE=(yolo)\n'
+        + _cut(MAIN_SCRIPT, "verify_installed_release")
+        + 'verify_installed_release; echo "status=$?"\n', env, conda)
+
+    assert ("status=0" in completed.stdout) is ok, completed.stdout + completed.stderr
+    assert message in completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize("installed,ok", [(VERSION, True), ("9.0.0", False)])
+def test_plugin_installer_refuses_another_reachaq_release(tmp_path, installed, ok):
+    conda, envs, env = _fake_conda(tmp_path)
+    _dist(_make_env(envs, "reachaq"), "reachaq", installed)
+
+    completed = _source_lib(
+        f'RELEASE_VERSION={VERSION}; RELEASE_TAG={TAG}\n'
+        + _cut(PLUGIN_SCRIPT, "check_installed_release")
+        + 'check_installed_release; echo "status=$?"\n', env, conda)
+
+    assert ("status=0" in completed.stdout) is ok, completed.stdout + completed.stderr
+    if not ok:
+        assert f"The environment has reachaq 9.0.0, not {VERSION}" in completed.stderr
+
+
+def test_fetch_release_leaves_no_token_for_later_steps(tmp_path, github):
+    server = github(_make_release(tmp_path))
+    conda, envs, env = _fake_conda(tmp_path)
+    env.update(_env(server), TMPDIR=str(tmp_path))
+
+    completed = _source_lib(
+        f'SCRIPT_DIR="{INSTALL_DIR}"; INSTALL_RELEASE={TAG}; INSTALL_PYTHON=3.10\n'
+        'fetch_release || exit 5\n'
+        'echo "tag=$RELEASE_TAG package=$PACKAGE_DIR"\n'
+        'env | grep -c "^REACHAQ_UPDATER_GITHUB_TOKEN=" || true\n'
+        'remove_release_download\n', env, conda)
+
+    assert completed.returncode == 0, completed.stderr
+    assert f"tag={TAG} " in completed.stdout
+    assert completed.stdout.splitlines()[-2] == "0"
+    _assert_no_token(completed.stdout, completed.stderr)
+
+
+def test_an_installer_release_version_file_must_match_the_release(tmp_path, github):
+    server = github(_make_release(tmp_path))
+    conda, envs, env = _fake_conda(tmp_path)
+    env.update(_env(server), TMPDIR=str(tmp_path))
+
+    completed = _source_lib(
+        f'SCRIPT_DIR="{INSTALL_DIR}"; INSTALL_RELEASE=latest; INSTALLER_RELEASE=v9.0.0\n'
+        'fetch_release; echo "status=$?"\n', env, conda)
+
+    assert "status=1" in completed.stdout
+    assert "This installer is from release v9.0.0" in completed.stderr
+
+
+def test_an_asset_on_another_host_never_gets_the_token(tmp_path):
+    module = _load_fetch_module()
+    asset = {"name": "x.whl", "url": "https://elsewhere.example/x.whl"}
+
+    with pytest.raises(module.ReleaseError, match="not sending the token elsewhere"):
+        module.download_asset(asset, tmp_path / "x.whl", TOKEN, "o/r", "https://api.github.com")
+
+
+def test_release_softmouse_units_start_from_home(tmp_path):
+    package = tmp_path / "package/reachaq"
+    units = package / "softmouse_sync/systemd"
+    units.mkdir(parents=True)
+    source = REPO_ROOT / "src/reachaq/softmouse_sync/systemd/reachaq-softmouse-publisher.service"
+    (units / source.name).write_text(source.read_text())
+    conda, envs, env = _fake_conda(tmp_path)
+
+    completed = _source_lib(
+        f'RELEASE_DIR="{tmp_path}"; PACKAGE_DIR="{package}"\n'
+        + _cut(MAIN_SCRIPT, "release_softmouse_units") + "release_softmouse_units\n", env, conda)
+
+    assert completed.returncode == 0, completed.stderr
+    unit = (tmp_path / "systemd" / source.name).read_text()
+    assert "WorkingDirectory=%h\n" in unit and "Documents/reachAQ" not in unit
+    assert "WorkingDirectory=%h/Documents/reachAQ" in source.read_text()  # checkout unit unchanged
