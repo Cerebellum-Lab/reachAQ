@@ -18,6 +18,7 @@ from reachaq.core.capture import CaptureProcessStatus
 from reachaq.pyside import CardWidget
 from reachaq.pyside.content_widget import ContentWidget, invoke_method
 from reachaq.app.model import hardware_inventory as inventory
+from reachaq.app.model.hardware_model import HardwareModel
 from reachaq.app.model.subsystem_status import SubsystemId, SubsystemState
 
 #: High-rate events (stage positions at the status-frame rate, history bursts) rebuild the
@@ -410,9 +411,13 @@ class HardwareStatusContent(ContentWidget):
             if inventory.read_attr(hardware, "pellet_estop", None) and panel_state in {"ok", "warning", "idle"}:
                 panel_state = "error"
                 self._set_enabled("pellet", is_enabled, panel_state)
-            chain = inventory.read_attr(hardware, inventory.BOOT_CHAIN_FIELD)
-            if chain is not None and inventory.read_attr(chain, "read_error") and panel_state == "ok":
-                # A boot-region read failed: the boot chain shown is incomplete.
+            chain = inventory.read_attr(hardware, "pellet_boot_chain")
+            # Connected but its HOME not yet acknowledged, or a boot-region read failed (the
+            # boot chain shown is incomplete): a warning until it clears.
+            if panel_state == "ok" and (
+                inventory.read_attr(hardware, "pellet_ready") is False
+                or bool(inventory.read_attr(chain, "read_error"))
+            ):
                 panel_state = "warning"
                 self._set_enabled("pellet", is_enabled, panel_state)
         self._set_info(
@@ -801,7 +806,8 @@ class HardwareStatusContent(ContentWidget):
             "can_connection_state",
             "pellet_estop",
             "firmware_compatibility",
-            inventory.BOOT_CHAIN_FIELD,
+            HardwareModel.PELLET_BOOT_CHAIN_PROPERTY,
+            HardwareModel.PELLET_READY_PROPERTY,
         }:
             self._refresh_status()
         elif property_name == "pos_xyz":

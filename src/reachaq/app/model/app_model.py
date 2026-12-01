@@ -4439,6 +4439,8 @@ class AppModel(ObservableObject):
             tracker.observe_pellet_version(value)
         elif name == hard.DEVICE_PELLET_STATUS_TIMEOUT_ENGAGED:
             tracker.observe_status_timeout(bool(value))
+        elif name == hard.PELLET_READY_PROPERTY:
+            tracker.observe_pellet_ready(bool(value))
         elif name == hard.PELLET_ESTOP_PROPERTY:
             tracker.observe_estop(value)
         elif name == hard.PELLET_DRIVER_FAULT_PROPERTY:

@@ -180,3 +180,11 @@ def test_session_keeps_events_since_record_and_caps_them():
         session.add_hardware_event({"index": index})
     assert len(session.hardware_events) == MAX_HARDWARE_EVENTS
     assert session.hardware_events[-1] == {"index": MAX_HARDWARE_EVENTS + 4}
+
+
+def test_pellet_ready_transitions_are_logged_once():
+    tracker, log = _tracker()
+    for ready in (False, True, True, False, False, True):
+        tracker.observe_pellet_ready(ready)
+    assert [event.detail.split(":")[0] for event in log.events()] == ["ready", "not ready", "ready"]
+    assert all(event.source == "pellet" and event.kind is HardwareEventKind.INFO for event in log.events())

@@ -7,6 +7,7 @@ import pytest
 from reachaq.app.model import hardware_inventory as inventory
 from reachaq.app.model.hardware_tracking import HardwareEventKind, HardwareEventLog
 from reachaq.core import Offset3DTuple
+from reachaq.device.device_interface import PelletBootChain
 
 
 def _camera(name, serial=None, *, nickname="", primary=False, binning=None, shape=(1080, 1440),
@@ -109,21 +110,24 @@ def test_pellet_rows_before_connect_and_with_an_estop():
 
 
 def _boot_chain(**values):
-    # Stands in for reachaq.device.PelletBootChain, which this branch does not import.
     fields = dict(stage0_present=True, mcuboot_valid=True, descriptor_sequence=12,
-                  mcuboot_sha256_prefix="deadbeef", running_build_number=42, read_error=False,
+                  mcuboot_sha256_prefix="deadbeef", running_build_number=0, read_error=False,
                   flags=0x07)
     fields.update(values)
-    return SimpleNamespace(**fields)
+    return PelletBootChain(**fields)
 
 
 @pytest.mark.parametrize("chain, text, status", [
-    (_boot_chain(), "stage 0 present · MCUboot valid seq 12 sha256 deadbeef · build 42", "reported"),
+    (_boot_chain(), "stage 0 present · MCUboot valid seq 12 sha256 deadbeef · build +0 (release)",
+     "reported"),
+    (_boot_chain(running_build_number=1),
+     "stage 0 present · MCUboot valid seq 12 sha256 deadbeef · build +1 (migration image)",
+     "reported"),
     (_boot_chain(mcuboot_valid=False, descriptor_sequence=None, mcuboot_sha256_prefix=None,
                  running_build_number=None),
      "stage 0 present · MCUboot invalid", "reported"),
-    (_boot_chain(stage0_present=False, read_error=True),
-     "stage 0 absent · MCUboot valid seq 12 sha256 deadbeef · build 42", "read error: incomplete"),
+    (_boot_chain(stage0_present=False, read_error=True, running_build_number=7),
+     "stage 0 absent · MCUboot valid seq 12 sha256 deadbeef · build +7", "read error: incomplete"),
 ])
 def test_boot_chain_shows_what_the_model_reports(chain, text, status):
     rows = inventory.pellet_rows(SimpleNamespace(pellet_boot_chain=chain))
@@ -134,6 +138,16 @@ def test_boot_chain_none_or_missing_is_not_reported():
     for hardware in (SimpleNamespace(pellet_boot_chain=None), SimpleNamespace()):
         assert _row(inventory.pellet_rows(hardware), "boot chain") == (
             "boot chain", "not reported by host", "unknown")
+
+
+@pytest.mark.parametrize("values, expected", [
+    (dict(pellet_ready=True, pellet_version="2.4.0"), ("ready", "connect HOME acknowledged", "ready")),
+    (dict(pellet_ready=False, pellet_version="2.4.0"), ("ready", "connecting / homing", "not ready")),
+    (dict(pellet_ready=False, pellet_version=""), ("ready", "not connected", "not ready")),
+])
+def test_pellet_ready_row(values, expected):
+    assert _row(inventory.pellet_rows(SimpleNamespace(**values)), "ready") == expected
+    assert not any(row[0] == "ready" for row in inventory.pellet_rows(SimpleNamespace()))
 
 
 def test_calibration_rows_name_the_calibration_cameras_and_stale_dcs():

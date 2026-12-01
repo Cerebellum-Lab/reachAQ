@@ -13,44 +13,51 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 from reachaq.app.model.calibration_geometry import camera_serial
 from reachaq.app.model.hardware_tracking import HardwareEvent
+from reachaq.device.device_interface import PelletBootChain
 
 Row = Tuple[str, str, str]
 
-#: Shown while the hardware model reports no boot chain: disconnected, firmware before 2.4.0,
-#: no stage-0 layout, no answer, or a model without the field (docs/design/hardware-section.md 5.3).
+#: Shown while HardwareModel.pellet_boot_chain is None: disconnected, firmware before 2.4.0,
+#: a 2.4.0 board without the stage-0 layout, or no answer (docs/design/hardware-section.md 5.3).
 BOOT_CHAIN_NOT_REPORTED = "not reported by host"
-#: HardwareModel.pellet_boot_chain (Optional[PelletBootChain]) and its property-change name.
-BOOT_CHAIN_FIELD = "pellet_boot_chain"
+#: PelletBootChain.running_build_number: the semver build of the running 2.4.0 image.
+_BUILD_NAMES = {0: "release", 1: "migration image"}
 
 
 def boot_chain_row(hardware) -> Row:
-    """The pellet board's boot chain row from HardwareModel.pellet_boot_chain.
-
-    Read by attribute (stage0_present, mcuboot_valid, descriptor_sequence,
-    mcuboot_sha256_prefix, running_build_number, read_error) rather than by importing
-    PelletBootChain, so this works with and without the model that defines it."""
-    chain = read_attr(hardware, BOOT_CHAIN_FIELD)
-    if chain is None:
+    """The pellet board's boot chain row, from HardwareModel.pellet_boot_chain."""
+    chain = read_attr(hardware, "pellet_boot_chain")
+    if not isinstance(chain, PelletBootChain):
         return ("boot chain", BOOT_CHAIN_NOT_REPORTED, "unknown")
-    parts = ["stage 0 " + ("present" if read_attr(chain, "stage0_present") else "absent")]
-    if read_attr(chain, "mcuboot_valid"):
+    parts = ["stage 0 " + ("present" if chain.stage0_present else "absent")]
+    if chain.mcuboot_valid:
         mcuboot = "MCUboot valid"
-        sequence = read_attr(chain, "descriptor_sequence")
-        prefix = read_attr(chain, "mcuboot_sha256_prefix")
-        if sequence is not None:
-            mcuboot += f" seq {sequence}"
-        if prefix:
-            mcuboot += f" sha256 {prefix}"
+        if chain.descriptor_sequence is not None:
+            mcuboot += f" seq {chain.descriptor_sequence}"
+        if chain.mcuboot_sha256_prefix:
+            mcuboot += f" sha256 {chain.mcuboot_sha256_prefix}"
         parts.append(mcuboot)
     else:
         parts.append("MCUboot invalid")
-    build = read_attr(chain, "running_build_number")
+    build = chain.running_build_number
     if build is not None:
-        # Raw: release vs migration image (release + 1) needs the release's own build number,
-        # which the report does not carry, so it is not guessed here.
-        parts.append(f"build {build}")
-    status = "read error: incomplete" if read_attr(chain, "read_error") else "reported"
+        name = _BUILD_NAMES.get(build)
+        parts.append(f"build +{build}" + (f" ({name})" if name else ""))
+    status = "read error: incomplete" if chain.read_error else "reported"
     return ("boot chain", " · ".join(parts), status)
+
+
+def pellet_ready_row(hardware) -> Optional[Row]:
+    """HardwareModel.pellet_ready: True only once this connection's HOME was acknowledged.
+    None for a model without it."""
+    ready = read_attr(hardware, "pellet_ready")
+    if ready is None:
+        return None
+    if ready:
+        return ("ready", "connect HOME acknowledged", "ready")
+    if read_attr(hardware, "pellet_version"):
+        return ("ready", "connecting / homing", "not ready")
+    return ("ready", "not connected", "not ready")
 
 
 def read_attr(obj, name: str, default=None):
@@ -169,6 +176,9 @@ def pellet_rows(
     release = str(compatibility.get("hardware_release", "") or "")
     if qualification or release:
         rows.append(("qualification", release or "-", qualification or "unknown"))
+    ready_row = pellet_ready_row(hardware)
+    if ready_row is not None:
+        rows.append(ready_row)
     rows.append(boot_chain_row(hardware))
     estop = read_attr(hardware, "pellet_estop")
     if estop:

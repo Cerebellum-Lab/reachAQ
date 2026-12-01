@@ -129,14 +129,14 @@ predates the tracker.
    event at INFO.
 2. **Positions in the panel**: from the existing status frames, redrawn at most 4 times a
    second (250 ms coalescing). No new CAN traffic.
-3. **Pellet boot chain**: the pellet-idle work adds the connect-time query and exposes it as
-   `HardwareModel.pellet_boot_chain` (`Optional[PelletBootChain]`, changes published as
-   `pellet_boot_chain`). This branch reads its fields by name without importing the type, so it
-   works before and after that merge: stage 0 present/absent, MCUboot valid (descriptor
-   sequence, SHA-256 prefix) or invalid, the running build number, and `read_error` as a warning
-   (row and header). None, or a model without the field, shows "not reported by host". The
-   build number is shown raw: telling the migration image (release + 1) from the release needs
-   the release's build number, which the report does not carry. It adds no CAN query.
+3. **Pellet boot chain**: read from `HardwareModel.pellet_boot_chain` (`Optional[PelletBootChain]`,
+   queried once at connect by the pellet model; change event `PELLET_BOOT_CHAIN_PROPERTY`). Shown:
+   stage 0 present/absent, MCUboot valid (descriptor sequence, SHA-256 prefix) or invalid, the
+   running build (`+0` release, `+1` migration image), and `read_error` as a warning (row and
+   header). None shows "not reported by host". This branch adds no CAN query.
+   **Pellet ready**: `HardwareModel.pellet_ready` (`PELLET_READY_PROPERTY`), True only once the
+   connect HOME is acknowledged, is a row ("connecting / homing" vs "ready"; the header is a
+   warning while connected and not ready), and each transition is an `info` history event.
 4. **IO module**: no section until `feat/io-module-host` merges.
 5. **Refresh-only values**: the GPU (`nvidia-smi`) and device discovery are read only by a
    refresh, never automatically and never during a recording.

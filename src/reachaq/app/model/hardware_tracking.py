@@ -133,6 +133,7 @@ class HardwareTracker:
         self._pellet_version: Optional[str] = None
         self._status_timeout = False
         self._estop = False
+        self._pellet_ready: Optional[bool] = None
         self._driver_faults: Tuple[str, ...] = ()
         self._presence: Dict[str, bool] = {}
         self._calibration_id: Optional[str] = None
@@ -232,6 +233,18 @@ class HardwareTracker:
                 pending.append(("pellet", HardwareEventKind.INFO, f"firmware {previous} -> {version}"))
             elif previous:
                 pending.append(("pellet", HardwareEventKind.DISCONNECT, "board disconnected"))
+        self._flush(pending)
+
+    def observe_pellet_ready(self, ready: bool) -> None:
+        """HardwareModel.pellet_ready: the connection's configuration and HOME are done."""
+        ready = bool(ready)
+        pending: _Pending = []
+        with self._lock:
+            previous, self._pellet_ready = self._pellet_ready, ready
+            if ready and not previous:
+                pending.append(("pellet", HardwareEventKind.INFO, "ready: connect HOME acknowledged"))
+            elif previous and not ready:
+                pending.append(("pellet", HardwareEventKind.INFO, "not ready: connecting, reloading or disconnected"))
         self._flush(pending)
 
     def observe_status_timeout(self, engaged: bool) -> None:
