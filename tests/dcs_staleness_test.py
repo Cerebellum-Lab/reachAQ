@@ -374,6 +374,47 @@ def test_the_dcs_calibration_records_the_active_calibration_and_clears_stale(
     assert cfg is not None and cfg.calibration_id == index.id and cfg.raw_diamond_coord == raw_diamond
 
 
+def test_a_dcs_run_whose_calibration_reload_fails_tells_the_operator_to_restart(
+        app_model, stale, dcs_path, user_pref, monkeypatch):
+    # The reload ran from a Qt slot: its exception reached only sys.excepthook, and the
+    # operator saw the success box and nothing else. The install flow's message is shown.
+    def reload_fails(_folder):
+        raise OSError("stereo_params.pickle is missing")
+
+    monkeypatch.setattr(app_model, "reload_calib", reload_fails)
+    information, boxes = [], []
+    monkeypatch.setattr(main_window_module, "QMessageBox", SimpleNamespace(
+        information=lambda *args, **kwargs: information.append(args[1:3]),
+        StandardButton=QMessageBox.StandardButton,
+        Icon=QMessageBox.Icon,
+    ))
+    window = SimpleNamespace(
+        _app_model=app_model,
+        _preferences=user_pref,
+        _timer_calibrate_diamond_triangle=mock.Mock(),
+        _post_api_event=lambda kind, *args: None,
+        _show_msg_box=lambda title, text, icon: boxes.append((title, text, icon)),
+    )
+    dcs_path.unlink(missing_ok=True)
+
+    MainWindow._handle_diamond_triangle_calib_run(
+        window,
+        positions=[Offset3DTuple(7.0, 4.5, 6.5)] * 10,
+        offsets=[Offset3DTuple(4.0, -33.0, -8.0)] * 10,
+        diamond_locs3d=[Offset3DTuple(0.1, 0.2, 0.3)] * 10,
+        raw_diamond_3d=[Offset3DTuple(3.0, -19.0, 0.5)] * 10,
+    )
+
+    assert dcs_path.exists(), "the measured coordinate system is saved for the restart"
+    assert len(boxes) == 1
+    title, text, icon = boxes[0]
+    assert icon == QMessageBox.Icon.Warning
+    assert "could not be loaded: stereo_params.pickle is missing" in text
+    assert "Restart the app" in text
+    # Not applied over a calibration that did not load.
+    assert app_model.dcs_state is DcsState.STALE
+
+
 def test_the_dcs_calibration_writes_into_the_active_calibration_folder(
         app_model, dcs_path, user_pref, system_config, trainer_config_dir, tmp_path, monkeypatch):
     # The active calibration is not the default folder (the app was given another one).

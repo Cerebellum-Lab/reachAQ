@@ -810,7 +810,20 @@ class MainWindow(QMainWindow):
         logger.info("Wrote new camera-offsets %s to file %s", cam_offsets, cam_offsets_path)
         #
         app_model = self._app_model
-        app_model.reload_calib(calib_dir)
+        try:
+            app_model.reload_calib(calib_dir)
+        except Exception as err:
+            # As after an install: reload_calib has turned live 3D off, and the saved
+            # coordinate system is loaded with the calibration on the next start.
+            # Raised from this slot it reached only sys.excepthook.
+            logger.exception("coordinate system saved, but calibration %s could not be loaded", calib_dir)
+            reason = str(err) or type(err).__name__
+            self._show_msg_box(
+                "3D calibration not loaded",
+                f"Coordinate system saved, but the 3D calibration could not be loaded: {reason}. "
+                "Restart the app.",
+                QMessageBox.Icon.Warning)
+            return
         algo = app_model.behavior.algorithm
         algo.diamond_triangle_config = new_cfg
         # Measured against the active calibration, so a stale DCS is valid again and its
