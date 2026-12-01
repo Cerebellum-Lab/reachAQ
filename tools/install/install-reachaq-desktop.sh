@@ -7,7 +7,8 @@
 # Any failed command stops it, naming the line and the command; it exits with
 # that command's status. Before this, only `set -u` was set, so a failed copy
 # was passed over and the script still exited 0. The commands that may fail
-# without harm say so with `|| true`.
+# without harm say so with `|| true`. A desktop entry that
+# desktop-file-validate rejects stops it too.
 
 set -euo pipefail
 trap 'status=$?; printf "install-reachaq-desktop.sh: stopped at line %d (exit %d): %s\n" "$LINENO" "$status" "$BASH_COMMAND" >&2' ERR

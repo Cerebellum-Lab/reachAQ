@@ -47,8 +47,10 @@ for that release. Before adding it, check on that release:
 - the apt package names in `apt_install_base` (`reachaq-linux-install.sh`);
 - that the NI-DAQmx and PEAK drivers support it ([NI guide](ni-daq-pxi.md),
   [PEAK guide](peak-socketcan.md)); those are outside the installer;
-- that its kernel builds the NVIDIA driver; the Python stack is conda's, so
-  the release's own Python version does not matter.
+- that its kernel builds the NVIDIA driver. reachAQ itself runs on conda's
+  Python, but the platform check, the Spinnaker download check and the v3
+  settings migration run first with the host's `python3`, which must be 3.7
+  or newer (every supported Ubuntu LTS ships newer).
 
 Until then a host on another release installs with a WARN.
 

@@ -44,7 +44,8 @@ _RUNTIME_COMPONENT = re.compile(r"^nvidia-(cu[a-z]+|nccl|nvjitlink|nvtx|nvshmem)
 # subdirectory of its own, checked separately.
 _CONDA_CUDA_LIBRARY = re.compile(
     r"^lib(cudart|cudnn\w*|cublas\w*|cufft\w*|curand|cusolver\w*|cusparse\w*|nvrtc\w*"
-    r"|nvjitlink|nvinfer\w*)\.so(\.|$)")
+    r"|nvjitlink|cupti|nvinfer\w*)\.so(\.|$)",
+    re.IGNORECASE)  # libnvJitLink.so.12
 
 
 def is_conda_cuda_library(file_name: str) -> bool:

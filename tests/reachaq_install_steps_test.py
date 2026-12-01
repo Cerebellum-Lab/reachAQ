@@ -61,7 +61,10 @@ def _fake_script_dir(tmp_path, **exit_codes):
 ])
 def test_platform_check_result_maps_to_the_step(tmp_path, code, expected, warned):
     conda, envs, env = _fake_conda(tmp_path)
-    script_dir = _fake_script_dir(tmp_path, platform_check=code)
+    script_dir = tmp_path / "script_dir"
+    script_dir.mkdir()
+    finding = "print('unsupported: operating system Ubuntu 24.04 LTS')\n" if code == 1 else ""
+    (script_dir / "platform_check.py").write_text(f"import sys\n{finding}sys.exit({code})\n")
 
     completed = _run(
         f'SCRIPT_DIR="{script_dir}"\n'
@@ -71,6 +74,24 @@ def test_platform_check_result_maps_to_the_step(tmp_path, code, expected, warned
     assert f"status={expected} warns={1 if warned else 0}" in completed.stdout, completed.stderr
     if warned:
         assert "Installing anyway, untested" in completed.stderr
+
+
+def test_exit_1_without_a_finding_is_a_broken_check(tmp_path):
+    # Python exits 1 on an uncaught error too, such as a host python3 too old
+    # to import the check; that must stop, not pass as an unsupported host.
+    conda, envs, env = _fake_conda(tmp_path)
+    script_dir = tmp_path / "script_dir"
+    script_dir.mkdir()
+    (script_dir / "platform_check.py").write_text(
+        "import sys\nprint('Traceback: SyntaxError', file=sys.stderr)\nsys.exit(1)\n")
+
+    completed = _run(
+        f'SCRIPT_DIR="{script_dir}"\n'
+        'check_supported_platform; echo "status=$? warns=$WARN_COUNT"\n',
+        env, functions=("check_supported_platform",))
+
+    assert "status=2 warns=0" in completed.stdout, completed.stderr
+    assert "failed without reporting a result" in completed.stderr
 
 
 def test_the_platform_warning_names_what_is_outside_the_list(tmp_path):

@@ -119,14 +119,20 @@ check_supported_platform() {
     local output result outside
     output=$(python3 "$SCRIPT_DIR/platform_check.py")
     result=$?
-    printf '%s\n' "$output"
+    [ -n "$output" ] && printf '%s\n' "$output"
     if [ "$result" -ne 1 ]; then
         return "$result"
     fi
     outside=$(printf '%s\n' "$output" \
         | awk 'sub(/^unsupported: /, "") { printf "%s%s", sep, $0; sep = " | " }')
-    warn_step "Host is outside the supported platform list" \
-        "${outside:-see the unsupported lines above}"
+    # Python also exits 1 on an uncaught error (a host python3 too old to even
+    # import the check, for one). Exit 1 means "outside the list" only when
+    # the check said what is outside it; otherwise the check broke.
+    if [ -z "$outside" ]; then
+        printf 'The platform check failed without reporting a result (exit 1); see its error above.\n' >&2
+        return 2
+    fi
+    warn_step "Host is outside the supported platform list" "$outside"
     printf '%s\n' \
         'This host is not on the supported platform list (tools/install/supported-platforms.json,' \
         'explained in docs/linux-install/supported-platforms.md). Installing anyway, untested;' \

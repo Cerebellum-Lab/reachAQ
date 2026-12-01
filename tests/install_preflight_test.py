@@ -399,6 +399,13 @@ def test_cuda_libraries_from_conda_packages_are_a_second_runtime(tmp_path):
     assert f"conda remove -p {tmp_path / 'env'}" in lines[0]
 
 
+def test_conda_cuda_12_library_names_in_mixed_case_are_caught(tmp_path):
+    ok, lines = _assess(tmp_path, conda_libraries=["libnvJitLink.so.12", "libcupti.so.12"])
+
+    assert not ok
+    assert "libcupti.so.12, libnvJitLink.so.12" in lines[0]
+
+
 def test_an_environment_lib_without_cuda_is_clean(tmp_path):
     ok, lines = _assess(tmp_path, conda_libraries=["libpython3.10.so.1.0", "libffi.so.8",
                                                    "libcurl.so.4", "libnvidia-ml.so.1"])
