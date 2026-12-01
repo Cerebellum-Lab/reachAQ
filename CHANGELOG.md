@@ -16,6 +16,13 @@ All notable changes to reachAQ are recorded here. The format follows
   the active 3D calibration); an unconfirmed or changed order warns and never
   blocks Record. Session metadata is schema 4. ReachX v1.1.0 does not find
   sessions recorded after this change. See docs/rigs/christielab10-camera-ids-migration.md.
+- Installer: a host outside the supported platform list is a warning naming
+  what is outside it, and the install goes on; `REACHAQ_INSTALL_UNSUPPORTED` is
+  gone. A platform check that cannot run still stops the install.
+- Installer: the one-CUDA-runtime check also fails on CUDA, cuDNN or TensorRT
+  libraries that conda packages put in the environment's `lib`, and the NVIDIA
+  guide says why PyTorch's CUDA 12.8 is the one runtime. A missing Spinnaker
+  download names the exact file the installer takes from it.
 
 ### Added
 
@@ -41,6 +48,19 @@ All notable changes to reachAQ are recorded here. The format follows
 - Live 3D with a legacy or format-2 calibration no longer triangulates the wrong
   cameras when the live queue's first two are not left and right; it is refused
   with a warning.
+- **The installer no longer changes packages outside its own environment.**
+  Python in the conda environment also saw the operator's user site
+  (`~/.local`), so on a host where anything had been installed with
+  `pip install --user`, the installer's pip counted those packages as present
+  and uninstalled them from `~/.local` when it replaced them. That broke
+  whatever else used them (on a test host, the GPU libraries of a user-site
+  PyTorch). Both installers now set `PYTHONNOUSERSITE=1`. A host the installer
+  already ran on may be missing `~/.local` packages: `pip list --user`, and
+  reinstall what the other software needs.
+- The desktop launcher step of the installer stops at a failed command and
+  names it; before, a failed copy was passed over and the step reported PASS.
+  A failed read of a pose extra or of the environment's `LD_LIBRARY_PATH` now
+  stops the install with that reason too.
 
 ## [4.1.0] - 2026-11-25
 
