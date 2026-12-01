@@ -142,7 +142,7 @@ def installer_tarball(archive_tar: bytes, tag: str, destination: Path) -> None:
         for member in source.getmembers():
             if member.type == tarfile.XGLTYPE or member.name == "pax_global_header":
                 continue
-            if not member.name.startswith(prefix + "/"):
+            if member.name != prefix and not member.name.startswith(prefix + "/"):
                 raise BuildError(f"unexpected path in git archive: {member.name}")
             mtime = max(mtime, member.mtime)
             member.uid = member.gid = 0

@@ -104,6 +104,10 @@ def test_sha256sums_verifies_with_sha256sum(tmp_path):
 def _git_archive_like(prefix):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:") as archive:
+        # git archive starts with the prefix directory itself.
+        top = tarfile.TarInfo(prefix)
+        top.type, top.mode, top.mtime = tarfile.DIRTYPE, 0o755, 1_700_000_000
+        archive.addfile(top)
         for name, mode, data in (
                 ("tools/install/reachaq-linux-install.sh", 0o755, b"#!/usr/bin/env bash\n"),
                 ("tools/install/platform_check.py", 0o644, b"print()\n")):
