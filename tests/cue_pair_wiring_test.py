@@ -509,10 +509,11 @@ def test_a_cancelled_timer_whose_callback_already_ran_cannot_act_on_the_next_tri
     live = harness.timer
     assert live is not stale
     timers_before = len(harness.timers)
+    details_before = _details(second)
 
     harness.now = 100.1
     stale_callback(100.1, 0.0)
 
     assert len(harness.timers) == timers_before, "the stale callback re-armed"
     assert harness.timer is live and not live.cancelled
-    assert not any("Tone 2" in detail for detail in _details(second))
+    assert _details(second) == details_before
