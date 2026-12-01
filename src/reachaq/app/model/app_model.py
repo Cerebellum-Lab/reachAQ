@@ -1369,6 +1369,9 @@ class AppModel(ObservableObject):
         self._dcs_state = DcsState.MISSING
         # Why it is STALE, as the operator is told (dcs_state.stale_reason); None otherwise.
         self._dcs_stale_reason: Optional[str] = None
+        # Why the selected animal's DCS position was not sent and presentation was blocked
+        # (_set_animal_base_positions); a Record blocker while the hardware's block lasts.
+        self._dcs_presentation_block: Optional[str] = None
         self._dcs_state_lock = threading.RLock()
         # A note about the 3D calibration for the operator, from a load that could not report it
         # (the constructor's): the next load that reports gives it (_load_calibration).
@@ -4581,6 +4584,13 @@ class AppModel(ObservableObject):
             blockers.append(
                 "Pellet firmware is not compatible: "
                 + str(compatibility.get("reason") or "unknown compatibility state")
+            )
+        if pellet_source_required and self._dcs_presentation_block and self._hardware.presentation_blocked:
+            # Raised for a DCS position that could not be sent: without this the session would
+            # record with every pellet refused. It lasts until X, Y and Z are SET.
+            blockers.append(
+                f"Pellet presentation is blocked: {self._dcs_presentation_block}. Set X, Y and Z, or "
+                "select the animal again once the coordinate system is usable"
             )
         axes = self._pellet_axes_needing_home()
         if pellet_source_required and axes:
@@ -11754,6 +11764,7 @@ class AppModel(ObservableObject):
                        xyz.humanize(n_digits=1), animal.is_pellet_dcs)
         algo = self._behavior.algorithm
         diamond_cfg = algo.diamond_triangle_config
+        self._dcs_presentation_block = None
         if diamond_cfg is None and animal.is_pellet_dcs:
             # Kept, not zeroed or saved: it means the same place again once DCS is redone
             # (stale), live 3D is on again, or a DCS is measured (no file). Presentation is
@@ -11763,6 +11774,8 @@ class AppModel(ObservableObject):
             message = f"{animal.name}'s pellet position is in the coordinate system, {why}"
             logger.warning("Not sending %s", message)
             self._hardware.block_presentation(f"{message}; set X, Y and Z, or select another animal")
+            self._dcs_presentation_block = message
+            self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
             return
         if animal.is_pellet_dcs:
             assert diamond_cfg is not None
