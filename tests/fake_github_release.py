@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,12 +26,14 @@ from pathlib import Path
 
 class FakeGitHubRelease:
     def __init__(self, folder: Path, tag: str, token: str,
-                 repository: str = "Cerebellum-Lab/reachAQ", port: int = 0):
+                 repository: str = "Cerebellum-Lab/reachAQ", port: int = 0,
+                 log_requests: bool = False):
         self.folder = Path(folder)
         self.tag = tag
         self.token = token
         self.repository = repository
         self.requests: list[dict] = []
+        self.log_requests = log_requests
         self._server = ThreadingHTTPServer(("127.0.0.1", port), self._handler())
         self._thread = None
 
@@ -69,6 +72,12 @@ class FakeGitHubRelease:
                 authorization = self.headers.get("Authorization")
                 fake.requests.append({"path": self.path, "authorization": authorization,
                                       "accept": self.headers.get("Accept")})
+                if fake.log_requests:
+                    # Whether a token came, never what it was.
+                    print(json.dumps({"path": self.path,
+                                      "authorization": authorization is not None,
+                                      "token_matches": authorization == f"Bearer {fake.token}"}),
+                          flush=True)
                 base = f"/repos/{fake.repository}/releases"
                 path = self.path.split("?", 1)[0]
                 if path.startswith("/storage/"):
@@ -115,14 +124,18 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     token = args.token_file.read_text().strip()
-    fake = FakeGitHubRelease(args.dir, args.tag, token, args.repository, args.port)
+    fake = FakeGitHubRelease(args.dir, args.tag, token, args.repository, args.port,
+                             log_requests=True)
+    # A background job of a non-interactive shell ignores SIGINT; stop on SIGTERM.
+    signal.signal(signal.SIGTERM,
+                  lambda *_: threading.Thread(target=fake._server.shutdown).start())
     print(f"REACHAQ_GITHUB_API_URL={fake.url}", flush=True)
     try:
         fake._server.serve_forever()
     except KeyboardInterrupt:
         pass
-    finally:
-        print(json.dumps(fake.requests), flush=True)
+    fake._server.server_close()
+    print(f"served {len(fake.requests)} requests", flush=True)
 
 
 if __name__ == "__main__":
