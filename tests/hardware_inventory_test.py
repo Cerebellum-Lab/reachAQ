@@ -135,7 +135,10 @@ def test_calibration_rows_name_the_calibration_cameras_and_stale_dcs():
         uncalibrated_reasons={"camera3": "not in the active calibration"},
     )
     rows, state = inventory.calibration_rows(app_model)
-    assert state == "warning"
+    assert state == "warning"  # the stale DCS; 2D-only cameras alone do not warn
+    app_model.dcs_state = SimpleNamespace(value="valid")
+    assert inventory.calibration_rows(app_model)[1] == "ok"
+    app_model.dcs_state = SimpleNamespace(value="stale")
     assert ("calibration", "758099ae", "format 3") in rows
     assert ("created", "2026-11-25 14:03", "accepted") in rows
     assert ("  camera2", "SN 24152533", "not calibrated: board unseen") in rows

@@ -36,6 +36,9 @@ _TRACKED_SUBSYSTEMS = frozenset({
 _CAMERA_PREFIX = "camera."
 _FAULT_STATES = frozenset({SubsystemState.FAILED, SubsystemState.BLOCKED})
 _DOWN_STATES = frozenset({SubsystemState.STOPPED, SubsystemState.DISABLED})
+#: Passing states: not remembered as "previous", so READY -> STOPPING -> STOPPED is a disconnect
+#: and FAILED -> STARTING -> READY (a retry) is a recovery.
+_TRANSIENT_STATES = frozenset({SubsystemState.STARTING, SubsystemState.STOPPING})
 
 
 class HardwareEventKind(str, enum.Enum):
@@ -143,7 +146,7 @@ class HardwareTracker:
     def can_state(self) -> Optional[dict]:
         """The last CAN connection state observed ({state, error}), or None before one."""
         with self._lock:
-            return None if self._can_state is None else dict(self._can_state_record)
+            return dict(self._can_state_record) if self._can_state_record else None
 
     def _flush(self, pending: _Pending) -> None:
         for source, kind, detail in pending:
@@ -166,6 +169,8 @@ class HardwareTracker:
                 if not isinstance(state, SubsystemState):
                     continue
                 detail = str(getattr(status, "error", "") or getattr(status, "reason", "") or "")
+                if state in _TRANSIENT_STATES:
+                    continue
                 previous = self._subsystems.get(key)
                 self._subsystems[key] = state
                 if state is previous:
@@ -192,8 +197,11 @@ class HardwareTracker:
         error = str((value or {}).get("error", "") or "")
         pending: _Pending = []
         with self._lock:
-            previous, self._can_state = self._can_state, state
             self._can_state_record = {"state": state, "error": error}
+            # "connecting" passes, so recovering -> connecting -> ready is a recovery.
+            previous = self._can_state
+            if state not in ("", "connecting"):
+                self._can_state = state
             if state == previous or state in ("", "connecting"):
                 pass
             elif state == "ready":
@@ -271,8 +279,8 @@ class HardwareTracker:
     # -- refresh scan ------------------------------------------------------
 
     def observe_presence(self, present: Mapping[str, bool]) -> None:
-        """Devices a refresh looked for (a camera serial, an NI-DAQ device name): found or
-        missing. A device is recorded the first time it is seen and when it changes."""
+        """Devices a refresh looked for (an enabled camera by its id, whose serial the refresh
+        matched; a configured NI-DAQ device by name): found or missing. A device is recorded the first time it is seen and when it changes."""
         pending: _Pending = []
         with self._lock:
             for source, is_present in present.items():

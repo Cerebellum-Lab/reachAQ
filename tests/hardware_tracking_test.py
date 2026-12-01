@@ -45,6 +45,23 @@ def test_subsystem_transitions_become_connect_fault_recover_disconnect():
     assert "lost" in log.events()[1].detail
 
 
+def test_transient_states_do_not_hide_a_stop_or_a_retry():
+    tracker, log = _tracker()
+    for state in (
+        SubsystemState.STARTING, SubsystemState.READY,  # start
+        SubsystemState.STOPPING, SubsystemState.STOPPED,  # a normal Stop
+        SubsystemState.STARTING, SubsystemState.FAILED,  # a failed start
+        SubsystemState.STARTING, SubsystemState.READY,  # retry
+    ):
+        tracker.observe_subsystems({"laser": _status(state)})
+    assert [event.kind for event in log.events()] == [
+        HardwareEventKind.CONNECT,
+        HardwareEventKind.DISCONNECT,
+        HardwareEventKind.FAULT,
+        HardwareEventKind.RECOVER,
+    ]
+
+
 def test_untracked_subsystems_and_can_pellet_are_ignored():
     tracker, log = _tracker()
     tracker.observe_subsystems({
@@ -65,7 +82,7 @@ def test_can_state_records_recovery_and_ignores_connecting():
     assert [event.kind for event in log.events()] == [
         HardwareEventKind.CONNECT,
         HardwareEventKind.DISCONNECT,
-        HardwareEventKind.CONNECT,  # connecting in between: a fresh connect, not a recovery
+        HardwareEventKind.RECOVER,  # recovering -> connecting -> ready, as recovery runs it
         HardwareEventKind.FAULT,
     ]
     assert "bus off" in log.events()[1].detail

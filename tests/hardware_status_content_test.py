@@ -680,12 +680,15 @@ def test_position_updates_are_coalesced(qapp, monkeypatch):
     content = HardwareStatusContent(_AppModelStub())
     try:
         calls = []
-        monkeypatch.setattr(content, "_refresh_status", lambda: calls.append(1))
+        monkeypatch.setattr(content, "_refresh_status", lambda: calls.append("all"))
+        monkeypatch.setattr(content, "_refresh_pellet_status", lambda: calls.append("pellet"))
+        monkeypatch.setattr(content, "_refresh_history", lambda: calls.append("history"))
         for _ in range(20):
-            content._schedule_refresh()
+            content._on_hardware_model_property_changed("pos_xyz", None, None)
+        qapp.processEvents()
         assert calls == [] and content._coalesce_timer.isActive()
         content._coalesce_timer.timeout.emit()
-        assert len(calls) == 1
+        assert calls == ["pellet"]  # only the pellet section, once
     finally:
         content.deleteLater()
 

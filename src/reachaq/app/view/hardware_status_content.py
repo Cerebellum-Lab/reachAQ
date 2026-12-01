@@ -195,7 +195,10 @@ class HardwareStatusContent(ContentWidget):
         self._coalesce_timer = QTimer(self)
         self._coalesce_timer.setSingleShot(True)
         self._coalesce_timer.setInterval(_COALESCE_MS)
-        self._coalesce_timer.timeout.connect(self._refresh_status)
+        self._coalesce_timer.timeout.connect(self._flush_pending_sections)
+        # The sections a coalesced redraw rebuilds (a position redraws the pellet section
+        # only, a history event the history only); not every section 4 times a second.
+        self._pending_sections: set = set()
 
         content = QWidget()
         content.setContentsMargins(0, 0, 0, 0)
@@ -242,10 +245,19 @@ class HardwareStatusContent(ContentWidget):
         self._refresh_calibration_status()
         self._refresh_history()
 
-    def _schedule_refresh(self) -> None:
-        """Rebuild once at the end of the coalescing window, however many events arrive."""
+    def _schedule_refresh(self, section: str) -> None:
+        """Rebuild `section` ("pellet" or "history") once at the end of the coalescing window,
+        however many events arrive."""
+        self._pending_sections.add(section)
         if not self._coalesce_timer.isActive():
             self._coalesce_timer.start()
+
+    def _flush_pending_sections(self) -> None:
+        sections, self._pending_sections = self._pending_sections, set()
+        if "pellet" in sections:
+            self._refresh_pellet_status()
+        if "history" in sections:
+            self._refresh_history()
 
     def _refresh_camera_status(self) -> None:
         # Every configured camera, in camera order: nothing here is keyed on a camera's
@@ -766,8 +778,9 @@ class HardwareStatusContent(ContentWidget):
         }:
             self._refresh_status()
         elif property_name == "hardware_events":
-            # A burst of connection changes redraws once.
-            self._schedule_refresh()
+            # A burst of connection changes redraws once. The change itself arrives with the
+            # property that caused it, which redraws its own section.
+            self._schedule_refresh("history")
 
     @invoke_method
     def _on_hardware_model_property_changed(self, property_name: str, _value, _):
@@ -788,7 +801,7 @@ class HardwareStatusContent(ContentWidget):
             self._refresh_status()
         elif property_name == "pos_xyz":
             # Positions arrive with every pellet status frame: at most 4 redraws a second.
-            self._schedule_refresh()
+            self._schedule_refresh("pellet")
 
     @invoke_method
     def _on_configuration_loaded(self, _configuration):

@@ -48,9 +48,9 @@ property-change event updates it.
    (camera1..N), with its nickname, serial, role (`primary` / `secondary`), capture preset
    (binning and pixel shape), stim mode, and its state. Nothing is keyed on a name or a
    `CameraId`; 2 to 6 cameras show the same way.
-2. **Pellet stage.** Adds CAN connection state, capabilities (hex, with the motion-safety bit
-   named) and wire schema, ESTOP, axis positions and per-axis travel limits, and the stage
-   scale of the active calibration.
+2. **Pellet stage.** Adds the CAN link state, the capabilities the board reported (by name)
+   and its wire schema, qualification, boot chain (when the model reports one), ESTOP, axis
+   positions, per-axis travel limits, and the stage scale of the active calibration.
 3. **Calibration** section: active id, created date, format, cameras in it (name and serial),
    which configured cameras are 2D only and why, DCS valid / stale / missing, live 3D on/off.
 4. **Pose / GPU** section: the GPU from the last refresh, the pose model path, and the live
@@ -99,10 +99,18 @@ identical events adds one line.
 | pellet status timeout | engaged → fault "status frames stopped", cleared → recover |
 | ESTOP | set → fault (reason), cleared by a home → recover |
 | driver fault, stepper fault | fault per axis; cleared → recover |
-| Refresh scan | a configured camera serial or NI-DAQ device going missing, or coming back |
+| Refresh scan | an enabled camera (by its id; the refresh matches its serial) or a configured NI-DAQ device going missing, or coming back |
 | Active calibration | changed id; DCS becoming stale or valid |
 
 `kind` is one of `connect`, `disconnect`, `fault`, `recover`, `info`.
+
+Transient states (`starting`, `stopping`, CAN `connecting`) are passed over, so a Stop
+(ready, stopping, stopped) is a disconnect and a retry (failed, starting, ready) a recovery.
+
+Known limitation: AppModel publishes a subsystem snapshot after releasing its lock, so two
+threads changing subsystems at the same moment can deliver their snapshots out of order. The
+tracker then records one extra transition, corrected by the next publish. This publish race
+predates the tracker.
 
 ### 4.2 Where it goes
 

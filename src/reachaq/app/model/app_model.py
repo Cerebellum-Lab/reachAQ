@@ -4323,7 +4323,11 @@ class AppModel(ObservableObject):
 
     def _track_own_property_changed(self, name: str, value, _previous) -> None:
         if name == self.Props.SUBSYSTEM_STATUSES:
-            self._hardware_tracker.observe_subsystems(value or {})
+            # Guarded: a raising handler would stop the later property_changed handlers.
+            try:
+                self._hardware_tracker.observe_subsystems(value or {})
+            except Exception:
+                logger.exception("hardware event tracking of the subsystem statuses failed")
 
     def _track_hardware_property(self, name: str, value) -> None:
         hard, tracker = self._hardware, self._hardware_tracker

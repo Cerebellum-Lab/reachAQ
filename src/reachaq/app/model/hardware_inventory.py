@@ -232,7 +232,9 @@ def calibration_rows(app_model) -> Tuple[List[Row], str]:
     rows.append(("DCS", "coordinate system", dcs or "unknown"))
     if live_3d is not None:
         rows.append(("live 3D", "library setting", "on" if live_3d else "off"))
-    if dcs == "stale" or (index is not None and reasons):
+    # 2D-only cameras are listed, not warned about: a stim camera or a disabled one is never
+    # in the calibration, and Record's setup check already judges the cameras selected.
+    if dcs == "stale":
         state = "warning"
     elif index is not None or folder is not None:
         state = "ok"
