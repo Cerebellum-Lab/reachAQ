@@ -23,6 +23,11 @@ DEFAULT_DIAMOND_TRIANGLE_CONFIG_PATH = Path(
 _offset_nans = Offset3DTuple(math.nan, math.nan, math.nan)
 _unit_scale = Offset3DTuple(1.0, 1.0, 1.0)
 
+#: The largest stage-scale error a DCS or calibration may claim, per axis (|scale - 1|). A real
+#: stage is within a few percent of its nominal 48/19.7 mm per turn; a scale beyond this is a
+#: degenerate fit or a bad edit, and moves divided by it would go far from where they should.
+STAGE_SCALE_BOUND = 0.1
+
 
 @dataclasses.dataclass
 class DiamondTriangleOffsetConfig:
@@ -79,8 +84,9 @@ class DiamondTriangleOffsetConfig:
     ):
         super().__init__()
         stage_scale = Offset3DTuple(*(float(v) for v in stage_scale))
-        if not all(math.isfinite(v) and v > 0 for v in stage_scale):
-            raise ValueError(f"stage_scale must be three positive finite numbers, got {tuple(stage_scale)}")
+        if not all(math.isfinite(v) and abs(v - 1.0) <= STAGE_SCALE_BOUND for v in stage_scale):
+            raise ValueError(f"stage_scale must be three finite numbers within {STAGE_SCALE_BOUND} of 1, "
+                             f"got {tuple(stage_scale)}")
         self.used_position = used_position
         self.measured_offset = measured_offset
         self.diamond_coord = diamond_coord

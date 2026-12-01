@@ -5,6 +5,7 @@ records it (stage_scale) and every conversion between DCS and the motor goes thr
 the animal's base position, the intersession shift and the drift monitor. A DCS without
 it converts by the axis flips alone, exactly as before. See docs/design/stage-scale.md.
 """
+import dataclasses
 import math
 from types import SimpleNamespace
 from unittest import mock
@@ -20,6 +21,7 @@ from reachaq.app.model.dcs_state import (
 from reachaq.behavior import PelletDeviceProtocol, SystemMachine
 from reachaq.core import Offset3DTuple
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
+from reachaq.inference.triangulation import MOTOR_FRAME_MARKER
 
 S = 0.9853698555515615  # christielab10, calibration 758099ae
 USED = Offset3DTuple(0.48, 19.01, 5.98)
@@ -35,6 +37,7 @@ def _dcs(scale=(S, S, S)):
         version=DiamondTriangleOffsetConfig.current_config_version,
         calibration_id="758099aeed5f49f49ab9e161fc2a72e7",
         stage_scale=Offset3DTuple(*scale),
+        frame=MOTOR_FRAME_MARKER,
     )
 
 
@@ -96,8 +99,9 @@ def test_unit_scale_is_exactly_the_flips_conversion():
     assert dcs.motor_to_diamond(USED + 2) == dcs.flips_motor_diamond * Offset3DTuple(2, 2, 2) + OFFSET
 
 
-@pytest.mark.parametrize("bad", [(0, 1, 1), (1, -1, 1), (1, math.nan, 1), (math.inf, 1, 1)])
-def test_a_scale_that_is_not_positive_and_finite_is_refused(bad):
+@pytest.mark.parametrize("bad", [(0, 1, 1), (1, -1, 1), (1, math.nan, 1), (math.inf, 1, 1),
+                                 (0.2, 0.2, 0.2), (1, 1.2, 1), (0.89, 1, 1)])
+def test_a_scale_that_is_not_finite_and_within_the_bound_is_refused(bad):
     with pytest.raises(ValueError, match="stage_scale"):
         _dcs(scale=bad)
 
@@ -157,11 +161,21 @@ def test_stage_scale_of_an_affine_calibration_without_per_axis_scales_warns(capl
 # A DCS whose recorded scale is not the active calibration's is stale: one saved before the
 # scale was recorded would otherwise stay valid and move the stage 1.5 % short.
 
-ACTIVE = SimpleNamespace(id="758099aeed5f49f49ab9e161fc2a72e7", motor_scale=S, stage_axis_scale=None, capture={})
+ACTIVE = SimpleNamespace(id="758099aeed5f49f49ab9e161fc2a72e7", motor_scale=S, stage_axis_scale=None, capture={},
+                         format=3)
 
 
 def test_a_dcs_recording_the_active_scale_is_valid():
     assert dcs_state(_dcs(), ACTIVE) is DcsState.VALID
+
+
+def test_a_format_3_dcs_needs_the_motor_frame_as_well_as_the_scale():
+    # The two are independent: a pair-frame DCS with the right scale is still stale, and its
+    # reason is the frame (redo DCS), not the scale.
+    unmarked = dataclasses.replace(_dcs(), frame=None)
+    assert dcs_state(unmarked, ACTIVE) is DcsState.STALE
+    assert stale_reason(unmarked, ACTIVE) == STALE_RECORDING_BLOCKER
+    assert dcs_state(unmarked, SimpleNamespace(**{**vars(ACTIVE), "format": 2})) is DcsState.VALID
 
 
 def test_a_dcs_saved_before_the_scale_was_recorded_is_stale():
@@ -349,3 +363,27 @@ def test_settings_writes_refuse_an_unreadable_file_instead_of_erasing_it(app_mod
     with pytest.raises(OSError, match="cannot be read"):
         app_model.update_moved_camera_check("reference_image", enabled=True)
     assert path.read_text() == corrupt
+
+
+def test_a_hand_edited_scale_outside_the_bound_cannot_be_loaded(tmp_path):
+    # The pellet-delivery app and the calibration capture read the file directly, with no
+    # staleness check: the bound must hold at load.
+    path = tmp_path / "dcs.yaml"
+    _dcs().to_file(path)
+    data = yaml.safe_load(path.read_text())
+    data["stage_scale"] = [0.2, 0.2, 0.2]
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="stage_scale"):
+        DiamondTriangleOffsetConfig.from_file(path)
+
+
+def test_a_dcs_recording_a_scale_under_a_legacy_calibration_is_stale():
+    legacy = dataclasses.replace(_dcs(), calibration_id=None)
+    assert dcs_state(legacy, None) is DcsState.STALE
+    assert dcs_state(dataclasses.replace(legacy, stage_scale=Offset3DTuple(1, 1, 1)), None) is DcsState.VALID
+
+
+@pytest.mark.parametrize("bad", [None, "111", [True, True, True], ["0.98", "1.0", "0.99"]])
+def test_a_measured_setting_that_is_not_three_plain_numbers_is_refused(bad):
+    with pytest.raises(ValueError, match="stage_axis_scale"):
+        stage_scale_of(ACTIVE, {"stage_axis_scale": bad})

@@ -20,17 +20,13 @@ import math
 from enum import Enum
 from typing import Iterable, Mapping, Optional, Tuple
 
-from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
+from reachaq.core.diamond_triangle_config import STAGE_SCALE_BOUND, DiamondTriangleOffsetConfig
 from reachaq.core.logging import get_verbose_logger
 from reachaq.inference.multires_calibration.store import CalibrationIndex
 from reachaq.inference.triangulation import MOTOR_FRAME_MARKER
 
 logger = get_verbose_logger(__name__)
 
-#: The largest stage-scale error a calibration may claim, per axis (|scale - 1|). A real
-#: stage is within a few percent of its nominal 48/19.7 mm per turn; a scale beyond this
-#: is a degenerate fit, and DCS moves divided by it would go far from where they should.
-STAGE_SCALE_BOUND = 0.1
 #: The library setting (calibrations/settings.yaml) that gives the stage scale per motor axis,
 #: [x, y, z] true mm per commanded mm, measured on the rig. It replaces the calibration's for
 #: every format-2/3 calibration: a similarity fit forces one scale on all three axes, and
@@ -46,6 +42,13 @@ SETTINGS_UNREADABLE = "settings_unreadable"
 STALE_RECORDING_BLOCKER = (
     "Coordinate system out of date: it was measured against a different 3D calibration. "
     "Redo Tools → Calibrate Coordinate System"
+)
+#: Why an ordered protocol cannot record or send a trial while DCS is held off (stale, or live
+#: 3D off): its pellet targets (animal base, lanes, training and automatic offsets) are DCS
+#: values, and with no DCS to convert them they would be sent as motor positions.
+ORDERED_PROTOCOL_DCS_BLOCKER = (
+    "The ordered protocol's pellet positions are in the coordinate system, which is "
+    "unavailable (out of date, or live 3D is off)"
 )
 #: What the operator is told once, as DCS becomes stale.
 STALE_NOTICE = f"{STALE_RECORDING_BLOCKER} before running sessions."
@@ -77,12 +80,13 @@ def stage_scale_of(index: Optional[CalibrationIndex],
     if unreadable:
         raise ValueError(f"calibrations/settings.yaml cannot be read ({unreadable}), so its {STAGE_SCALE_SETTING} "
                          "is unknown; fix the file and restart")
-    measured = (settings or {}).get(STAGE_SCALE_SETTING)
-    if measured is not None:
-        try:
-            scale = tuple(float(v) for v in measured)
-        except (TypeError, ValueError):
-            scale = ()
+    if STAGE_SCALE_SETTING in (settings or {}):
+        measured = settings[STAGE_SCALE_SETTING]
+        # A list of three plain numbers only: not null, a string or booleans, which float()
+        # would read as a scale.
+        numbers = isinstance(measured, (list, tuple)) and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in measured)
+        scale = tuple(float(v) for v in measured) if numbers else ()
         if len(scale) != 3 or not all(math.isfinite(v) and abs(v - 1.0) <= STAGE_SCALE_BOUND for v in scale):
             raise ValueError(f"{STAGE_SCALE_SETTING} {measured!r} in calibrations/settings.yaml is not three numbers "
                              f"within {STAGE_SCALE_BOUND} of 1 (true mm per commanded mm, x y z)")
@@ -126,8 +130,10 @@ def dcs_state(
     if cfg is None or not cfg.fully_valid:
         return DcsState.MISSING
     if active_index is None:
-        # A recorded id means a format-2 frame, which a legacy calibration is not.
-        return DcsState.STALE if cfg.calibration_id is not None else DcsState.VALID
+        # A recorded id means a format-2 frame, which a legacy calibration is not; a legacy
+        # calibration never measured the stage, so a recorded scale other than 1 is not its.
+        legacy = cfg.calibration_id is None and tuple(cfg.stage_scale) == (1.0, 1.0, 1.0)
+        return DcsState.VALID if legacy else DcsState.STALE
     fits = cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)
     if not fits or not _in_frame(cfg, active_index):
         return DcsState.STALE
