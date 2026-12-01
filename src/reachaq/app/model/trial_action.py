@@ -688,6 +688,7 @@ class TrialActionExecutor:
         prepare_laser: Callable[[LaserPulseProfile, CompiledTrialRecipe], object],
         cancel_laser: Callable[[object], None],
         release_laser: Callable[[object], None] = lambda _handle: None,
+        release_cover: Callable[[], None] = lambda: None,
         prepare_detector: Callable[[CompiledTrialRecipe], object] = lambda _recipe: None,
         activate_detector: Callable[[object], None] = lambda _handle: None,
         cancel_detector: Callable[[object], None] = lambda _handle: None,
@@ -710,6 +711,11 @@ class TrialActionExecutor:
         self._prepare_laser = prepare_laser
         self._cancel_laser = cancel_laser
         self._release_laser = release_laser
+        # Drops a cover policy prepared for a trial that will not be sent. A
+        # cancel can land while configure_cover runs (it may wait seconds for
+        # the cover to move), and the call then sets the policy after the
+        # cancel cleared it, so the next SEND would apply it.
+        self._release_cover = release_cover
         self._prepare_detector = prepare_detector
         self._activate_detector = activate_detector
         self._cancel_detector = cancel_detector
@@ -816,6 +822,7 @@ class TrialActionExecutor:
                 if self._operation is operation:
                     self._cancel_laser_safely()
                     self._cancel_detector_safely()
+                    self._release_cover_safely()
                 if operation.state not in PreparedTrialOperation.TERMINAL:
                     operation.transition(
                         PreparedState.FAILED, f"{type(error).__name__}: {error}")
@@ -1013,6 +1020,7 @@ class TrialActionExecutor:
             self._cancel_cue_pair(CueCancelReason.HOST_REQUEST)
             self._cancel_laser_safely()
             self._cancel_detector_safely()
+            self._release_cover_safely()
             if operation.state not in PreparedTrialOperation.TERMINAL:
                 operation.transition(
                     PreparedState.FAILED,
@@ -1030,6 +1038,7 @@ class TrialActionExecutor:
             self._cancel_cue_pair(CueCancelReason.HOST_REQUEST)
             self._cancel_laser_safely()
             self._cancel_detector_safely()
+            self._release_cover_safely()
             if operation.state not in PreparedTrialOperation.TERMINAL:
                 operation.transition(PreparedState.CANCELLED, reason)
             return operation
@@ -1080,7 +1089,10 @@ class TrialActionExecutor:
         # this runs from a WAIT re-arm, and a timer refuses to reschedule while
         # its own thread is still alive.
         timer = self._cue_timer = self._cue_timer_factory()
-        timer.schedule(deadline_perf_time, self._on_cue_deadline)
+        timer.schedule(
+            deadline_perf_time,
+            lambda fired_at, lateness: self._on_cue_deadline(fired_at, lateness, timer=timer),
+        )
 
     def _cancel_cue_pair(self, reason: Optional[CueCancelReason] = None) -> None:
         timer, self._cue_timer = self._cue_timer, None
@@ -1141,8 +1153,14 @@ class TrialActionExecutor:
             reach_active=reach_active,
         )
 
-    def _on_cue_deadline(self, fired_at: float, lateness_seconds: float) -> None:
+    def _on_cue_deadline(self, fired_at: float, lateness_seconds: float, *, timer=None) -> None:
         with self._lock:
+            if timer is not None and timer is not self._cue_timer:
+                # A timer cancelled after it had fired, its callback held on
+                # the lock meanwhile. Acting now would judge the current
+                # trial's cue at this one's time, and a WAIT would re-arm over
+                # the live timer, leaving it running with nothing to cancel it.
+                return
             recipe = self._cue_recipe
             if recipe is None or not self._cue_policy.is_started:
                 return  # completed, failed or cancelled while the timer waited
@@ -1343,6 +1361,12 @@ class TrialActionExecutor:
         handle, self._detector_handle = self._detector_handle, None
         if handle is not None:
             self._cancel_detector(handle)
+
+    def _release_cover_safely(self):
+        try:
+            self._release_cover()
+        except Exception:
+            logger.exception("could not release the prepared pellet cover policy")
 
     def _require_operation(self, operation_id):
         operation = self._require_current()

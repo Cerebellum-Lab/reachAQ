@@ -919,3 +919,54 @@ def test_a_board_trigger_after_the_laser_was_cancelled_as_not_triggered_is_refus
     with pytest.raises(RuntimeError):
         executor.trigger_stimulus(recipe.operation_id, 4, detail="late first reach")
     assert pulses == []
+
+
+def test_a_cover_policy_prepared_as_the_cancel_lands_is_released():
+    # configure_cover can wait seconds for the cover to move. A Stop that
+    # cleared the prepared policy meanwhile was undone when the call returned
+    # and set it, so the next SEND applied a cover policy for no trial.
+    calls = []
+    row = TrialProtocolRow(trial_id=1).with_updates({"enabled": True, "cover_policy": "cover"})
+    recipe = _compiler().compile(row, _context())
+    executor = None
+
+    def configure(policy, recipe):
+        executor.cancel(reason="stop")
+        calls.append(("cover", policy))
+
+    executor = TrialActionExecutor(
+        move_absolute=lambda target: None,
+        configure_cover=configure,
+        release_cover=lambda: calls.append("release_cover"),
+        play_tone=lambda profile, phase: calls.append("tone"),
+        prepare_laser=lambda profile, recipe: None,
+        cancel_laser=lambda handle: None,
+    )
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        executor.prepare(recipe)
+
+    # Released by the cancel, then again once the late call had set it.
+    assert calls == ["release_cover", ("cover", "cover"), "release_cover"]
+    assert executor.operation.state is PreparedState.CANCELLED
+
+
+def test_a_prepared_trial_that_is_cancelled_or_failed_releases_its_cover():
+    row = TrialProtocolRow(trial_id=1).with_updates({"enabled": True, "cover_policy": "cover"})
+    for end in ("cancel", "fail"):
+        released = []
+        executor = TrialActionExecutor(
+            move_absolute=lambda target: None,
+            configure_cover=lambda policy, recipe: None,
+            release_cover=lambda: released.append(True),
+            play_tone=lambda profile, phase: None,
+            prepare_laser=lambda profile, recipe: None,
+            cancel_laser=lambda handle: None,
+        )
+        executor.prepare(_compiler().compile(row, _context()))
+        assert released == []
+        if end == "cancel":
+            executor.cancel(reason="session ended during preparation")
+        else:
+            executor.fail(RuntimeError("CAN dropped"))
+        assert released == [True], end
