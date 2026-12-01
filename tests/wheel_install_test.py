@@ -1,8 +1,10 @@
 """The built wheel, installed into a fresh venv, starts without a checkout.
 
-Functional (run with --functional): it builds the wheel from a scratch copy of
-the tracked files with this interpreter's setuptools and setuptools-scm (so no
-stale build/ output can leak in, and the checkout is not written to), and
+Functional (run with --functional): it builds the wheel from a detached git
+worktree of HEAD with its LFS files checked out, as tools/release/build_release.py
+does (git, because setuptools-scm's file finder is what puts the package data
+in the wheel; a fresh tree, so no stale build/ output leaks in and the checkout
+is not written to), with this interpreter's setuptools and setuptools-scm, and
 installs it with --no-deps into a venv of its own. The venv sees this
 interpreter's site-packages for the dependencies through a plain path line,
 which does not run that directory's .pth files, so an editable reachaq there
@@ -12,7 +14,6 @@ the venv. The release-mode rig trial runs the same smoke in a conda
 environment built from nothing.
 """
 
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -38,26 +39,24 @@ PACKAGE_DATA = (
 )
 
 
-def _scratch_copy(destination: Path) -> None:
-    tracked = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "-z"],
-                             capture_output=True, check=True).stdout.decode().split("\0")
-    for name in filter(None, tracked):
-        source = REPO_ROOT / name
-        if source.is_file():
-            target = destination / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+def _git(*args):
+    return subprocess.run(["git", "-C", str(REPO_ROOT), *args],
+                          capture_output=True, text=True, check=True)
 
 
 @pytest.mark.functional
 def test_the_wheel_starts_headless_from_a_fresh_venv(tmp_path):
     source = tmp_path / "source"
-    _scratch_copy(source)
     wheels = tmp_path / "wheels"
-    built = subprocess.run(
-        [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir", str(wheels),
-         str(source)], capture_output=True, text=True, check=False,
-        env={**__import__("os").environ, "SETUPTOOLS_SCM_PRETEND_VERSION": "0.0.0"})
+    _git("worktree", "add", "--detach", str(source), "HEAD")
+    try:
+        subprocess.run(["git", "-C", str(source), "lfs", "checkout"], check=True,
+                       capture_output=True)
+        built = subprocess.run(
+            [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir",
+             str(wheels), str(source)], capture_output=True, text=True, check=False)
+    finally:
+        _git("worktree", "remove", "--force", str(source))
     assert built.returncode == 0, built.stdout[-3000:] + built.stderr[-3000:]
     (wheel,) = wheels.glob("reachaq-*.whl")
     with zipfile.ZipFile(wheel) as archive:
