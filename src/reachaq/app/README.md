@@ -486,10 +486,18 @@ firmware is not compatible, or a command is pending, and re-enable after
 acknowledgement or failure cleanup. The ESTOP latch, the configured travel
 (`min_pos`/`max_pos`) and needs-home still refuse a command in any mode.
 
-The pellet controller stays connected when System Mode stops. Start-up and a
-System Mode start connect and home it when it is not connected; a start finding
-it connected does not home it again, and leaves a manual command still running
-to its own deadline. Refresh Hardware (Idle only) always reconnects it, which
+The pellet controller stays connected when System Mode stops, so **System Mode
+Stop does not stop a pellet move**: a move, home or sequence still running
+finishes under its deadline. To halt the stage, press **STOP**, then Home.
+Commands stay disabled while the controller connects: until it has written its
+motion configuration and homed. Start-up and a System Mode start connect and
+home it when it is not connected. A start finding it connected leaves a pellet
+command still running to its own deadline; if `motor_config.yaml` or
+`move_config.yaml` changed since the connect read them, it writes them to the
+board again and homes the stage (skipped, with a warning, while a command is
+running or the stage is stopped: Home after a STOP, or Refresh Hardware once the
+command finishes; the next start tries again). With both unchanged nothing is
+rewritten and nothing moves. Refresh Hardware (Idle only) always reconnects it, which
 reads `motor_config.yaml` and `move_config.yaml` again and homes; it refuses
 while a pellet command is still running. The controller disconnects only when
 reachAQ closes, on a CAN safety shutdown, or when CAN or the pellet controller

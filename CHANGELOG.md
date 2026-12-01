@@ -52,8 +52,16 @@ All notable changes to reachAQ are recorded here. The format follows
 - The pellet board no longer disconnects when System Mode stops, so it stays
   connected in Idle (as it already was after start-up) instead of reading as
   disconnected until the next start or Refresh Hardware. A move running at that
-  Stop finishes under its deadline instead of being stopped. Closing reachAQ now
-  disconnects the board also when it is closed from Idle.
+  Stop finishes under its deadline instead of being stopped (use STOP to halt
+  it). Closing reachAQ now disconnects the board also when it is closed from
+  Idle. Refresh Hardware reconnects (re-reading the motion configuration and
+  homing); a System Mode start re-reads `motor_config.yaml` /
+  `move_config.yaml` only when they changed, and then homes under them.
+- No move, home or pellet sequence reaches the board until its connection has
+  written the motion configuration and homed (`HardwareModel.pellet_ready`):
+  Hardware Control, the pellet machine and the API were able to interleave with
+  the connect HOME. A move or sequence with no motor configuration loaded is
+  refused instead of unchecked.
 
 ## [4.1.0] - 2026-11-25
 
