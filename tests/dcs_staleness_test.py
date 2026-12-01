@@ -878,7 +878,7 @@ def test_redoing_dcs_clears_an_unusable_file(app_model, stale, dcs_path):
 
 def test_load_config_or_error_gives_the_reason(tmp_path):
     path = tmp_path / "dcs.yaml"
-    path.write_text("stage_scale: [0.2, 0.2, 0.2]\n")
+    path.write_text("used_position: [1, 2, 3]\nmeasured_offset: [1, 2, 3]\nstage_scale: [0.2, 0.2, 0.2]\n")
     cfg, reason = DiamondTriangleOffsetConfig.load_config_or_error(path)
     assert cfg is None and "stage_scale" in reason and path.as_posix() in reason
     assert DiamondTriangleOffsetConfig.load_config_or_error(tmp_path / "absent.yaml") == (None, None)

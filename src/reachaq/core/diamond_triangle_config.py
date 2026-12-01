@@ -149,7 +149,10 @@ class DiamondTriangleOffsetConfig:
             elif k in ("calibration_id", "frame"):
                 values[k] = None if v is None else str(v)
             else:
-                values[k] = Offset3DTuple(v)
+                try:
+                    values[k] = Offset3DTuple(v)
+                except (TypeError, ValueError) as error:
+                    raise ValueError(f"{k} {v!r} is not three numbers ({error})") from error
         return cls(**values)
 
     def to_file(self, path: Path):
