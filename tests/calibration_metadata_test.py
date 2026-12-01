@@ -51,10 +51,10 @@ from reachaq.app.model.inference_model import InferenceModel
 # The hardware.configured keys before calibration3d was added beside them.
 _HARDWARE_KEYS = {
     "canEnabled", "pelletControllerEnabled", "nidaqEnabled", "laserBackend", "liveInferenceEnabled",
-    "pelletFirmwareCompatibility", "cameras",
+    "pelletFirmwareCompatibility", "cameras", "cameraOrder",
 }
 # What schema 3 adds to each camera's entry.
-_CAMERA_KEYS = ("serial", "cameraId", "inCalibration", "uncalibratedReason")
+_CAMERA_KEYS = ("serial", "cameraId", "inCalibration", "uncalibratedReason", "nickname", "role")
 # calibration3d's keys at schema 2; schema 3 adds the others beside them.
 _SCHEMA_2_KEYS = ("id", "created", "preset", "folder", "override", "live3dDisabledReason")
 
@@ -76,7 +76,7 @@ def _saved_calibration3d(app_model, tmp_path, *, session_scope=True, with_docume
     output.parent.mkdir(parents=True, exist_ok=True)
     app_model._save_metadata(project, project.when, str(output), project.session if session_scope else None)
     saved = json.loads(output.with_suffix(".json").read_text())
-    assert saved["metadataSchemaVersion"] == 3
+    assert saved["metadataSchemaVersion"] == 4
     configured = saved["hardware"]["configured"]
     assert set(configured) == _HARDWARE_KEYS | {"calibration3d"}
     # The per-camera entries are what they were, plus the camera's identity and calibration.
@@ -96,7 +96,7 @@ def test_metadata_names_the_active_calibration(app_model, tmp_path):
     _configure_live_pair(app_model, **BASE_PARAMS)
     app_model.reload_calib(folder)
     index = app_model.active_calibration_index
-    assert index is not None and app_model._pose_algorithm.stereo_params is not None
+    assert index is not None and app_model._pose_algorithm.has_live_3d
 
     for session_scope in (True, False):
         calibration3d = _schema_2_view(_saved_calibration3d(app_model, tmp_path, session_scope=session_scope))
@@ -135,13 +135,13 @@ def test_metadata_names_a_legacy_calibration(app_model, calib_dir, tmp_path):
 
 def test_metadata_says_why_live_3d_was_off(app_model, tmp_path):
     folder = _write_multires(tmp_path / "reachAQ-calib" / DEFAULT_3D_CALIB_DIR_NAME)
-    # The operator moved the ROI: no preset of this calibration has these pixels.
-    _configure_live_pair(app_model, **{**BASE_PARAMS, "offsetx": 0, "offsety": 0})
+    # Unequal horizontal and vertical binning: no geometry of the calibration has these pixels.
+    _configure_live_pair(app_model, **{**BASE_PARAMS, "vbin": 2})
     with mock.patch.object(app_model, "on_error") as on_error:
         app_model.reload_calib(folder)
     (_, shown), = [call.args for call in on_error.call_args_list]
     index = app_model.active_calibration_index
-    assert app_model._pose_algorithm.stereo_params is None and index is not None
+    assert not app_model._pose_algorithm.has_live_3d and index is not None
 
     assert _schema_2_view(_saved_calibration3d(app_model, tmp_path)) == {
         "id": index.id,
@@ -307,7 +307,7 @@ def test_metadata_schema_3_fields(app_model, tmp_path):
     index = app_model.active_calibration_index
 
     calibration3d, saved = _saved_calibration3d(app_model, tmp_path, with_document=True)
-    assert saved["metadataSchemaVersion"] == 3
+    assert saved["metadataSchemaVersion"] == 4
     assert calibration3d == {
         "id": entry.name,
         "created": index.created.isoformat(timespec="seconds"),
@@ -336,9 +336,11 @@ def test_metadata_schema_3_fields(app_model, tmp_path):
     assert {k: cameras["left"][k] for k in _CAMERA_KEYS} == {
         "serial": "21000099", "cameraId": 0, "inCalibration": False,
         "uncalibratedReason": "swapped: calibrated serial 21000001, now 21000099",
+        "nickname": "left", "role": "reach",
     }
     assert {k: cameras["right"][k] for k in _CAMERA_KEYS} == {
         "serial": "21000002", "cameraId": 1, "inCalibration": True, "uncalibratedReason": None,
+        "nickname": "right", "role": "reach",
     }
 
     # A calibrated camera turned off is only a passive note: the acknowledgement stands.

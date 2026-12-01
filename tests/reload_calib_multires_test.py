@@ -1,10 +1,11 @@
-"""reload_calib loads the preset of a format-2 calibration that matches the live frames' pixels.
+"""reload_calib loads a calibration for live 3D at the live frames' pixels.
 
-Live frames reach inference pooled to the base capture, so the left camera's
-configured base geometry picks the preset. A calibration without that preset turns
-live 3D off with the reason shown to the operator; another preset is never
-substituted, since its pixels are not the frames' pixels. A legacy calibration
-loads as before. A missing camera_offsets.pkl, which a fresh calibration has until
+Live frames reach inference pooled to the base capture, so each camera's configured
+base geometry is its pixel space. A format-3 calibration gives live 3D any 2 or more of
+its calibrated cameras, matched by serial and bound by name, each at its own geometry:
+a geometry the calibration has no file for is derived from its sensor fit, never
+substituted by another preset's. A geometry that cannot be read turns live 3D off with
+the reason shown to the operator. A legacy calibration loads as before. A missing camera_offsets.pkl, which a fresh calibration has until
 DCS is redone, gives zero offsets instead of a crash.
 """
 
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Optional
 from unittest import mock
 
+import cv2
 import numpy as np
 import pytest
 import yaml
@@ -35,6 +37,9 @@ from reachaq.inference.multires_calibration.fit import BoardSpec, CaptureCamera
 from reachaq.inference.multires_calibration.geometry import PresetGeometry, presets_from_base
 from reachaq.inference.multires_calibration.report import CameraVerdict, QualityReport
 from reachaq.inference.multires_calibration import library
+from reachaq.inference.multires_calibration.geometry import map_intrinsics, sensor_to_preset_points
+from reachaq.inference.pose_algorithm import PoseAlgorithm
+from reachaq.inference.multires_calibration.products import motor_to_inference_signs
 from multires_calibration_fakes import BASE, FIT
 from reachaq.app.model.app_model import AppModel, SetupDifference
 
@@ -110,11 +115,64 @@ def _assert_live_matches_reference(algorithm, seed=0):
             assert tuple(value) == pytest.approx(tuple(ref[part]), rel=1e-9)
 
 
+def _assert_same_frame(actual, preset_transform):
+    """Format-3 live 3D is in the motor frame: M is diag(signs). The preset's pair-frame M orients
+    the same displacements (triangulation_test), but is not the same matrix."""
+    del preset_transform
+    np.testing.assert_array_equal(actual, np.diag(np.asarray(motor_to_inference_signs(), float)))
+
+
+def _preset_pixels(X, cam, geometry=BASE):
+    m = FIT.cameras[cam]
+    return sensor_to_preset_points(cv2.projectPoints(X, m.rvec, m.tvec, m.K, m.dist)[0].reshape(-1, 2), geometry)
+
+
+def _motor_points(count, geometry=BASE):
+    """`count` motor-frame points near the origin that both FIT cameras see inside `geometry`."""
+    grid = np.stack(np.meshgrid(*[np.linspace(-3.0, 3.0, 5)] * 3), axis=-1).reshape(-1, 3)
+    inside = np.ones(len(grid), bool)
+    for cam in ("left", "right"):
+        uv = _preset_pixels(grid, cam, geometry)
+        inside &= (uv >= 0).all(axis=1) & (uv[:, 0] <= geometry.width - 1) & (uv[:, 1] <= geometry.height - 1)
+    assert inside.sum() >= count
+    return grid[inside][:count]
+
+
+def _assert_live_matches_pair_path(algorithm, folder, geometry=BASE):
+    """N-camera live 3D runs on consistent views and agrees with the preset's left-right pair path."""
+    algorithm.initialize(PARTS)
+    preset = store.load_preset(folder, geometry)
+    pair = PoseAlgorithm(stereo_params=preset.stereo_params, frame_transform=preset.frame_transform,
+                         cam_names=["left", "right"], cam_offsets=dict(algorithm.cam_offsets))
+    pair.initialize(PARTS)
+    X = _motor_points(len(PARTS), geometry)
+    frames = {cam: [np.column_stack([_preset_pixels(X, cam, geometry), np.ones(len(X))])] for cam in ("left", "right")}
+    queue = ("left", "right")
+    ours = algorithm.process_frames(frames["left"], frames["right"], pairs_3d_offsets=(), camera_names=queue)
+    theirs = pair.process_frames(frames["left"], frames["right"], pairs_3d_offsets=(), camera_names=queue)
+    assert ours.locations_3d and set(ours.locations_3d) == set(theirs.locations_3d)
+    # Raw: ours is the motor frame, the pair path's its rectified-left frame. Oriented: the same
+    # displacements; the origins differ because the offsets are in different frames.
+    R1 = np.asarray(preset.stereo_params.matrix["R1"], float)
+    R_l, t_l = cv2.Rodrigues(FIT.cameras["left"].rvec)[0], np.asarray(FIT.cameras["left"].tvec, float).ravel()
+    anchor = next(iter(theirs.locations_3d))
+    for part in theirs.locations_3d:
+        pair_in_motor = R_l.T @ (R1.T @ np.array(tuple(theirs.raw_loc_3d[part])) - t_l)
+        np.testing.assert_allclose(tuple(ours.raw_loc_3d[part]), pair_in_motor, atol=1e-3)
+        np.testing.assert_allclose(np.subtract(tuple(ours.locations_3d[part]), tuple(ours.locations_3d[anchor])),
+                                   np.subtract(tuple(theirs.locations_3d[part]), tuple(theirs.locations_3d[anchor])),
+                                   atol=1e-3)
+
+
+def _live_names(algorithm):
+    return [camera.name for camera in algorithm.live_cameras]
+
+
 def test_reload_selects_the_base_preset(app_model, tmp_path):
     # A base other than SpinCam's defaults, so the preset can only come from the configuration,
     # and the 1024 preset written first, so taking the first preset would be caught.
     base = PresetGeometry(4, 256, 256, 40, 10)
-    offsets = {"x_off": 1.5, "y_off": -2.0, "z_off": 140.0}
+    offsets = {"x_off": 1.5, "y_off": -2.0, "z_off": 140.0, "frame": "motor"}
     folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME, base, binnings=(1, 2, 4),
                              offsets=offsets)
     _configure_live_pair(app_model, hbin=4, vbin=4, width=256, height=256, offset_x=40, offset_y=10)
@@ -124,20 +182,17 @@ def test_reload_selects_the_base_preset(app_model, tmp_path):
 
     algorithm = app_model._pose_algorithm
     expected = store.load_preset(folder, base)
-    for key in ("cameraMatrix1", "cameraMatrix2", "R1", "R2", "P1", "P2"):
-        np.testing.assert_array_equal(algorithm.stereo_params.matrix[key],
-                                      expected.stereo_params.matrix[key])
-    assert algorithm.stereo_params.matrix["image_shape"] == [(256, 256), (256, 256)]
-    np.testing.assert_array_equal(algorithm.frame_transform, expected.frame_transform)
-    assert algorithm.cam_names == ["left", "right"]
+    assert _live_names(algorithm) == ["left", "right"]
+    for camera, i in zip(algorithm.live_cameras, (1, 2)):
+        np.testing.assert_allclose(camera.matrix, expected.stereo_params.matrix[f"cameraMatrix{i}"], atol=1e-9)
+    _assert_same_frame(algorithm.frame_transform, expected.frame_transform)
     assert algorithm.cam_offsets == offsets
-    # The angles and the square size belong to legacy calibrations only.
-    assert algorithm.calib_metadata is None and algorithm.square_size is None
+    # The angles, the square size and the stereo pair belong to legacy and format-2 calibrations.
+    assert algorithm.calib_metadata is None and algorithm.square_size is None and algorithm.stereo_params is None
     assert algorithm._live_3d_reason() is None
     assert app_model.active_calibration_dir == folder
     assert app_model.active_calibration_index == store.load_index(folder)
-    algorithm.initialize(PARTS)
-    _assert_live_matches_reference(algorithm)
+    _assert_live_matches_pair_path(algorithm, folder, base)
 
 
 def test_the_default_is_the_library_s_active_entry_imported_on_first_load(app_model, user_pref):
@@ -153,23 +208,30 @@ def test_the_default_is_the_library_s_active_entry_imported_on_first_load(app_mo
     assert store.load_index(folder) == store.load_index(entry)
 
 
-def test_geometry_mismatch_disables_3d_with_message(app_model, tmp_path):
+def test_a_geometry_with_no_preset_is_derived_not_substituted(app_model, tmp_path):
     folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME)
-    # The operator moved the ROI: no preset of this calibration has these pixels.
+    # The operator moved the ROI: no preset of this calibration has these pixels, so the
+    # calibration is derived at exactly these pixels from its sensor fit.
     _configure_live_pair(app_model, **{**BASE_PARAMS, "offsetx": 0, "offsety": 0})
     with mock.patch.object(app_model, "on_error") as on_error:
         app_model.reload_calib(folder)
-    on_error.assert_called_once()
-    title, message = on_error.call_args.args
-    assert title == "3D calibration"
-    assert "256x256_bin4" in message and "(0, 0)" in message and "(52, 6)" in message
-
+    assert _calibration_errors(on_error) == []
     algorithm = app_model._pose_algorithm
-    # Never substituted: no stereo parameters at all, so live 3D says why it cannot run.
-    assert algorithm.stereo_params is None and algorithm.frame_transform is None
-    assert algorithm._live_3d_reason() == "no stereo params"
+    assert algorithm._live_3d_reason() is None and _live_names(algorithm) == ["left", "right"]
+    np.testing.assert_allclose(algorithm.live_cameras[0].matrix,
+                               map_intrinsics(FIT.cameras["left"].K, PresetGeometry(4, 256, 256, 0, 0)))
     assert app_model.active_calibration_dir == folder
-    assert app_model.active_calibration_index == store.load_index(folder)
+
+
+def test_a_geometry_that_cannot_be_read_disables_3d_with_message(app_model, tmp_path):
+    folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME)
+    _configure_live_pair(app_model, **{**BASE_PARAMS, "vbin": 2})
+    with mock.patch.object(app_model, "on_error") as on_error:
+        app_model.reload_calib(folder)
+    message, = _calibration_errors(on_error)
+    assert "hbin=4 vbin=2" in message
+    algorithm = app_model._pose_algorithm
+    assert not algorithm.has_live_3d and algorithm._live_3d_reason() == "no stereo params"
     # 2D pose keeps working.
     algorithm.initialize(PARTS)
     frame = np.column_stack([np.linspace(20.0, 230.0, len(PARTS)),
@@ -194,11 +256,12 @@ def test_a_configuration_load_reloads_with_the_configured_geometry(
         app_model, tmp_path, system_config, trainer_config_dir):
     base = PresetGeometry(4, 256, 256, 40, 10)
     folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME, base)
-    # Before any configuration the left camera is at SpinCam's default ROI, for which
-    # this calibration has no preset.
+    # Before any configuration the cameras are at SpinCam's default ROI, for which this
+    # calibration has no preset: it is derived there.
     with mock.patch.object(app_model, "on_error"):
         app_model.reload_calib(folder)
-    assert app_model._pose_algorithm.stereo_params is None
+    np.testing.assert_allclose(app_model._pose_algorithm.live_cameras[0].matrix,
+                               map_intrinsics(FIT.cameras["left"].K, BASE))
     _save_live_pair_params(system_config, trainer_config_dir, hbin=4, vbin=4, width=256,
                              height=256, offsetx=40, offsety=10, fps=150)
     with mock.patch.object(app_model, "on_error") as on_error:
@@ -206,14 +269,16 @@ def test_a_configuration_load_reloads_with_the_configured_geometry(
     assert _calibration_errors(on_error) == []
 
     algorithm = app_model._pose_algorithm
-    np.testing.assert_array_equal(algorithm.frame_transform, store.load_preset(folder, base).frame_transform)
+    _assert_same_frame(algorithm.frame_transform, store.load_preset(folder, base).frame_transform)
+    np.testing.assert_allclose(algorithm.live_cameras[0].matrix,
+                               store.load_preset(folder, base).stereo_params.matrix["cameraMatrix1"], atol=1e-9)
     assert algorithm._live_3d_reason() is None
     # The folder last loaded is kept, not the default, and the reload keeps the frame rate.
     assert app_model.active_calibration_dir == folder
     assert algorithm.frame_rate == 150
 
 
-def test_a_configured_roi_with_no_preset_disables_3d_on_load(
+def test_a_configured_roi_with_no_preset_is_derived_on_load(
         app_model, tmp_path, system_config, trainer_config_dir):
     folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME)
     app_model.reload_calib(folder)
@@ -223,10 +288,9 @@ def test_a_configured_roi_with_no_preset_disables_3d_on_load(
                              height=256, offsetx=60, offsety=6)
     with mock.patch.object(app_model, "on_error") as on_error:
         assert app_model.load_configuration() is True
-    message, = _calibration_errors(on_error)
-    assert "256x256_bin4 at ROI offset (60, 6)" in message
-    assert app_model._pose_algorithm.stereo_params is None
-    assert app_model._pose_algorithm._live_3d_reason() == "no stereo params"
+    assert _calibration_errors(on_error) == []
+    np.testing.assert_allclose(app_model._pose_algorithm.live_cameras[0].matrix,
+                               map_intrinsics(FIT.cameras["left"].K, PresetGeometry(4, 256, 256, 60, 6)))
     assert app_model.active_calibration_dir == folder
 
 
@@ -241,7 +305,7 @@ def test_a_broken_calibration_never_fails_a_configuration_load(
         # neither of the failures reload_calib reports itself applies.
         folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME)
         _save_live_pair_params(system_config, trainer_config_dir, **BASE_PARAMS)
-        broken = folder / "presets" / BASE.name / "camera_matrix" / "stereo_params.pickle"
+        broken = folder / "presets" / BASE.name / "calibration.toml"
     app_model.reload_calib(folder)
     assert app_model._pose_algorithm._live_3d_reason() is None, "3D ran before the damage"
     if kind == "truncated legacy pickle":
@@ -256,7 +320,7 @@ def test_a_broken_calibration_never_fails_a_configuration_load(
     assert str(folder) in message
     # Off, not left running on the calibration loaded before the damage.
     algorithm = app_model._pose_algorithm
-    assert algorithm.stereo_params is None and algorithm._live_3d_reason() == "no stereo params"
+    assert not algorithm.has_live_3d and algorithm._live_3d_reason() == "no stereo params"
     assert app_model.active_calibration_dir == folder
     # A format-2 index that still reads is kept, so the session metadata names the calibration.
     assert app_model.active_calibration_index == (
@@ -276,7 +340,7 @@ def test_an_explicit_reload_that_fails_leaves_the_next_configuration_load_retryi
     previous = app_model.active_calibration_dir
     folder = _write_multires(tmp_path / "installed" / DEFAULT_3D_CALIB_DIR_NAME)
     assert previous is not None and previous != folder
-    preset_file = folder / "presets" / BASE.name / "camera_matrix" / "stereo_params.pickle"
+    preset_file = folder / "presets" / BASE.name / "calibration.toml"
     kept = preset_file.read_bytes()
     preset_file.unlink()
 
@@ -289,7 +353,7 @@ def test_an_explicit_reload_that_fails_leaves_the_next_configuration_load_retryi
         assert app_model.load_configuration() is True
     assert _calibration_errors(on_error) == []
     assert app_model.active_calibration_index == store.load_index(folder)
-    assert app_model._pose_algorithm.stereo_params is not None
+    assert app_model._pose_algorithm.has_live_3d
 
 
 @pytest.mark.parametrize("index_text", ["format: [2\n", "format: 2\nid: abc\n"],
@@ -325,8 +389,11 @@ def test_missing_offsets_file_uses_zero_offsets(app_model, calib_dir, tmp_path, 
     assert algorithm._live_3d_reason() is None
     assert app_model.active_calibration_dir == folder
     assert (app_model.active_calibration_index is None) == (kind == "legacy")
-    algorithm.initialize(PARTS)
-    _assert_live_matches_reference(algorithm)
+    if kind == "legacy":
+        algorithm.initialize(PARTS)
+        _assert_live_matches_reference(algorithm)
+    else:
+        _assert_live_matches_pair_path(algorithm, folder)
 
 
 def test_a_legacy_calibration_loads_as_before(app_model, calib_dir):
@@ -387,7 +454,7 @@ def test_startup_loads_the_base_preset_from_the_default_folder(start_app, user_p
     # No camera configuration yet, so the geometry is SpinCam's default capture: the base.
     assert app.left_camera.active_config.params == {}
     algorithm = app._pose_algorithm
-    np.testing.assert_array_equal(algorithm.frame_transform, store.load_preset(folder, BASE).frame_transform)
+    _assert_same_frame(algorithm.frame_transform, store.load_preset(folder, BASE).frame_transform)
     assert algorithm.cam_offsets == ZERO_OFFSETS
     assert algorithm._live_3d_reason() is None
     assert app.active_calibration_dir == _entry_of(app, folder)
@@ -420,19 +487,17 @@ def test_a_corrupt_default_calibration_never_stops_the_app_starting(start_app, u
 _OFF_DEFAULT_BASE = PresetGeometry(4, 256, 256, 40, 10)
 
 
-def test_a_roi_with_no_preset_is_reported_once_after_the_configuration_loads(
+def test_an_unreadable_geometry_is_reported_once_after_the_configuration_loads(
         start_app, user_pref, system_config, trainer_config_dir):
     _write_multires(Path(user_pref.configuration_location) / DEFAULT_3D_CALIB_DIR_NAME, _OFF_DEFAULT_BASE)
-    _save_live_pair_params(system_config, trainer_config_dir, hbin=4, vbin=4, width=256,
+    _save_live_pair_params(system_config, trainer_config_dir, hbin=4, vbin=2, width=256,
                              height=256, offsetx=60, offsety=6)
     app, errors, records = start_app()
     assert errors == []
-    # Logged, though: the defaults matched no preset.
-    assert any(r.levelno == logging.WARNING and "(52, 6)" in r.getMessage() for r in records)
     with mock.patch.object(app, "on_error") as on_error:
         assert app.load_configuration() is True
     message, = _calibration_errors(on_error)
-    assert "(60, 6)" in message
+    assert "hbin=4 vbin=2" in message
     assert app._pose_algorithm._live_3d_reason() == "no stereo params"
 
 
@@ -450,8 +515,7 @@ def test_a_matching_configuration_is_never_reported(start_app, user_pref, system
     assert _calibration_errors(on_error) == []
     algorithm = app._pose_algorithm
     assert algorithm._live_3d_reason() is None
-    np.testing.assert_array_equal(algorithm.frame_transform,
-                                  store.load_preset(folder, _OFF_DEFAULT_BASE).frame_transform)
+    _assert_same_frame(algorithm.frame_transform, store.load_preset(folder, _OFF_DEFAULT_BASE).frame_transform)
 
 
 def test_no_calibration_folder_leaves_3d_off(app_model, tmp_path):
@@ -504,7 +568,9 @@ def test_the_app_loads_the_active_library_entry_matched_by_serial(app_model, tmp
     assert "left" not in app_model.uncalibrated_reasons and "right" not in app_model.uncalibrated_reasons
     algorithm = app_model._pose_algorithm
     assert algorithm._live_3d_reason() is None
-    np.testing.assert_array_equal(algorithm.frame_transform, store.load_preset(entry, BASE).frame_transform)
+    _assert_same_frame(algorithm.frame_transform, store.load_preset(entry, BASE).frame_transform)
+    # camera4 is 2D only, so not live.
+    assert _live_names(algorithm) == ["left", "right"]
     # camera4 is the calibration's 2D-only camera and is not configured: no difference.
     assert app_model.camera_setup_difference(["left", "right"]) == SetupDifference([], [], [], [])
 
@@ -523,7 +589,7 @@ def test_swapped_serial_is_a_difference(app_model, tmp_path):
     # Live 3D does not triangulate with the old pose for the new body.
     message, = _calibration_errors(on_error)
     assert reason in message
-    assert app_model._pose_algorithm.stereo_params is None
+    assert not app_model._pose_algorithm.has_live_3d
     assert app_model._live_3d_disabled_reason == message
 
 
@@ -536,8 +602,14 @@ def test_renamed_camera_with_same_serial_is_not_a_difference(app_model, tmp_path
     assert app_model.calibrated_cameras == {"left": "right", "right": "left"}
     difference = app_model.camera_setup_difference(["left", "right"])
     assert difference == SetupDifference([], [], [], []) and not difference.differs
-    # Today's live 3D needs the calibration's own left and right as left and right.
-    assert "left: it is the calibration's right" in app_model._live_3d_disabled_reason
+    # Live 3D binds each live camera to its calibration data by serial, whatever it is called now.
+    assert app_model._live_3d_disabled_reason is None
+    algorithm = app_model._pose_algorithm
+    assert _live_names(algorithm) == ["left", "right"]
+    calibrated_right = FIT.cameras["right"]
+    np.testing.assert_allclose(
+        algorithm.live_cameras[0].projection,
+        np.hstack([cv2.Rodrigues(calibrated_right.rvec)[0], np.reshape(calibrated_right.tvec, (3, 1))]), atol=1e-12)
 
 
 def test_subset_is_only_a_passive_note(app_model, tmp_path):
@@ -577,16 +649,20 @@ def test_a_calibrated_camera_no_longer_configured_is_removed(app_model, tmp_path
     assert difference == SetupDifference(added=[], removed=["right"], swapped=[], uncalibrated_off=[])
 
 
-def test_the_preset_needs_left_and_right_at_one_geometry(app_model, tmp_path):
+def test_left_and_right_may_be_at_different_geometries(app_model, tmp_path):
     folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME)
     _configure_live_pair(app_model, **BASE_PARAMS)
     app_model.right_camera.load_configuration(CameraConfiguration(
         id=CameraId.Right, name="right", scheme="random", params={**BASE_PARAMS, "offsetx": 40}))
     with mock.patch.object(app_model, "on_error") as on_error:
         app_model.reload_calib(folder)
-    message, = _calibration_errors(on_error)
-    assert "same geometry" in message and "(52, 6)" in message and "(40, 6)" in message
-    assert app_model._pose_algorithm.stereo_params is None
+    assert _calibration_errors(on_error) == []
+    algorithm = app_model._pose_algorithm
+    np.testing.assert_allclose(algorithm.live_cameras[0].matrix, map_intrinsics(FIT.cameras["left"].K, BASE))
+    np.testing.assert_allclose(algorithm.live_cameras[1].matrix,
+                               map_intrinsics(FIT.cameras["right"].K, PresetGeometry(4, 256, 256, 40, 6)))
+    # Two geometries: no single preset to record.
+    assert app_model._active_calibration_preset is None
 
 
 def test_dcs_offsets_for_a_library_entry_go_beside_it(app_model, tmp_path):
@@ -595,7 +671,7 @@ def test_dcs_offsets_for_a_library_entry_go_beside_it(app_model, tmp_path):
     app_model.reload_calib(None)
     root = library.library_root(Path(app_model._preferences.configuration_location))
     assert app_model.camera_offsets_path() is None, "DCS has not run against this calibration"
-    offsets = {"x_off": 1.0, "y_off": 2.0, "z_off": 3.0}
+    offsets = {"x_off": 1.0, "y_off": 2.0, "z_off": 3.0, "frame": "motor"}
     path = app_model.write_camera_offsets(entry, offsets)
     assert path.parent == root / ".offsets" / entry.name and path.name.startswith("camera_offsets-")
     assert app_model.camera_offsets_path() == path
@@ -614,9 +690,9 @@ def test_two_dcs_runs_keep_both_files_and_load_the_newer(app_model, tmp_path):
     entry = _active_entry(app_model, tmp_path)
     _configure_with_serials(app_model, SERIALS)
     root = library.library_root(Path(app_model._preferences.configuration_location))
-    first = library.write_offsets(root, entry.name, pickle.dumps({"x_off": 1.0, "y_off": 1.0, "z_off": 1.0}),
+    first = library.write_offsets(root, entry.name, pickle.dumps({"x_off": 1.0, "y_off": 1.0, "z_off": 1.0, "frame": "motor"}),
                                   now=datetime(2026, 11, 20, 9, tzinfo=timezone.utc))
-    newer = {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0}
+    newer = {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"}
     second = app_model.write_camera_offsets(entry, newer)
 
     app_model.reload_calib(None)
@@ -637,7 +713,7 @@ def test_live_and_offline_read_the_same_offsets_file(app_model, tmp_path):
     _configure_with_serials(app_model, SERIALS)
     root = library.library_root(Path(app_model._preferences.configuration_location))
     for hour, value in ((9, 1.0), (10, 2.0), (11, 3.0)):
-        library.write_offsets(root, entry.name, pickle.dumps({"x_off": value, "y_off": value, "z_off": value}),
+        library.write_offsets(root, entry.name, pickle.dumps({"x_off": value, "y_off": value, "z_off": value, "frame": "motor"}),
                               now=datetime(2026, 11, 20, hour, tzinfo=timezone.utc))
 
     app_model.reload_calib(None)
@@ -645,7 +721,7 @@ def test_live_and_offline_read_the_same_offsets_file(app_model, tmp_path):
 
     assert app_model.camera_offsets_path() == library.current_offsets_path(root, entry.name)
     assert app_model.camera_offsets_path().name == "camera_offsets-20261120T110000Z.pkl"
-    assert offline == app_model._pose_algorithm.cam_offsets == {"x_off": 3.0, "y_off": 3.0, "z_off": 3.0}
+    assert offline == app_model._pose_algorithm.cam_offsets == {"x_off": 3.0, "y_off": 3.0, "z_off": 3.0, "frame": "motor"}
     assert save is False
 
 
@@ -656,7 +732,7 @@ def test_a_plain_legacy_offsets_file_still_loads(app_model, tmp_path, where):
     entry = _active_entry(app_model, tmp_path)
     _configure_with_serials(app_model, SERIALS)
     root = library.library_root(Path(app_model._preferences.configuration_location))
-    offsets = {"x_off": 4.0, "y_off": 5.0, "z_off": 6.0}
+    offsets = {"x_off": 4.0, "y_off": 5.0, "z_off": 6.0, "frame": "motor"}
     if where == "alone in .offsets":
         plain = root / ".offsets" / entry.name / DEFAULT_CAM_OFFSET_FILE_NAME
         plain.parent.mkdir(parents=True)
@@ -686,7 +762,7 @@ def test_a_library_with_entries_and_no_pointer_imports_but_never_activates(app_m
     assert _calibration_errors(on_error) == [], "no roll-forward note without a pointer"
     assert app_model.active_calibration_dir is None
     assert app_model._live_3d_disabled_reason == f"no active calibration in {root}: active.yaml is missing"
-    assert app_model._pose_algorithm.stereo_params is None, "2D only"
+    assert not app_model._pose_algorithm.has_live_3d, "2D only"
     assert not (root / library.ACTIVE_FILE).exists()
     assert sorted(e.id for e in library.list_entries(root)) == sorted([entry.name, store.load_index(old).id])
     assert library.latest_decision(root, store.load_index(old).id, "import") == {"source": DEFAULT_3D_CALIB_DIR_NAME}
@@ -804,32 +880,42 @@ def test_reprocessing_uses_the_offsets_the_session_recorded(app_model, tmp_path,
 
     entry = _active_entry(app_model, tmp_path)
     _configure_with_serials(app_model, SERIALS)
-    used = app_model.write_camera_offsets(entry, {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0})
+    used = app_model.write_camera_offsets(entry, {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0, "frame": "motor"})
     app_model.reload_calib(None)
     from calibration_metadata_test import _saved_calibration3d
     recorded = _saved_calibration3d(app_model, tmp_path)["offsetsFile"]
     assert recorded["name"] == used.name
-    app_model.write_camera_offsets(entry, {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0})  # DCS redone later
+    app_model.write_camera_offsets(entry, {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"})  # DCS redone later
     project = _session_recording(tmp_path, recorded)
 
     assert session_offsets_file(project) == recorded
     with caplog.at_level(logging.WARNING):
         assert _load_saved_offsets(str(entry), recorded=session_offsets_file(project)) == (
-            {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0}, False)
+            {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0, "frame": "motor"}, False)
     assert not [r for r in caplog.records if "recorded" in r.getMessage()]
     # Without a record, the newest.
-    assert _load_saved_offsets(str(entry))[0] == {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0}
+    assert _load_saved_offsets(str(entry))[0] == {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"}
 
 
 def test_reprocessing_with_a_changed_recorded_file_falls_back_and_says_so(app_model, tmp_path, caplog):
     from reachaq.inference.analysis.prepare_jetson_data import _load_saved_offsets
 
     entry = _active_entry(app_model, tmp_path)
-    used = app_model.write_camera_offsets(entry, {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0})
-    newest = app_model.write_camera_offsets(entry, {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0})
+    used = app_model.write_camera_offsets(entry, {"x_off": 1.0, "y_off": 1.0, "z_off": 1.0, "frame": "motor"})
+    newest = app_model.write_camera_offsets(entry, {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"})
     recorded = {"name": used.name, "sha256": "0" * 64}
 
     with caplog.at_level(logging.WARNING):
-        assert _load_saved_offsets(str(entry), recorded=recorded)[0] == {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0}
+        assert _load_saved_offsets(str(entry), recorded=recorded)[0] == {"x_off": 2.0, "y_off": 2.0, "z_off": 2.0, "frame": "motor"}
     notes = [r.getMessage() for r in caplog.records if "the session recorded" in r.getMessage()]
     assert len(notes) == 1 and used.name in notes[0] and "sha256" in notes[0] and str(newest) in notes[0]
+
+
+def test_unmarked_offsets_are_not_applied_to_motor_frame_3d(app_model, tmp_path, caplog):
+    """Offsets measured in a pair frame (no frame: motor) are never applied to format-3 motor-frame points."""
+    folder = _write_multires(tmp_path / DEFAULT_3D_CALIB_DIR_NAME, offsets={"x_off": 1.0, "y_off": 2.0, "z_off": 3.0})
+    _configure_live_pair(app_model, **BASE_PARAMS)
+    with caplog.at_level(logging.WARNING):
+        app_model.reload_calib(folder)
+    assert app_model._pose_algorithm.cam_offsets == ZERO_OFFSETS
+    assert any("not marked as motor-frame offsets" in r.getMessage() for r in caplog.records)

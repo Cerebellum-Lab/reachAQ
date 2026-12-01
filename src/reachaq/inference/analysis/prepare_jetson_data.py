@@ -249,7 +249,13 @@ def extract_tracking_data(
     dlc_seg,
     p_thresh,
     frame_rate,
+    presence_columns=None,
 ):
+    """Each video's filtered 2D tracking, aligned on the timing CSV's dropped frames.
+
+    Video i's dropped frames are the timing column presence_columns[i]; without them,
+    frame_present_primary for the first video and frame_present_secondary for the second.
+    """
     dataframe_RL = []
     bodyparts = ['R_Hand', 'L_Hand', 'Pellet', 'Nose', 'Mouth', 'Tongue_mid', 'Tongue_tip', 'Star', 'Triangle',
                  'Diamond']
@@ -282,7 +288,9 @@ def extract_tracking_data(
         # Generate the dropped frame vector
         v_path = Path(v_path)
         timestamp_file_path = project.get_frame_timing_path()
-        if cam_idx == 0:
+        if presence_columns is not None:
+            cam_col_present_name = presence_columns[cam_idx]
+        elif cam_idx == 0:
             cam_col_present_name = "frame_present_primary"
         elif cam_idx == 1:
             cam_col_present_name = "frame_present_secondary"
@@ -750,9 +758,9 @@ def reorient_and_center_step1(
     triangulate, high_conf_exp = np.split(data_4d, [3], axis=-1)
     high_conf = np.squeeze(high_conf_exp, axis=-1)  # Shape will be (484, 8)
 
-    camera_pair = cam_names[0] + "-" + cam_names[1]
-    # Undistort points
-    rot_cor = stereo_file[camera_pair]['rot_cor']
+    # Undistort points. A measured frame has no rot_cor (a format-2 one is 0.0), and the
+    # N-camera path has no stereo pair to read one from.
+    rot_cor = stereo_file[cam_names[0] + "-" + cam_names[1]]['rot_cor'] if frame_transform is None else 0.0
 
     # A measured frame replaces the angles, so a format-2 calibration has none to read.
     camera_pos = calib_metadata['camera_pos'] if frame_transform is None else None
@@ -1018,11 +1026,13 @@ def process_raw_data(
     *,
     frame_rate: int,
     preset: Optional["LoadedPreset"] = None,
+    pair_names: Tuple[str, str] = ("left", "right"),
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:  # df_LR, df_3D
     """The 2D tracking of the session's videos, and its 3D in the calibration's frame.
 
     `preset` is the session's preset of a format-2 calibration in calib_src_dir; None for a
-    legacy calibration, which is read from calib_src_dir as it always was.
+    legacy calibration, which is read from calib_src_dir as it always was. `pair_names` are the
+    recorded names of the pair's left and right cameras (intersession_process.session_pair_names).
     """
     p_thresh = 0.9  # confidence threshold for DLC raw output
     min_cluster = 10  # maximum allowed interpolation
@@ -1032,10 +1042,10 @@ def process_raw_data(
     videoList = glob.glob(mp4_list)
 
     # Extract relevant video paths in order
-    videoOrder = ['left', 'right']
+    videoOrder = list(pair_names)
     # NB: this so set "left" as the primary camera, given that's the assumption used here.
 
-    video_paths = [video for key in videoOrder for video in videoList if key in video]
+    video_paths = [video for key in videoOrder for video in videoList if Path(video).stem.endswith(key)]
     if len(video_paths) != 2:
         raise RuntimeError(f"Missed at least 1 video: found: {video_paths}")
     # could use: project.get_video_path()

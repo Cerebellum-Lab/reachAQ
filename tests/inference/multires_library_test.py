@@ -659,7 +659,7 @@ def test_an_imported_legacy_entry_is_read_as_legacy_offline(tmp_path, monkeypatc
     folder = library_root(config) / legacy_id
     seen = {}
 
-    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None):
+    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None, pair_names=("left", "right")):
         seen.update(calib_src_dir=calib_src_dir, preset=preset)
         raise _Stop
 
@@ -676,7 +676,7 @@ def test_an_imported_legacy_entry_is_read_as_legacy_offline(tmp_path, monkeypatc
 def _preset_seen(tmp_path, monkeypatch, folder: Path, **calibration3d):
     seen = {}
 
-    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None):
+    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None, pair_names=("left", "right")):
         seen["preset"] = preset
         raise _Stop
 
@@ -688,42 +688,32 @@ def _preset_seen(tmp_path, monkeypatch, folder: Path, **calibration3d):
     return seen["preset"]
 
 
-def test_a_format_3_session_with_no_preset_is_read_at_the_live_set(tmp_path, monkeypatch):
-    folder = tmp_path / "entry"
-    _built(folder)
-    preset = _preset_seen(tmp_path, monkeypatch, folder)
-    assert preset.geometry == BASE
+def _every_camera_seen(tmp_path, monkeypatch, folder: Path, **calibration3d):
+    """The calibration folder a format-3 session's reach 3D was handed, which reads every calibrated camera."""
+    seen = {}
 
+    def fake(project, location, calib_src_dir, metadata, **kwargs):
+        seen["folder"] = calib_src_dir
+        raise _Stop
 
-def test_a_format_3_session_with_no_preset_and_no_live_set_is_refused(tmp_path, monkeypatch):
-    # The live set is what the cameras recorded at; the largest binning would be a guess.
-    folder = tmp_path / "entry"
-    store.write_calibration(folder, fit=RIG.truth, presets=presets_from_base(BASE), board=RIG.board,
-                            report=_REPORT, capture={})
-    index = store.load_index(folder)
-    assert index.format == 3 and index.presets and "live" not in [s["name"] for s in index.preset_sets]
-    monkeypatch.setattr(intersession_module, "process_raw_data", lambda *a, **k: pytest.fail("processed"))
+    monkeypatch.setattr(intersession_module, "session_reach_3d", fake)
+    monkeypatch.setattr(intersession_module, "process_raw_data", lambda *a, **k: pytest.fail("left-right path"))
     project = _project(tmp_path)
-    _write_metadata(project, datetime(2026, 11, 20, 9), id=index.id)
-    with pytest.raises(CalibrationGeometryError,
-                       match=r"names no preset, and the calibration in .* has no live preset set"):
+    _write_metadata(project, datetime(2026, 11, 20, 9), **calibration3d)
+    with pytest.raises(_Stop):
         intersession_process(project, calib_dir=folder)
-
-
-def test_a_format_3_session_names_its_preset(tmp_path, monkeypatch):
-    folder = tmp_path / "entry"
-    _built(folder)
-    preset = _preset_seen(tmp_path, monkeypatch, folder, preset=presets_from_base(BASE)[1].name)
-    assert preset.geometry == presets_from_base(BASE)[1]
+    return seen["folder"]
 
 
 @pytest.mark.parametrize("calibration3d", [{}, {"preset": BASE.name}], ids=["no_preset_named", "preset_named"])
-def test_a_format_3_entry_with_no_left_right_pair_says_so_instead_of_crashing(tmp_path, monkeypatch, calibration3d):
+def test_a_format_3_session_reads_every_calibrated_camera(tmp_path, monkeypatch, calibration3d):
+    folder = tmp_path / "entry"
+    _built(folder)
+    assert _every_camera_seen(tmp_path, monkeypatch, folder, **calibration3d) == folder
+
+
+def test_a_format_3_entry_with_no_left_right_pair_is_read_by_its_cameras(tmp_path, monkeypatch):
     folder = tmp_path / "entry"
     _built(folder, RIG_AB)
     assert store.load_index(folder).presets == ()
-    monkeypatch.setattr(intersession_module, "process_raw_data", lambda *a, **k: pytest.fail("processed"))
-    project = _project(tmp_path)
-    _write_metadata(project, datetime(2026, 11, 20, 9), **calibration3d)
-    with pytest.raises(CalibrationGeometryError, match="left-right preset|no stereo preset|no preset"):
-        intersession_process(project, calib_dir=folder)
+    assert _every_camera_seen(tmp_path, monkeypatch, folder) == folder

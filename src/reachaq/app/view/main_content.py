@@ -55,12 +55,9 @@ PENDING_POSE_LIMIT = 48
 _REACHAQ_PROTOCOL_UI_ENABLED = True
 
 
-def _camera_panel_title(camera_name: str) -> str:
-    if camera_name == "stimCam":
-        return "stimCam Camera"
-    if camera_name.startswith("camera") and camera_name[6:].isdigit():
-        return f"Camera {camera_name[6:]}"
-    return f"{camera_name.capitalize()} Camera"
+def _camera_panel_title(camera) -> str:
+    """The camera's id and nickname, "camera2 · camera4"."""
+    return camera.display_name
 
 
 def _visible_reach_cameras(cameras, *, include_disabled_optional: bool = False):
@@ -391,7 +388,7 @@ class MainContent(ContentWidget):
         for idx, camera in enumerate(cameras):
             camera_content = CameraContent(app_model, camera)
             camera_content.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            camera_content.camera_view.setTitle(_camera_panel_title(camera.name))
+            camera_content.camera_view.setTitle(_camera_panel_title(camera))
             camera_content.set_is_editable(self._is_camera_settings_editable)
             camera.set_display_fcn(camera_content.refresh_image)
             self._camera_row_splitters[idx // columns].addWidget(camera_content)

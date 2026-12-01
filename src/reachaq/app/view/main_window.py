@@ -33,6 +33,7 @@ from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 from reachaq.inference import InferenceStatus, PoseResponse
 from reachaq.inference.analysis import IntersessionResponse
 from reachaq.inference.analysis.prepare_jetson_data import make_cam_offsets_dict
+from reachaq.inference.triangulation import FRAME_KEY, MOTOR_FRAME_MARKER
 from reachaq.inference.multires_calibration import library
 from reachaq.inference.multires_calibration.report import QualityReport
 from reachaq.inference.multires_calibration.store import (CalibrationIndex, CalibrationResolutionError,
@@ -788,6 +789,7 @@ class MainWindow(QMainWindow):
             logger.error("%s", message)
             QMessageBox.warning(self, "Calibrate Coordinate System", message)
             return
+        motor_frame = calibration_index is not None and calibration_index.format >= 3
         new_cfg = DiamondTriangleOffsetConfig(
             used_position=avg_pos,
             measured_offset=avg_offset,
@@ -800,6 +802,8 @@ class MainWindow(QMainWindow):
             calibration_id=None if calibration_index is None else calibration_index.id,
             # DCS is in true mm, the motor in commanded mm: the calibration's measured stage scale converts.
             stage_scale=Offset3DTuple(*stage_scale),
+            # A format-3 calibration's raw 3D is in the motor frame.
+            frame=MOTOR_FRAME_MARKER if motor_frame else None,
         )
         logger.success("Saving new config %s to %s", new_cfg, save_path.as_posix())
         new_cfg.to_file(save_path)
@@ -811,6 +815,8 @@ class MainWindow(QMainWindow):
             y_off=cam_off.y,
             z_off=cam_off.z,
         )
+        if motor_frame:
+            cam_offsets[FRAME_KEY] = MOTOR_FRAME_MARKER
         # Beside a library entry, never inside it: an entry is not written to once in place.
         # Each run is a new file there; the newest is the one live and offline 3D read.
         cam_offsets_path = app_model.write_camera_offsets(calib_dir, cam_offsets)
@@ -1194,7 +1200,8 @@ class MainWindow(QMainWindow):
             index = load_index(library.entry_path(root, calibration_id))
         except (ValueError, CalibrationResolutionError) as err:
             return f"This calibration cannot take reference images: {err}. Make a new calibration instead."
-        match = match_cameras(index.cameras, {c.name: camera_serial(c.active_config) for c in app_model.cameras})
+        match = match_cameras(index.cameras, {c.name: camera_serial(c.active_config) for c in app_model.cameras},
+                              app_model._configured_slots())
         chosen = reference_capture_cameras(app_model.cameras, match.calibrated)
         if isinstance(chosen, str):
             return chosen

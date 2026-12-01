@@ -8,6 +8,9 @@ as before ids existed, but a DCS that records an id was measured in a format-2 m
 which is not the legacy frame, so it is stale under a legacy calibration (after a rollback
 to a legacy backup, for example).
 
+A format-3 calibration's 3D is in the motor frame, so its DCS must say it was measured
+there (frame: motor); one measured in a left-right pair frame before that change is stale.
+
 A calibration's id is not its only identity: a reference copy made by "Capture reference
 images now" has a new id but its parent's fit (library.fit_lineage), so a DCS measured
 against any id of that lineage fits it.
@@ -20,6 +23,7 @@ from typing import Iterable, Mapping, Optional, Tuple
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 from reachaq.core.logging import get_verbose_logger
 from reachaq.inference.multires_calibration.store import CalibrationIndex
+from reachaq.inference.triangulation import MOTOR_FRAME_MARKER
 
 logger = get_verbose_logger(__name__)
 
@@ -125,9 +129,14 @@ def dcs_state(
         # A recorded id means a format-2 frame, which a legacy calibration is not.
         return DcsState.STALE if cfg.calibration_id is not None else DcsState.VALID
     fits = cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)
-    if not fits:
+    if not fits or not _in_frame(cfg, active_index):
         return DcsState.STALE
     return DcsState.STALE if stage_scale_reason(cfg, active_index, settings) else DcsState.VALID
+
+
+def _in_frame(cfg: DiamondTriangleOffsetConfig, active_index: CalibrationIndex) -> bool:
+    """A format-3 calibration's 3D is in the motor frame; a DCS measured in a pair frame is not."""
+    return active_index.format < 3 or cfg.frame == MOTOR_FRAME_MARKER
 
 
 def stale_reason(
@@ -140,7 +149,8 @@ def stale_reason(
     when it is not. `settings` are the library settings (stage_scale_of)."""
     if dcs_state(cfg, active_index, same_fit_ids, settings) is not DcsState.STALE:
         return None
-    if active_index is not None and (cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids)):
+    if (active_index is not None and _in_frame(cfg, active_index)
+            and (cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids))):
         return stage_scale_reason(cfg, active_index, settings)
     return STALE_RECORDING_BLOCKER
 

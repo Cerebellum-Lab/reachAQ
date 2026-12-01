@@ -6,8 +6,41 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Cameras are named camera1..N**, left to right as seen from behind the camera
+  mount, from a serial-keyed `cameraOrder` in the system configuration (version
+  60; version 59 still loads). Files, timing columns, metadata keys and all logic
+  use the id; the old label becomes a display-only `nickname` ("camera2 ·
+  camera4"). Preferences → Cameras confirms the order (and can suggest it from
+  the active 3D calibration); an unconfirmed or changed order warns and never
+  blocks Record. Session metadata is schema 4. ReachX v1.1.0 does not find
+  sessions recorded after this change. See docs/rigs/christielab10-camera-ids-migration.md.
+
+### Added
+
+- Live 3D over any 2 to 6 calibrated cameras of a format-3 calibration, whatever
+  they are called and at any geometry, bound to the live queue by name. New
+  per-rig settings in `calibrations/settings.yaml`: `live3dCameras` (an optional
+  limit, 2-6; by default every calibrated live camera, with a warning above 3) and
+  `liveSeen` (`all`, `any`, `majority` or `camera:<name>`; default `all`, the
+  previous pellet and mouse behaviour; star, diamond and triangle follow it too), and `min3dCameras`
+  (cameras a 3D point needs, 2-6, default 2; `--min-cameras` for offline
+  analysis).
+- Format-3 3D is in the calibration's motor frame, with no camera special. DCS
+  configurations and offsets carry `frame: motor`; under a format-3 calibration an
+  unmarked DCS is out of date and must be redone.
+- Reach detection, and so the pellet shift, from every calibrated camera a
+  session recorded, with a format-3 calibration: no cameras named left and right
+  needed.
+- `reachaq-export-reachx`: two cameras of any format-3 calibration as a ReachX
+  calibration folder, exact in reachAQ's oriented frame.
+
 ### Fixed
 
+- Live 3D with a legacy or format-2 calibration no longer triangulates the wrong
+  cameras when the live queue's first two are not left and right; it is refused
+  with a warning.
 - Moves given in true mm now move the stage by that distance. This covers DCS moves,
   the animal's pellet position, lane offsets, the intersession shift and drift
   monitoring. Each one divides by the stage scale that the 3D calibration measured,

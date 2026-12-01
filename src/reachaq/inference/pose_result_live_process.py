@@ -129,6 +129,7 @@ class LivePoseResultProcessWorker(multiprocessing.Process):
                 pairs_3d_offsets=self._monitored_parts_offsets,
                 sequence=seq_nr,
                 camera_count=self._camera_count,
+                camera_names=self._camera_names,
             )
             rsp = dataclasses.replace(
                 rsp,

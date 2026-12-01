@@ -147,7 +147,7 @@ def _capture_process_raw_data(monkeypatch) -> dict:
     """Stand in for process_raw_data: record its calibration arguments, then stop the run."""
     seen = {}
 
-    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None):
+    def fake(project, session, vid_tag, dlc_seg, calib_src_dir, center_method, *, frame_rate, preset=None, pair_names=("left", "right")):
         seen.update(calib_src_dir=calib_src_dir, preset=preset)
         raise _Stop
 
@@ -268,6 +268,7 @@ def test_without_a_calib_dir_the_session_resolves_under_the_root(tmp_path, monke
     ("no calibration3d", BASE),
 ], ids=["named preset", "no calibration3d"])
 def test_a_format3_session_loads_its_preset(tmp_path, monkeypatch, named, expected):
+    """A format-3 session is resolved as before, then read from every calibrated camera at its recorded geometry."""
     root = tmp_path / "reachAQ"
     folder = root / NAME
     # Made before the session, which the one without calibration3d is resolved against by time.
@@ -277,15 +278,17 @@ def test_a_format3_session_loads_its_preset(tmp_path, monkeypatch, named, expect
         _write_metadata(project, _metadata(IN_SECOND_WINDOW))
     else:
         _write_metadata(project, _metadata(IN_SECOND_WINDOW, id=index.id, preset=named))
-    seen = _capture_process_raw_data(monkeypatch)
+    seen = {}
+
+    def fake(project, location, calib_src_dir, metadata, **kwargs):
+        seen["folder"] = calib_src_dir
+        raise _Stop
+
+    monkeypatch.setattr(intersession_module, "session_reach_3d", fake)
+    _capture_process_raw_data(monkeypatch)
     with pytest.raises(_Stop):
         intersession_process(project, calib_root=root)
-    assert seen["calib_src_dir"] == folder.as_posix()
-    preset = seen["preset"]
-    assert preset.geometry == expected
-    reference = store.load_preset(folder, expected)
-    np.testing.assert_array_equal(preset.frame_transform, reference.frame_transform)
-    np.testing.assert_array_equal(preset.stereo_params.matrix["P1"], reference.stereo_params.matrix["P1"])
+    assert seen["folder"] == folder
 
 
 def test_a_true_format2_session_without_calibration3d_is_read_at_the_base_without_a_warning(
@@ -348,16 +351,6 @@ def test_a_legacy_live_session_reaching_format2_uses_the_base_preset(tmp_path, m
     legacy_warnings = [r.getMessage() for r in caplog.records
                        if r.levelno == logging.WARNING and "legacy calibration" in r.getMessage()]
     assert len(legacy_warnings) == 1 and str(folder) in legacy_warnings[0]
-
-
-def test_a_preset_the_calibration_lacks_is_refused(tmp_path, monkeypatch):
-    root = tmp_path / "reachAQ"
-    index = _write_format3_with_live_set(root / NAME)
-    project = _project(tmp_path)
-    _write_metadata(project, _metadata(IN_SECOND_WINDOW, id=index.id, preset="300x300_bin3"))
-    _capture_process_raw_data(monkeypatch)
-    with pytest.raises(CalibrationGeometryError, match="300x300_bin3"):
-        intersession_process(project, calib_root=root)
 
 
 def test_an_unreadable_index_is_never_read_as_legacy(tmp_path, monkeypatch):

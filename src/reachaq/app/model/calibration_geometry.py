@@ -13,6 +13,7 @@ side (the random and playback schemes, or a calibration from before serials were
 is matched by name.
 """
 
+from reachaq.core.configuration.camera_order import slot_label
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -91,7 +92,8 @@ class CameraMatch:
     matched: Tuple[str, ...] = ()
 
 
-def match_cameras(calibration: Sequence[Mapping[str, Any]], configured: Mapping[str, Optional[str]]) -> CameraMatch:
+def match_cameras(calibration: Sequence[Mapping[str, Any]], configured: Mapping[str, Optional[str]],
+                  slots: Optional[Mapping[str, int]] = None) -> CameraMatch:
     """Which calibration camera each configured camera is.
 
     `calibration` is a CalibrationIndex.cameras list ({name, serial, calibrated, reason}).
@@ -101,9 +103,16 @@ def match_cameras(calibration: Sequence[Mapping[str, Any]], configured: Mapping[
     calibration camera whose serial is another, and no configured camera has that serial,
     is swapped: "swapped: calibrated serial X, now Y". Otherwise it is NOT_IN_CALIBRATION.
     A matched camera the calibration left 2D only gets the calibration's own reason.
+
+    `slots` maps each configured name (an id, camera1..N) to its configuration slot. A calibration
+    camera without a serial is then matched by the slot it recorded (camera_id), else by the
+    label that slot had before ids (left, right, stimCam, camera4..6), which is what a calibration
+    made before ids called it; the id is tried last. Never by a nickname.
     """
     by_serial = {c["serial"]: c for c in calibration if c.get("serial")}
     by_name = {c["name"]: c for c in calibration}
+    by_slot = {int(c["camera_id"]): c for c in calibration
+               if not c.get("serial") and c.get("camera_id") is not None}
     configured_serials = {serial for serial in configured.values() if serial}
     calibrated: Dict[str, str] = {}
     reasons: Dict[str, str] = {}
@@ -111,7 +120,15 @@ def match_cameras(calibration: Sequence[Mapping[str, Any]], configured: Mapping[
     matched = []
     for name, serial in configured.items():
         camera = by_serial.get(serial) if serial else None
-        same = by_name.get(name)
+        slot = None if slots is None else slots.get(name)
+        if slot is None:
+            same = by_name.get(name)
+        else:
+            same = by_slot.get(int(slot))
+            if same is None:
+                labelled = by_name.get(slot_label(slot))
+                # Only a camera without a serial: one with a serial is matched by it.
+                same = labelled if labelled is not None and not labelled.get("serial") else by_name.get(name)
         if camera is None and same is not None:
             same_serial = same.get("serial")
             if not same_serial or (not serial and same_serial not in configured_serials):

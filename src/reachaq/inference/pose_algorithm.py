@@ -16,6 +16,9 @@ from reachaq.core import ObservableObject, Pairs3dOffsetT, Offset3DTuple, get_pe
 from reachaq.inference.calibration import triangulate_3d_with_params
 from reachaq.core.logging import get_verbose_logger
 from reachaq.inference.config import StereoParams
+from reachaq.inference.triangulation import (
+    MIN_VIEWS, LiveCamera, triangulate_dlt, undistort_normalised,
+)
 from reachaq.core.pose_elements import SceneElement, AllHandsParts, ScenePartsPresenceContext, AllSceneParts
 
 from reachaq.inference.analysis.prepare_jetson_data import (
@@ -31,6 +34,38 @@ PoseTuple = namedtuple("PoseTuple", ["x", "y"])
 
 
 _xy_col_names = ['x', 'y']
+
+# How PoseResponse.pellet_seen and mouse_seen combine the live cameras: a per-rig setting
+# (the calibration library's settings.yaml, liveSeen).
+SEEN_ALL = "all"  # every live camera, in one frame; the behaviour before the setting existed
+SEEN_ANY = "any"
+SEEN_MAJORITY = "majority"
+SEEN_CAMERA_PREFIX = "camera:"  # "camera:<live camera name>"
+DEFAULT_SEEN_POLICY = SEEN_ALL
+
+
+def _pair_role(name: str) -> str:
+    """left or right for a pair camera name: a legacy calibration names its pair by its source
+    videos' stems (<prefix>left, <prefix>right), a format-2 one by left and right."""
+    for role in ("left", "right"):
+        if name == role or name.endswith(role):
+            return role
+    return name
+
+
+def parse_seen_policy(value) -> Tuple[str, Optional[str]]:
+    """(the seen policy `value` names, None) or (DEFAULT_SEEN_POLICY, why `value` was not one)."""
+    if value is None:
+        return DEFAULT_SEEN_POLICY, None
+    if isinstance(value, str):
+        text = value.strip()
+        if text in (SEEN_ALL, SEEN_ANY, SEEN_MAJORITY):
+            return text, None
+        if text.startswith(SEEN_CAMERA_PREFIX) and text[len(SEEN_CAMERA_PREFIX):].strip():
+            return SEEN_CAMERA_PREFIX + text[len(SEEN_CAMERA_PREFIX):].strip(), None
+    return DEFAULT_SEEN_POLICY, (
+        f"liveSeen {value!r} is not one of {SEEN_ALL!r}, {SEEN_ANY!r}, {SEEN_MAJORITY!r} or"
+        f" '{SEEN_CAMERA_PREFIX}<camera name>'; using {DEFAULT_SEEN_POLICY!r}")
 
 
 @dataclass(frozen=True)
@@ -88,31 +123,51 @@ class PoseResponse:
 
     raw_loc_3d: Dict[str, Offset3DTuple] = dataclasses.field(default_factory=dict)
 
+    camera_names: Tuple[str, ...] = ()
+    """The live queue's camera names, parallel to parts_flags[:-1]; empty when the producer did not give them."""
+
+    seen_policy: str = SEEN_ALL
+    """How pellet, mouse, star, diamond and triangle seen combine the cameras (parse_seen_policy)."""
+
+    def _seen(self, part: str) -> bool:
+        """`part` seen under seen_policy. SEEN_ALL is the all-cameras-in-one-frame entry, parts_flags[-1]."""
+        cams = self.parts_flags[:-1]
+        policy = self.seen_policy
+        if policy == SEEN_ANY:
+            return any(flags.get(part, False) for flags in cams)
+        if policy == SEEN_MAJORITY:
+            return 2 * sum(bool(flags.get(part, False)) for flags in cams) > len(cams)
+        if policy.startswith(SEEN_CAMERA_PREFIX):
+            name = policy[len(SEEN_CAMERA_PREFIX):]
+            if name in self.camera_names and len(self.camera_names) == len(cams):
+                return bool(cams[self.camera_names.index(name)].get(part, False))
+            # The camera is not live: PoseAlgorithm warned once; read it as SEEN_ALL.
+        return bool(self.parts_flags[-1].get(part, False))
+
     @property
     def pellet_seen(self) -> bool:
-        """Default logic/conditions for pellet seen"""
-        return self.parts_flags[-1].get(SceneElement.Pellet, False)
+        """The pellet seen, combined over the cameras as seen_policy says (default: by every live camera)."""
+        return self._seen(SceneElement.Pellet)
 
     @property
     def star_seen(self):
-        """Default logic/conditions for star seen"""
-        return self.parts_flags[0].get(SceneElement.Star, False) or self.parts_flags[1].get(SceneElement.Star, False)
+        """The star seen, combined over the cameras as seen_policy says."""
+        return self._seen(SceneElement.Star)
 
     @property
     def mouse_seen(self) -> bool:
-        """Default logic/conditions for mouse seen: require seen in ALL/both cams"""
-        # return all(flags.get(SceneElement.Nose, False) for flags in self.parts_flags)
-        return self.parts_flags[-1].get(SceneElement.Nose, False)
+        """The nose seen, combined over the cameras as seen_policy says (default: by every live camera)."""
+        return self._seen(SceneElement.Nose)
 
     @property
     def diamond_seen(self):
-        p_flags = self.parts_flags
-        return p_flags[0].get(SceneElement.Diamond, False) or p_flags[1].get(SceneElement.Diamond, False)
+        """The diamond seen, combined over the cameras as seen_policy says."""
+        return self._seen(SceneElement.Diamond)
 
     @property
     def triangle_seen(self):
-        p_flags = self.parts_flags
-        return p_flags[0].get(SceneElement.Triangle, False) or p_flags[1].get(SceneElement.Triangle, False)
+        """The triangle seen, combined over the cameras as seen_policy says."""
+        return self._seen(SceneElement.Triangle)
 
     @property
     def lh_grab_seen(self):
@@ -167,7 +222,9 @@ class PoseResponse:
             parts_3d_offsets=dict(
                 (k1, dict((k2, o.round(ndigits)) for k2, o in d1.items()))
                 for k1, d1 in self.parts_3d_offsets.items()
-            )
+            ),
+            camera_names=self.camera_names,
+            seen_policy=self.seen_policy,
         )
 
 
@@ -207,8 +264,26 @@ class PoseAlgorithm:
         cam_offsets: Optional[List[float]] = None,
         confidence_threshold: Optional[float] = None,
         frame_transform: Optional[numpy.ndarray] = None,
+        live_cameras: Tuple[LiveCamera, ...] = (),
+        seen_policy: str = DEFAULT_SEEN_POLICY,
+        min_views: int = MIN_VIEWS,
+        pair_queue_names: Tuple[str, ...] = (),
     ):
+        """`live_cameras` (2 or more) with `frame_transform` (diag(signs)) select the N-camera
+        live 3D of a format-3 calibration (see _compute_3d_locations): raw 3D and `cam_offsets`
+        are then in the motor frame, and stereo_params, calib_metadata, cam_names and
+        square_size are not used."""
         super().__init__()
+        self._live_cameras = tuple(live_cameras)
+        if self._live_cameras and (len(self._live_cameras) < MIN_VIEWS or frame_transform is None):
+            raise ValueError("N-camera live 3D needs 2 or more cameras and a frame transform")
+        self._seen_policy = seen_policy
+        # The live-queue names of the legacy or format-2 pair's left and right cameras (configuration
+        # slots Left and Right); () reads them from the calibration's pair names (left, right).
+        self._pair_queue_names = tuple(pair_queue_names)
+        # The views an N-camera live 3D point needs (min3dCameras).
+        self._min_views = max(MIN_VIEWS, int(min_views))
+        self._warned_binding: set = set()
         # None keeps the class defaults, so every existing caller and test is
         # unaffected and only a backend-aware caller changes behaviour.
         self._present_threshold = (
@@ -340,6 +415,23 @@ class PoseAlgorithm:
     @property
     def frame_transform(self) -> Optional[numpy.ndarray]:
         return self._frame_transform
+
+    @property
+    def live_cameras(self) -> Tuple[LiveCamera, ...]:
+        return self._live_cameras
+
+    @property
+    def seen_policy(self) -> str:
+        return self._seen_policy
+
+    @property
+    def min_views(self) -> int:
+        return self._min_views
+
+    @property
+    def has_live_3d(self) -> bool:
+        """Whether this algorithm was given a calibration to triangulate with."""
+        return bool(self._live_cameras) or self._stereo_params is not None
 
     @property
     def part_names(self) -> list:
@@ -516,6 +608,8 @@ class PoseAlgorithm:
         return self._live_3d_reason_cache
 
     def _resolve_live_3d_reason(self) -> Optional[str]:
+        if self._live_cameras:
+            return None  # the N-camera path (_live_cameras_3d) has no further precondition
         if self._stereo_params is None:
             return "no stereo params"
         if not self._cam_names or len(self._cam_names) < 2:
@@ -598,8 +692,31 @@ class PoseAlgorithm:
         oriented = (raw - constants["offsets"]) @ constants["transform"]
         return raw, oriented
 
-    def _compute_3d_locations(self, per_cam_detection):
-        """The confident parts' raw and reoriented 3D locations."""
+    def _warn_once(self, key: str, message: str, *args) -> None:
+        if key not in self._warned_binding:
+            self._warned_binding.add(key)
+            logger.warning(message, *args)
+
+    def _compute_3d_locations(self, per_cam_detection, camera_names: Tuple[str, ...] = ()):
+        """The confident parts' raw and reoriented 3D locations.
+
+        Batch slot i is the live queue's camera camera_names[i]. The N-camera path binds each
+        calibrated camera to its slot by that name. The pair path (legacy and format-2
+        calibrations) triangulates slots 0 and 1 with its stereo pair, so it refuses, with a
+        warning once, a queue whose first two cameras are not that pair: it would otherwise
+        triangulate the wrong cameras silently.
+        """
+        if self._live_cameras:
+            return self._live_cameras_3d(per_cam_detection, camera_names)
+        if self._stereo_params is not None and camera_names and self._cam_names:
+            pair = self._pair_queue_names or tuple(_pair_role(name) for name in self._cam_names[:2])
+            if not all(name in camera_names[:len(per_cam_detection)] for name in pair):
+                self._warn_once(
+                    "pair", "no live 3D: the calibration's pair %s is not in the live queue %s",
+                    list(pair), list(camera_names))
+                return {}, {}
+            # The pair first, in its own order, wherever the queue has it.
+            per_cam_detection = [per_cam_detection[list(camera_names).index(name)] for name in pair]
         if len(per_cam_detection) < 2 or self._live_3d_reason() is not None:
             return self._reference_3d_locations(per_cam_detection)
         selected, confident_mask = self._select_most_likely_2d(
@@ -631,6 +748,56 @@ class PoseAlgorithm:
             part: Offset3DTuple(oriented[index])
             for index, part in enumerate(confident_parts)
         }
+        return raw_3d_loc, locations_3d
+
+    def _live_cameras_3d(self, per_cam_detection, camera_names: Tuple[str, ...]):
+        """N-camera live 3D (format 3): masked N-view DLT in the motor frame, which is the raw 3D.
+
+        Per part, the frame with the highest likelihood summed over the cameras is taken (at
+        one frame per camera, the only one), and every camera at or above the confidence gate
+        there is a view. A part needs min_views views (default 2); at two cameras that is today's rule of
+        both confident.
+        """
+        if not camera_names:
+            self._warn_once("names", "no live 3D: the live queue did not name its cameras")
+            return {}, {}
+        slots, cameras = [], []
+        for camera in self._live_cameras:
+            if camera.name in camera_names and camera_names.index(camera.name) < len(per_cam_detection):
+                slots.append(camera_names.index(camera.name))
+                cameras.append(camera)
+            else:
+                self._warn_once(f"missing:{camera.name}", "live 3D camera %s is not in the live queue %s",
+                                camera.name, list(camera_names))
+        if len(cameras) < self._min_views or 1.0 < self._present_threshold:
+            return {}, {}
+        detections = numpy.asarray([per_cam_detection[slot] for slot in slots], dtype=float)
+        frames = detections.shape[1]
+        combined = detections[:, :, :, 2].sum(axis=0)  # (frames, parts)
+        # Ties go to the most recent frame, as _select_most_likely_2d.
+        best_frame = frames - 1 - numpy.argmax(combined[::-1], axis=0)
+        selected = detections[:, best_frame, numpy.arange(detections.shape[2]), :]  # (cams, parts, 3)
+        valid = selected[:, :, 2] >= self._present_threshold
+        enough = valid.sum(axis=0) >= self._min_views
+        order = [column for column in self._measure_offset_level_order if enough[column]]
+        if not order:
+            return {}, {}
+        names = [part for part, column in zip(self._measure_offset_level_parts, self._measure_offset_level_order)
+                 if enough[column]]
+        normalised = numpy.stack([
+            undistort_normalised(selected[i, order, :2], camera) for i, camera in enumerate(cameras)])
+        projections = numpy.stack([camera.projection for camera in cameras])
+        motor = triangulate_dlt(normalised[:, None], projections, valid[:, order][:, None],
+                                min_views=self._min_views)[0]
+        raw = motor
+        offsets = numpy.array([self._cam_offsets[k] for k in ("x_off", "y_off", "z_off")], dtype=float) \
+            if self._cam_offsets else numpy.zeros(3)
+        oriented = (raw - offsets) @ self._frame_transform
+        raw_3d_loc, locations_3d = {}, {}
+        for index, part in enumerate(names):
+            if numpy.isfinite(raw[index]).all():
+                raw_3d_loc[part] = Offset3DTuple(raw[index])
+                locations_3d[part] = Offset3DTuple(oriented[index])
         return raw_3d_loc, locations_3d
 
     def _reference_3d_locations(self, per_cam_detection):
@@ -734,12 +901,15 @@ class PoseAlgorithm:
         pairs_3d_offsets: Pairs3dOffsetT = (),
         sequence: Optional[int] = None,
         camera_count: int = 2,
+        camera_names: Tuple[str, ...] = (),
     ) -> PoseResponse:
         """
         Process the frames from the pose model and return a PoseResponse.
         Args:
             all_frames: an interleaved list of pose frame data from all cameras.
             pairs_3d_offsets: List of 2-tuple pairs of parts to compute their 3d offsets.
+            camera_names: the live queue's camera names in slot order, when known; live 3D
+                binds cameras by them.
         Returns:
             PoseResponse: a PoseResponse object with the processed data
         """
@@ -752,13 +922,15 @@ class PoseAlgorithm:
 
         return self.process_frames(*per_cam_frames,
                                    pairs_3d_offsets=pairs_3d_offsets,
-                                   sequence=sequence)
+                                   sequence=sequence,
+                                   camera_names=camera_names)
 
     def process_frames(
         self,
         *per_cam_frames: List[numpy.ndarray],
         pairs_3d_offsets: Pairs3dOffsetT,
         sequence: Optional[int] = None,
+        camera_names: Tuple[str, ...] = (),
     ) -> PoseResponse:
         """
         Function to process frames with all cameras frame results separated. Each frame is
@@ -845,7 +1017,7 @@ class PoseAlgorithm:
                 for frame in frames
             ])
             for frames in selected_cams_frames
-        ])
+        ], tuple(camera_names))
         #
         parts_3d_offsets = defaultdict(dict)
         if len(pairs_3d_offsets) > 0:
@@ -866,7 +1038,14 @@ class PoseAlgorithm:
             parts_3d_offsets=dict(parts_3d_offsets),
             locations_3d=locations_3d,
             raw_loc_3d=raw_3d_loc,
+            camera_names=tuple(camera_names),
+            seen_policy=self._seen_policy,
         )
+        policy_camera = self._seen_policy[len(SEEN_CAMERA_PREFIX):] if self._seen_policy.startswith(
+            SEEN_CAMERA_PREFIX) else None
+        if policy_camera is not None and camera_names and policy_camera not in camera_names:
+            self._warn_once("seen", "liveSeen names camera %r, which is not live (%s); pellet and mouse seen"
+                            " use every live camera", policy_camera, list(camera_names))
         return response
 
     def _find_parts(self, frames: List[numpy.ndarray]) -> Dict[str, PoseLocation]:
