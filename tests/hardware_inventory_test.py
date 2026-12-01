@@ -108,14 +108,32 @@ def test_pellet_rows_before_connect_and_with_an_estop():
     assert _row(rows, "stage scale") == ("stage scale", "not calibrated", "none")
 
 
-@pytest.mark.parametrize("field, value, text", [
-    ("pellet_boot_chain", "k2 bootloader 1.1 -> app 2.4.0", "k2 bootloader 1.1 -> app 2.4.0"),
-    ("pellet_boot_chain", {"bootloader": "1.1", "app": "2.4.0"}, "bootloader 1.1 · app 2.4.0"),
-    ("boot_chain", ("k2", "2.4.0"), "k2 -> 2.4.0"),
+def _boot_chain(**values):
+    # Stands in for reachaq.device.PelletBootChain, which this branch does not import.
+    fields = dict(stage0_present=True, mcuboot_valid=True, descriptor_sequence=12,
+                  mcuboot_sha256_prefix="deadbeef", running_build_number=42, read_error=False,
+                  flags=0x07)
+    fields.update(values)
+    return SimpleNamespace(**fields)
+
+
+@pytest.mark.parametrize("chain, text, status", [
+    (_boot_chain(), "stage 0 present · MCUboot valid seq 12 sha256 deadbeef · build 42", "reported"),
+    (_boot_chain(mcuboot_valid=False, descriptor_sequence=None, mcuboot_sha256_prefix=None,
+                 running_build_number=None),
+     "stage 0 present · MCUboot invalid", "reported"),
+    (_boot_chain(stage0_present=False, read_error=True),
+     "stage 0 absent · MCUboot valid seq 12 sha256 deadbeef · build 42", "read error: incomplete"),
 ])
-def test_boot_chain_shows_what_the_model_reports(field, value, text):
-    rows = inventory.pellet_rows(SimpleNamespace(**{field: value}))
-    assert _row(rows, "boot chain") == ("boot chain", text, "reported")
+def test_boot_chain_shows_what_the_model_reports(chain, text, status):
+    rows = inventory.pellet_rows(SimpleNamespace(pellet_boot_chain=chain))
+    assert _row(rows, "boot chain") == ("boot chain", text, status)
+
+
+def test_boot_chain_none_or_missing_is_not_reported():
+    for hardware in (SimpleNamespace(pellet_boot_chain=None), SimpleNamespace()):
+        assert _row(inventory.pellet_rows(hardware), "boot chain") == (
+            "boot chain", "not reported by host", "unknown")
 
 
 def test_calibration_rows_name_the_calibration_cameras_and_stale_dcs():

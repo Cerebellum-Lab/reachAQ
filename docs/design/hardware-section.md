@@ -129,10 +129,14 @@ predates the tracker.
    event at INFO.
 2. **Positions in the panel**: from the existing status frames, redrawn at most 4 times a
    second (250 ms coalescing). No new CAN traffic.
-3. **Pellet boot chain**: the pellet-idle work adds the connect-time query and exposes it on the
-   hardware model. This branch displays whatever that field reports (`pellet_boot_chain` or
-   `boot_chain`; a string, a sequence or a mapping) and "not reported by host" while the model
-   has no such field, so it works before and after that merge. It adds no CAN query.
+3. **Pellet boot chain**: the pellet-idle work adds the connect-time query and exposes it as
+   `HardwareModel.pellet_boot_chain` (`Optional[PelletBootChain]`, changes published as
+   `pellet_boot_chain`). This branch reads its fields by name without importing the type, so it
+   works before and after that merge: stage 0 present/absent, MCUboot valid (descriptor
+   sequence, SHA-256 prefix) or invalid, the running build number, and `read_error` as a warning
+   (row and header). None, or a model without the field, shows "not reported by host". The
+   build number is shown raw: telling the migration image (release + 1) from the release needs
+   the release's build number, which the report does not carry. It adds no CAN query.
 4. **IO module**: no section until `feat/io-module-host` merges.
 5. **Refresh-only values**: the GPU (`nvidia-smi`) and device discovery are read only by a
    refresh, never automatically and never during a recording.

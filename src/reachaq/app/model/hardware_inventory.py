@@ -16,25 +16,41 @@ from reachaq.app.model.hardware_tracking import HardwareEvent
 
 Row = Tuple[str, str, str]
 
-#: Shown until the hardware model reports the board's boot chain (docs/design/hardware-section.md
-#: 5.3: the connect-time query belongs to the pellet model, which adds it separately).
+#: Shown while the hardware model reports no boot chain: disconnected, firmware before 2.4.0,
+#: no stage-0 layout, no answer, or a model without the field (docs/design/hardware-section.md 5.3).
 BOOT_CHAIN_NOT_REPORTED = "not reported by host"
-#: The hardware-model fields that may carry the boot chain; the first one present is shown.
-BOOT_CHAIN_FIELDS = ("pellet_boot_chain", "boot_chain")
+#: HardwareModel.pellet_boot_chain (Optional[PelletBootChain]) and its property-change name.
+BOOT_CHAIN_FIELD = "pellet_boot_chain"
 
 
-def boot_chain_text(hardware) -> Optional[str]:
-    """The boot chain the hardware model reports, as text, or None when it reports none."""
-    for name in BOOT_CHAIN_FIELDS:
-        value = read_attr(hardware, name)
-        if value is None or value == "" or value == {}:
-            continue
-        if isinstance(value, dict):
-            return " · ".join(f"{key} {item}" for key, item in value.items() if item not in (None, ""))
-        if isinstance(value, (list, tuple)):
-            return " -> ".join(str(item) for item in value)
-        return str(value)
-    return None
+def boot_chain_row(hardware) -> Row:
+    """The pellet board's boot chain row from HardwareModel.pellet_boot_chain.
+
+    Read by attribute (stage0_present, mcuboot_valid, descriptor_sequence,
+    mcuboot_sha256_prefix, running_build_number, read_error) rather than by importing
+    PelletBootChain, so this works with and without the model that defines it."""
+    chain = read_attr(hardware, BOOT_CHAIN_FIELD)
+    if chain is None:
+        return ("boot chain", BOOT_CHAIN_NOT_REPORTED, "unknown")
+    parts = ["stage 0 " + ("present" if read_attr(chain, "stage0_present") else "absent")]
+    if read_attr(chain, "mcuboot_valid"):
+        mcuboot = "MCUboot valid"
+        sequence = read_attr(chain, "descriptor_sequence")
+        prefix = read_attr(chain, "mcuboot_sha256_prefix")
+        if sequence is not None:
+            mcuboot += f" seq {sequence}"
+        if prefix:
+            mcuboot += f" sha256 {prefix}"
+        parts.append(mcuboot)
+    else:
+        parts.append("MCUboot invalid")
+    build = read_attr(chain, "running_build_number")
+    if build is not None:
+        # Raw: release vs migration image (release + 1) needs the release's own build number,
+        # which the report does not carry, so it is not guessed here.
+        parts.append(f"build {build}")
+    status = "read error: incomplete" if read_attr(chain, "read_error") else "reported"
+    return ("boot chain", " · ".join(parts), status)
 
 
 def read_attr(obj, name: str, default=None):
@@ -153,12 +169,7 @@ def pellet_rows(
     release = str(compatibility.get("hardware_release", "") or "")
     if qualification or release:
         rows.append(("qualification", release or "-", qualification or "unknown"))
-    boot_chain = boot_chain_text(hardware)
-    rows.append((
-        "boot chain",
-        boot_chain or BOOT_CHAIN_NOT_REPORTED,
-        "reported" if boot_chain else "unknown",
-    ))
+    rows.append(boot_chain_row(hardware))
     estop = read_attr(hardware, "pellet_estop")
     if estop:
         event = estop.get("event", estop) if isinstance(estop, dict) else {}

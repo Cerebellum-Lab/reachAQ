@@ -410,6 +410,11 @@ class HardwareStatusContent(ContentWidget):
             if inventory.read_attr(hardware, "pellet_estop", None) and panel_state in {"ok", "warning", "idle"}:
                 panel_state = "error"
                 self._set_enabled("pellet", is_enabled, panel_state)
+            chain = inventory.read_attr(hardware, inventory.BOOT_CHAIN_FIELD)
+            if chain is not None and inventory.read_attr(chain, "read_error") and panel_state == "ok":
+                # A boot-region read failed: the boot chain shown is incomplete.
+                panel_state = "warning"
+                self._set_enabled("pellet", is_enabled, panel_state)
         self._set_info(
             "pellet",
             self._format_device_rows(rows, self._scan_notes(scan_info)),
@@ -796,7 +801,7 @@ class HardwareStatusContent(ContentWidget):
             "can_connection_state",
             "pellet_estop",
             "firmware_compatibility",
-            *inventory.BOOT_CHAIN_FIELDS,
+            inventory.BOOT_CHAIN_FIELD,
         }:
             self._refresh_status()
         elif property_name == "pos_xyz":
