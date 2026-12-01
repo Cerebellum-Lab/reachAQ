@@ -944,15 +944,18 @@ def test_a_dcs_file_that_is_not_fully_valid_is_held_off_with_its_reason(
 
 def test_with_no_dcs_file_a_dcs_animal_position_is_kept_and_not_sent(app_model, user_pref, monkeypatch):
     assert app_model.dcs_state is DcsState.MISSING
-    sent = []
-    monkeypatch.setattr(app_model.hardware, "refuse_xyz_outside_travel", lambda xyz: sent.append(xyz) or False)
+    blocked = []
+    monkeypatch.setattr(app_model.hardware, "block_presentation", blocked.append)
     animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
     saved = Path(user_pref.animal_location) / f"{animal.id}.json"
-    with mock.patch.object(app_model, "on_error") as on_error:
+    with mock.patch.object(app_model, "on_error") as on_error, \
+            mock.patch.object(app_model.hardware, "refuse_xyz_outside_travel") as travel:
         app_model.selected_animal = animal
     assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
     assert not saved.exists()
-    assert sent == []
+    # Not sent, and presentation is blocked so the previous animal's position is not used.
+    travel.assert_not_called()
+    assert len(blocked) == 1 and "no coordinate system file" in blocked[0]
     assert any("kept but not sent" in call.args[1] for call in on_error.call_args_list)
 
 
@@ -963,3 +966,25 @@ def test_with_no_dcs_file_a_manual_move_keeps_the_animals_dcs_position(app_model
     _manual_move(app_model, monkeypatch, (10.0, 20.0, 30.0))
     assert app_model.hardware.last_set_position == Offset3DTuple(10.0, 20.0, 30.0)
     assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
+
+
+def test_with_no_dcs_file_a_motor_animal_position_is_used_as_it_is(app_model, user_pref, monkeypatch):
+    # Motor positions need no DCS: the position is kept (not reset to 0) and not blocked.
+    assert app_model.dcs_state is DcsState.MISSING
+    blocked = []
+    monkeypatch.setattr(app_model.hardware, "block_presentation", blocked.append)
+    animal = AnimalSubject(name="m2", pellet_x=4.0, pellet_y=5.0, pellet_z=6.0, is_pellet_dcs=False)
+    with mock.patch.object(app_model, "on_error") as on_error:
+        app_model.selected_animal = animal
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (4.0, 5.0, 6.0, False)
+    assert blocked == []
+    assert not [call for call in on_error.call_args_list if "reset to 0" in call.args[1]]
+
+
+def test_a_held_off_dcs_animal_position_blocks_presentation(app_model, stale, monkeypatch):
+    blocked = []
+    monkeypatch.setattr(app_model.hardware, "block_presentation", blocked.append)
+    animal = AnimalSubject(name="m3", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    assert len(blocked) == 1 and "unavailable" in blocked[0]
