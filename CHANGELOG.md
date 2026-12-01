@@ -36,11 +36,24 @@ All notable changes to reachAQ are recorded here. The format follows
 - `reachaq-export-reachx`: two cameras of any format-3 calibration as a ReachX
   calibration folder, exact in reachAQ's oriented frame.
 
+- The pellet board's boot chain is read at connect on a board with capability
+  bit 9 (pellet 2.4.0 `BOOT_CHAIN`, no motion) and exposed read-only as
+  `HardwareModel.pellet_boot_chain` (stage 0 present, MCUboot valid, descriptor
+  sequence, MCUboot SHA-256 prefix, running build number, read error). It is
+  None for older firmware, a board without the stage-0 layout, or no answer.
+- Manual pellet commands in Hardware Control (Set, Home, Load, Send, Retract,
+  Release, Cover) work in Idle as well as in Running mode.
+
 ### Fixed
 
 - Live 3D with a legacy or format-2 calibration no longer triangulates the wrong
   cameras when the live queue's first two are not left and right; it is refused
   with a warning.
+- The pellet board no longer disconnects when System Mode stops, so it stays
+  connected in Idle (as it already was after start-up) instead of reading as
+  disconnected until the next start or Refresh Hardware. A move running at that
+  Stop finishes under its deadline instead of being stopped. Closing reachAQ now
+  disconnects the board also when it is closed from Idle.
 
 ## [4.1.0] - 2026-11-25
 
