@@ -882,3 +882,20 @@ def test_load_config_or_error_gives_the_reason(tmp_path):
     cfg, reason = DiamondTriangleOffsetConfig.load_config_or_error(path)
     assert cfg is None and "stage_scale" in reason and path.as_posix() in reason
     assert DiamondTriangleOffsetConfig.load_config_or_error(tmp_path / "absent.yaml") == (None, None)
+
+def test_a_reload_whose_file_cannot_be_used_refuses_trials_before_the_refresh(app_model, stale, dcs_path):
+    # Between the reload and its refresh the state is still VALID and nothing is loaded.
+    _valid(app_model, dcs_path)
+    dcs_path.write_text("- not a mapping\n")
+    app_model.behavior.algorithm.reload_diamond_triangle_config()
+    assert app_model.dcs_state is DcsState.VALID and app_model.behavior.algorithm.dcs_load_error
+    with pytest.raises(RuntimeError, match="unavailable"):
+        app_model._compile_protocol_trial(None, 1)
+
+
+def test_an_unreadable_dcs_file_is_an_error_not_an_exception(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    path.write_text("used_position: [1, 2, 3]\n")
+    with mock.patch.object(DiamondTriangleOffsetConfig, "from_file", side_effect=PermissionError("denied")):
+        cfg, reason = DiamondTriangleOffsetConfig.load_config_or_error(path)
+    assert cfg is None and "denied" in reason

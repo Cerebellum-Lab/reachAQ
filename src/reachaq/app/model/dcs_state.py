@@ -53,7 +53,7 @@ ORDERED_PROTOCOL_DCS_BLOCKER = (
 #: Why DCS is held off when its file exists but cannot be used (a stage_scale out of bounds or
 #: null, a bad value, unparseable YAML); followed by the file and the error.
 DCS_FILE_UNUSABLE = (
-    "Coordinate system file cannot be used. Fix it, or redo Tools → Calibrate Coordinate System"
+    "Coordinate system file cannot be used. Fix it or restore its backup, then reload the configuration"
 )
 #: What the operator is told once, as DCS becomes stale.
 STALE_NOTICE = f"{STALE_RECORDING_BLOCKER} before running sessions."

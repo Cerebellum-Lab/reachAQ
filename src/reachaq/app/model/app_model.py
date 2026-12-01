@@ -7358,7 +7358,10 @@ class AppModel(ObservableObject):
             # the identity.
             unusable = self._dcs_unusable
             diamond = algo.diamond_triangle_config
-            held = diamond is None and algo.loaded_diamond_triangle_config is not None
+            # Also between a reload whose file could not be used and its refresh, when the
+            # state is still the previous one and nothing is loaded.
+            held = diamond is None and (algo.loaded_diamond_triangle_config is not None
+                                        or bool(algo.dcs_load_error))
         if unusable or held:
             # The DCS is kept but unusable: without it the DCS targets below would be sent
             # as motor positions (no flips, no used_position, no stage scale).
