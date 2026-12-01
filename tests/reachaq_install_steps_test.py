@@ -243,3 +243,40 @@ def test_the_installer_refuses_to_run_under_sudo():
 
     assert guard < source.index('begin_category "Preflight"')
     assert "Do not run reachaq-linux-install.sh with sudo" in source
+
+
+def _fake_process(root, pid, cmdline, maps=""):
+    process = root / str(pid)
+    process.mkdir(parents=True)
+    (process / "cmdline").write_bytes(b"\0".join(part.encode() for part in cmdline) + b"\0")
+    (process / "maps").write_text(maps)
+
+
+def test_camera_users_are_spinnaker_holders_and_running_apps(tmp_path):
+    conda, envs, env = _fake_conda(tmp_path)
+    proc = tmp_path / "proc"
+    _fake_process(proc, 101, ["python", "scripts/capture.py"],
+                  "7f00-7f01 r-xp 0 08:05 1 /opt/spinnaker/lib/libSpinnaker.so.3.2.0.57\n")
+    _fake_process(proc, 102, ["python", "-m", "reachaq.app", "-c", "cfg.yaml"])
+    _fake_process(proc, 103, ["/env/bin/python", "/env/bin/reachaq-headless", "-c", "x"])
+    _fake_process(proc, 201, ["bash", "-c", "pytest tests/"],
+                  "7f00-7f01 r-xp 0 08:05 1 /usr/lib/libc.so.6\n")
+    _fake_process(proc, 202, ["python", "-m", "reachaq.app_other"])
+    (proc / "self").mkdir()
+
+    completed = _run(f'camera_users "{proc}"\n', env, functions=("camera_users",))
+
+    pids = sorted(line.split()[0] for line in completed.stdout.splitlines())
+    assert pids == ["101", "102", "103"], completed.stdout + completed.stderr
+
+
+def test_the_camera_check_waits_for_cameras_not_in_use():
+    source = MAIN_SCRIPT.read_text()
+    block = source[source.index('run_step "Install Spinnaker Python binding"'):]
+    block = block[:block.index("\nfi\n")]
+
+    # Checked right before enumerating, and a WARN rather than a stop or a kill.
+    assert block.index("CAMERA_USERS=$(camera_users)") < block.index(
+        'run_step "Verify Spinnaker cameras" verify_spinnaker_binding')
+    assert 'warn_step "Verify Spinnaker cameras"' in block
+    assert "kill" not in source[source.index("camera_users() {"):].split("\n}\n")[0]

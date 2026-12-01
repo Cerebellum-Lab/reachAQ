@@ -692,6 +692,23 @@ install_spinnaker_binding() {
     return "$result"
 }
 
+# camera_users [proc root]: "PID command" for each other process that has the
+# Spinnaker library loaded or is a running reachAQ app. Enumerating cameras
+# under one can disturb its acquisition, so the camera check is not run then.
+# Nothing is stopped; processes this user cannot read are not seen.
+camera_users() {
+    local root=${1:-/proc} dir pid command
+    for dir in "$root"/[0-9]*; do
+        pid=${dir##*/}
+        [ "$pid" = "$$" ] && continue
+        command=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null)
+        if grep -q 'libSpinnaker[^/]*\.so' "$dir/maps" 2>/dev/null \
+                || [[ "$command" =~ -m\ reachaq\.app( |$)|/reachaq-headless( |$) ]]; then
+            printf '%s %s\n' "$pid" "${command:0:120}"
+        fi
+    done
+}
+
 verify_spinnaker_binding() {
     conda_run python - <<'PY'
 import PySpin
@@ -1011,7 +1028,15 @@ if [ "$INSTALL_SPINNAKER" = "0" ]; then
     skip_step "Verify Spinnaker cameras" "$SPINNAKER_SKIPPED"
 else
     run_step "Install Spinnaker Python binding" install_spinnaker_binding
-    run_step "Verify Spinnaker cameras" verify_spinnaker_binding
+    # Checked right before the cameras are enumerated, not at the start.
+    CAMERA_USERS=$(camera_users)
+    if [ -n "$CAMERA_USERS" ]; then
+        printf 'Cameras in use; not enumerating them under:\n%s\n' "$CAMERA_USERS" >&2
+        warn_step "Verify Spinnaker cameras" \
+            "not run: cameras in use by PID $(printf '%s\n' "$CAMERA_USERS" | awk '{print $1}' | paste -sd, -); rerun when they have stopped"
+    else
+        run_step "Verify Spinnaker cameras" verify_spinnaker_binding
+    fi
 fi
 
 begin_category "Portable verification"
