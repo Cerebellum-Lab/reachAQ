@@ -5,9 +5,15 @@ both run it from here. The GUI keeps its questions (overwrite? where to?) and me
 passes the answers in; ``run_dcs`` is the whole job with the answers given up front.
 
 A run captures the diamond-to-triangle offset, the stage position and the diamond's 3D
-location from live pose for ``duration`` seconds (the timeout ends it early when too few
-offsets come), averages them, refuses noisy data, and saves the averaged configuration
-beside the active 3D calibration, which is then reloaded so the DCS applies at once.
+location for ``duration`` seconds (the timeout ends it early when too few offsets come),
+averages them, refuses noisy data, and saves the averaged configuration beside the active 3D
+calibration, which is then reloaded so the DCS applies at once.
+
+Where live 3D has per-camera projections (a format-3 calibration), the markers are measured in
+the camera frames by the classical marker locator (inference.marker_triangulation), not by
+the pose model: on christielab10 the live pose model put both markers in empty background
+(2026-12-02), while a blob centroid locates them to about 0.01 px. Older calibrations measure
+them from live pose, as before.
 """
 
 import math
@@ -15,7 +21,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+import numpy as np
 
 from reachaq.core import EventManager, Offset3DTuple, calculate_std_dev_manual
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
@@ -24,7 +32,9 @@ from reachaq.core.logging import get_verbose_logger
 from reachaq.core.multiproc import make_daemon_timer
 from reachaq.core.pose_elements import SceneElement
 from reachaq.inference.analysis.prepare_jetson_data import make_cam_offsets_dict
-from reachaq.inference.triangulation import FRAME_KEY, MOTOR_FRAME_MARKER
+from reachaq.inference.marker_locator import DIAMOND, TRIANGLE
+from reachaq.inference.marker_triangulation import MarkerFix, locate_markers
+from reachaq.inference.triangulation import FRAME_KEY, MOTOR_FRAME_MARKER, LiveCamera, offsets_vector
 from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
 from reachaq.app.model.dcs_state import stage_scale_of
 
@@ -74,6 +84,13 @@ DCS_MIN_VIEW_FRAMES = 3
 #: The markers whose views must agree: the two the DCS measures.
 DCS_MARKERS = ("Diamond", "Triangle")
 
+#: Frame sets examined per second when the markers are measured in the camera frames. The
+#: cameras hand the model a frame for display at a reduced rate; this only bounds the polling.
+DCS_MARKER_POLL_HZ = 30.0
+#: Where the samples come from (DcsSamples.source).
+SOURCE_MARKERS = "markers"
+SOURCE_POSE = "pose"
+
 PostEvent = Callable[..., Any]
 
 
@@ -94,7 +111,7 @@ class DcsSamples:
     offsets: List[Offset3DTuple] = field(default_factory=list)  # diamond-to-triangle, inference coordinates
     diamond_locs3d: List[Offset3DTuple] = field(default_factory=list)
     raw_diamond_3d: List[Offset3DTuple] = field(default_factory=list)
-    #: Pose frames seen during the capture, markers or not; 0 when not counted.
+    #: Pose frames (or camera frame sets) seen during the capture, markers or not; 0 when not counted.
     frames: int = 0
     #: Per frame, each camera's 2D marker points: {camera name: {marker: (x, y)}}, live pixels.
     #: The view-agreement check's input; any marker source (the pose model, a marker locator)
@@ -103,6 +120,8 @@ class DcsSamples:
     #: Per frame, the largest reprojection residual over views and markers (px), when the
     #: source computed it (the marker locator); empty, the gate computes it from points_2d.
     reprojection_px: List[float] = field(default_factory=list)
+    #: SOURCE_MARKERS or SOURCE_POSE.
+    source: str = SOURCE_POSE
 
 
 @dataclass(frozen=True)
@@ -152,17 +171,54 @@ def dcs_run_refusal(app_model) -> Optional[str]:
     return None
 
 
+@dataclass(frozen=True)
+class MarkerSource:
+    """What the marker measurement needs: each live camera's frame source (`name`,
+    `latest_frame()`), its calibration in the motor frame, the oriented frame's transform and
+    the camera offsets live 3D subtracts."""
+    frame_sources: Tuple[Any, ...]
+    cameras: Tuple[LiveCamera, ...]
+    frame_transform: np.ndarray
+    cam_offsets: np.ndarray
+
+
+def dcs_marker_source(app_model) -> Optional[MarkerSource]:
+    """The MarkerSource for the installed live 3D, or None when there is no per-camera live 3D
+    (a legacy or format-2 calibration, or fewer than two live cameras with frames)."""
+    inference = getattr(app_model, "inference", None)
+    algorithm = getattr(inference, "pose_algorithm", None) if inference is not None else None
+    if algorithm is None or not algorithm.live_cameras or algorithm.frame_transform is None:
+        return None
+    by_name = {camera.name: camera for camera in app_model.cameras}
+    cameras = tuple(camera for camera in algorithm.live_cameras if camera.name in by_name)
+    if len(cameras) < 2:
+        return None
+    return MarkerSource(
+        frame_sources=tuple(by_name[camera.name] for camera in cameras),
+        cameras=cameras,
+        frame_transform=np.asarray(algorithm.frame_transform, float),
+        cam_offsets=offsets_vector(algorithm.cam_offsets),
+    )
+
+
 class DcsCapture:
-    """Collects DCS samples from live pose until `duration` has passed (`on_done` is called
-    once, on the inference thread) or the timeout fires (`on_done` from the timer thread).
+    """Collects DCS samples until `duration` has passed (`on_done` is called once, on the
+    thread that measured: the marker poller, or the inference thread for live pose) or the
+    timeout fires (`on_done` from the timer thread). The markers are measured in the camera
+    frames when dcs_marker_source has a source (and `use_markers`), else from live pose.
 
     start() sets the app to CALIBRATION_DCS and holds pellet delivery off; stop() gives
     delivery back and returns the samples; restore_status() gives the app its status back,
     which the caller does after evaluating and saving, as the GUI always did."""
 
     def __init__(self, app_model, *, duration: float = DEFAULT_DCS_DURATION,
-                 timeout: float = DEFAULT_DCS_TIMEOUT, on_done: Callable[[], None] = lambda: None):
+                 timeout: float = DEFAULT_DCS_TIMEOUT, on_done: Callable[[], None] = lambda: None,
+                 use_markers: bool = True):
         self._app_model = app_model
+        self._use_markers = use_markers
+        self._markers: Optional[MarkerSource] = None
+        self._poller: Optional[threading.Thread] = None
+        self._stop_polling = threading.Event()
         self._duration = duration
         self._timeout = timeout
         self._on_done = on_done
@@ -184,7 +240,16 @@ class DcsCapture:
         algo.pellet_delivery_enabled = False
         self._recording = True
         self._start_perf_c = time.perf_counter()
-        app_model.inference.pose_response_ready += self._record
+        self._markers = dcs_marker_source(app_model) if self._use_markers else None
+        if self._markers is not None:
+            self.samples.source = SOURCE_MARKERS
+            logger.info("coordinate-system capture: markers measured in the frames of %s",
+                        ", ".join(camera.name for camera in self._markers.cameras))
+            self._stop_polling.clear()
+            self._poller = threading.Thread(target=self._poll_markers, name="DcsMarkers", daemon=True)
+            self._poller.start()
+        else:
+            app_model.inference.pose_response_ready += self._record
         self._timer = make_daemon_timer(self._timeout, self._finish)
         self._timer.start()
 
@@ -217,10 +282,66 @@ class DcsCapture:
             self._recording = False
             self._finish()
 
+    def _poll_markers(self) -> None:
+        """Measure the markers in each new set of frames until the capture stops."""
+        source = self._markers
+        period = 1.0 / DCS_MARKER_POLL_HZ
+        last: Optional[Tuple[Any, ...]] = None
+        while self._recording and not self._stop_polling.is_set():
+            frames = tuple(camera.latest_frame() for camera in source.frame_sources)
+            # Only a complete, new set: with a camera missing, two views could agree on the
+            # wrong blobs (marker_triangulation.locate_markers).
+            fresh = last is None or any(frame is not seen for frame, seen in zip(frames, last))
+            if all(frame is not None for frame in frames) and fresh:
+                last = frames
+                try:
+                    fixes = locate_markers({camera.name: frame for camera, frame in zip(source.cameras, frames)},
+                                           source.cameras)
+                except Exception:  # noqa: BLE001 - one bad frame must not end the capture silently
+                    logger.exception("coordinate-system capture: locating the markers failed")
+                    fixes = {}
+                self._record_markers(fixes)
+            # The duration is checked here, not per recorded set: a camera that stops handing
+            # over new frames must not hold the capture open until the timeout.
+            if self._recording and time.perf_counter() - self._start_perf_c > self._duration:
+                self._recording = False
+                self._finish()
+                return
+            self._stop_polling.wait(period)
+
+    def _record_markers(self, fixes: Mapping[str, MarkerFix]) -> None:
+        """One frame set's marker fixes as DCS samples: the raw Diamond (motor frame), the
+        Diamond in the oriented frame, the Diamond-to-Triangle offset in the oriented frame, as
+        live 3D gives them, and each camera's marker pixels for the view-agreement gate."""
+        if not self._recording:
+            return
+        source, samples = self._markers, self.samples
+        samples.frames += 1
+        diamond, triangle = fixes.get(DIAMOND), fixes.get(TRIANGLE)
+        transform = source.frame_transform
+        if diamond is not None:
+            samples.raw_diamond_3d.append(Offset3DTuple(*(float(v) for v in diamond.point)))
+            samples.diamond_locs3d.append(Offset3DTuple(*(float(v) for v in
+                                                          (diamond.point - source.cam_offsets) @ transform)))
+        if diamond is not None and triangle is not None:
+            if len(samples.offsets) > 2 and self._timer is not None:
+                self._timer.cancel()
+            samples.offsets.append(Offset3DTuple(*(float(v) for v in (triangle.point - diamond.point) @ transform)))
+            samples.positions.append(self._app_model.hardware.last_position)
+        # Each camera's pixel for each marker, the view-agreement check's per-marker diagnosis.
+        points: Dict[str, Dict[str, Tuple[float, float]]] = {}
+        for marker, fix in ((DIAMOND, diamond), (TRIANGLE, triangle)):
+            if fix is not None:
+                for name, pixel in zip(fix.views, fix.pixels):
+                    points.setdefault(name, {})[marker] = (float(pixel[0]), float(pixel[1]))
+        # The view-agreement gate computes each frame's residual from these, as for any source.
+        samples.points_2d.append(points)
+
     def cancel(self) -> None:
         """Stop collecting and cancel the timeout, so on_done is not called from here on (the
         window closing). stop() still gives the samples and delivery back."""
         self._recording = False
+        self._stop_polling.set()
         with self._done_lock:
             self._done = True
         if self._timer is not None:
@@ -229,10 +350,16 @@ class DcsCapture:
     def stop(self) -> DcsSamples:
         logger.notice("finished diamond-triangle calibration")
         self._recording = False
+        self._stop_polling.set()
         if self._timer is not None:
             self._timer.cancel()
         app_model = self._app_model
-        app_model.inference.pose_response_ready -= self._record
+        if self._poller is not None:
+            if self._poller is not threading.current_thread():
+                self._poller.join(5)
+            self._poller = None
+        else:
+            app_model.inference.pose_response_ready -= self._record
         app_model.behavior.algorithm.pellet_delivery_enabled = self._prev_delivery
         return self.samples
 
