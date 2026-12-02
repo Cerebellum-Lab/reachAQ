@@ -75,7 +75,6 @@ All notable changes to reachAQ are recorded here. The format follows
   (same calibration and fit, frame and stage scale, a usable, fully valid file) at start
   and at every connect. Until DCS is redone, a move given in the coordinate system is
   refused with the app's reason; motor moves are still allowed.
-
 - Live 3D with a legacy or format-2 calibration no longer triangulates the wrong
   cameras when the live queue's first two are not left and right; it is refused
   with a warning.
