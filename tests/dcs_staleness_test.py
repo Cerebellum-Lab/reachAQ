@@ -996,6 +996,8 @@ def test_a_dcs_presentation_block_blocks_record_until_lifted(app_model, stale, m
     from reachaq.app.model.subsystem_status import SubsystemId, SubsystemState
 
     hardware = app_model.hardware
+    # A rig whose pellet board is required for recording.
+    monkeypatch.setattr(type(hardware), "requires_connection", property(lambda self: True))
     app_model._set_subsystem_status(SubsystemId.CAN_PELLET, SubsystemState.READY, required_for_recording=True)
     animal = AnimalSubject(name="m4", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
     with mock.patch.object(app_model, "on_error"):
