@@ -70,6 +70,9 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Fixed
 
+- A coordinate system measured against the active 3D calibration by an earlier
+  version (no motor-frame marker) now says so when it is out of date, instead of
+  claiming it was measured against a different calibration.
 - The pellet-delivery tool no longer converts moves with an old or out-of-date
   coordinate system after a new 3D calibration. It takes the acquisition app's decision
   (same calibration and fit, frame and stage scale, a usable, fully valid file) at start,

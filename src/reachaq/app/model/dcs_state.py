@@ -49,6 +49,12 @@ STALE_RECORDING_BLOCKER = (
     "Coordinate system out of date: it was measured against a different 3D calibration. "
     "Redo Tools → Calibrate Coordinate System"
 )
+#: The reason when DCS was measured against the active format-3 calibration's fit but not in its
+#: motor frame: saved by a version that measured in the left-right pair frame (v4.1.0 and earlier).
+STALE_FRAME_BLOCKER = (
+    "Coordinate system out of date: it was measured by an earlier version, in a different 3D "
+    "frame than this calibration's motor frame. Redo Tools → Calibrate Coordinate System"
+)
 #: Why an ordered protocol cannot record or send a trial while DCS is held off (stale, or live
 #: 3D off): its pellet targets (animal base, lanes, training and automatic offsets) are DCS
 #: values, and with no DCS to convert them they would be sent as motor positions.
@@ -178,8 +184,10 @@ def stale_reason(
     when it is not. `settings` are the library settings (stage_scale_of)."""
     if dcs_state(cfg, active_index, same_fit_ids, settings) is not DcsState.STALE:
         return None
-    if (active_index is not None and _in_frame(cfg, active_index)
-            and (cfg.calibration_id == active_index.id or cfg.calibration_id in set(same_fit_ids))):
+    if active_index is not None and (cfg.calibration_id == active_index.id
+                                     or cfg.calibration_id in set(same_fit_ids)):
+        if not _in_frame(cfg, active_index):
+            return STALE_FRAME_BLOCKER
         return stage_scale_reason(cfg, active_index, settings)
     if active_index is None and cfg.calibration_id is None:
         # Stale under a legacy calibration only by recording a scale other than its 1.

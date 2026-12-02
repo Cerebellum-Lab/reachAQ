@@ -14,7 +14,8 @@ import pytest
 import yaml
 
 from reachaq.app.model.dcs_state import (
-    SETTINGS_UNREADABLE, STAGE_SCALE_RECORDING_BLOCKER, STAGE_SCALE_UNUSABLE, STALE_RECORDING_BLOCKER, DcsState,
+    SETTINGS_UNREADABLE, STAGE_SCALE_RECORDING_BLOCKER, STAGE_SCALE_UNUSABLE, STALE_FRAME_BLOCKER,
+    STALE_RECORDING_BLOCKER, DcsState,
     dcs_state, stale_reason,
     stage_scale_of,
 )
@@ -174,7 +175,7 @@ def test_a_format_3_dcs_needs_the_motor_frame_as_well_as_the_scale():
     # reason is the frame (redo DCS), not the scale.
     unmarked = dataclasses.replace(_dcs(), frame=None)
     assert dcs_state(unmarked, ACTIVE) is DcsState.STALE
-    assert stale_reason(unmarked, ACTIVE) == STALE_RECORDING_BLOCKER
+    assert stale_reason(unmarked, ACTIVE) == STALE_FRAME_BLOCKER
     assert dcs_state(unmarked, SimpleNamespace(**{**vars(ACTIVE), "format": 2})) is DcsState.VALID
 
 
