@@ -47,6 +47,36 @@ conda run --no-capture-output -n reachaq python -m reachaq.app \
 The random-camera override is in-memory for that run and does not overwrite the
 configured physical camera serials when the app closes.
 
+## Remote control
+
+`reachaq-ctl` runs the operator's features on the running app from a shell (over
+`ssh`, without the rig's display) and prints JSON:
+
+- capture start and stop, and Record;
+- live 3D and the calibration library;
+- Calibrate Coordinate System and Make 3D calibration;
+- Refresh Hardware, the pellet stage and the pellet buttons.
+
+It drives the open GUI, or a display-less host started with
+`reachaq-headless --start-mode idle`. Each command runs the same model code and guards as
+the GUI.
+
+```bash
+reachaq-ctl status
+reachaq-ctl pellet send --confirm-motion
+reachaq-ctl calib dcs --overwrite
+reachaq-ctl stage stop
+```
+
+- **Confirmations.** Anything that can move the stage needs `--confirm-motion`, and Record
+  with a stimulus protocol also needs `--confirm-laser`. The app enforces both. `stage stop`
+  (ESTOP) needs neither.
+- **The rig lock.** Commands that change anything take the rig exclusive lock
+  `/tmp/reachaq-rig-exclusive.lock` while they run.
+
+Commands, exit codes and the lock are in
+[docs/acquisition/remote-control.md](../../../docs/acquisition/remote-control.md).
+
 ## Startup and Live Inference
 
 Selecting Running first shows `Starting acquisition...` and temporarily

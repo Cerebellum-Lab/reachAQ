@@ -33,6 +33,22 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Added
 
+- **`reachaq-ctl`** runs the operator's features on the running app from a shell, without
+  the display, and prints JSON. It drives the open GUI or a
+  `reachaq-headless --start-mode idle` host. The features are:
+  - capture start and stop, Record, live 3D, and the calibration library;
+  - Calibrate Coordinate System and Make 3D calibration;
+  - Refresh Hardware, pellet stage STOP, Home and Set, and the pellet buttons.
+
+  Each command runs in the app under the GUI's own guards:
+  - **Confirmations.** Commands that can move the stage need `--confirm-motion`, and Record
+    with a stimulus protocol also needs `--confirm-laser`. The app enforces both.
+  - **Record** refuses a camera-setup difference unless it is accepted.
+  - **The rig lock.** Commands that change anything take the rig exclusive lock.
+
+  The local API's `USER_DEFINED` command carries them. Calibrate Coordinate System's capture
+  and save now live in the model, and the GUI calls them there. See
+  docs/acquisition/remote-control.md.
 - Installer release mode: the installer of a GitHub release
   (`reachaq-installer-X.Y.Z.tar.gz`) downloads that release's wheels through
   the GitHub API with `REACHAQ_UPDATER_GITHUB_TOKEN`, verifies every file

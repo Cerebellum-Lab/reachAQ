@@ -1,0 +1,165 @@
+# Remote control: reachaq-ctl
+
+`reachaq-ctl` runs the operator's features on a running reachAQ from a shell: capture, Record,
+live 3D, the calibration library, Calibrate Coordinate System (DCS), Make 3D calibration,
+Refresh Hardware, and the pellet stage. It needs no display, so it works over
+`ssh christielab10`, for agents and for remote testing.
+
+It is a client of the app's [local API](local-api.md). Each command runs inside the app, on the
+same model code and guards as the GUI's button or menu item, so the result is the same whether
+the operator GUI or a headless host is running:
+
+- **The GUI is open:** `reachaq-ctl` drives it. The GUI follows the change: its status,
+  calibration and stage panels update.
+- **No app is running:** start a display-less host first. It takes the instance lock like the
+  GUI and stays idle until `capture start`.
+
+  ```bash
+  reachaq-headless --start-mode idle -c ~/reachAQ/system_configuration.yaml &
+  ```
+
+The client finds the instance through the local API's discovery record. When a `--simulate`
+instance runs beside the rig's, pass `--instance rig` or `--instance simulated`. `--port`
+skips discovery.
+
+## Output and exit codes
+
+Every command prints one JSON object on stdout:
+
+```json
+{"ok": true, "command": "stage.home", "result": "success", "data": {"sent": true, "token": "..."}, "error": null, "rigLock": "taken"}
+```
+
+On a refusal, `ok` is `false`, `result` is `failed`, and `error` has the reason, in the same
+words the GUI uses. `watch` prints one event per line, in the local API's event format.
+
+| Code | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | refused or failed |
+| 2 | usage error, including a missing confirmation |
+| 3 | no running instance, or several |
+| 4 | rig lock busy, or `--lock-held` with nothing holding it |
+| 5 | no result within the timeout (the app may still be running the job; check `status`) |
+
+## Safety
+
+- **Confirmations.** Every command that can move the pellet stage needs `--confirm-motion`.
+  - Capture start, Refresh Hardware and Record count as motion: connecting the pellet board
+    homes the stage, and a session sends pellets.
+  - Record also needs `--confirm-laser` when the selected protocol has a row with a stimulus.
+  - The app checks the confirmations itself. A client that writes to the socket directly
+    cannot skip them.
+- **`stage stop` needs no confirmation.** It is the operator STOP (ESTOP), and only an
+  operator Home releases it: Hardware Control ▸ Home, or `stage home`.
+- **The app's own guards apply unchanged.** These include ESTOP, travel limits, axes needing
+  a home, the presentation block, and a Ready session. Calibration and Record also refuse
+  while another calibration or a session is running. `stage set` checks all three axes first,
+  and sets none when any one is refused.
+- **The rig lock.** Commands that change anything take the rig exclusive lock
+  `/tmp/reachaq-rig-exclusive.lock` (`flock -n`) for as long as they run, and exit 4 when
+  something else holds it.
+  - In a sequence already wrapped in `flock`, pass `--lock-held`. The lock is then checked
+    to be held, not taken.
+  - Read-only commands never take the lock: `instances`, `status`, `watch` and `calib list`.
+
+  ```bash
+  flock -n /tmp/reachaq-rig-exclusive.lock sh -c '
+    reachaq-ctl capture start --confirm-motion --lock-held &&
+    reachaq-ctl pellet send --confirm-motion --lock-held &&
+    reachaq-ctl calib dcs --overwrite --lock-held'
+  ```
+
+- **The flags say the caller confirmed.** They do not replace a person at the rig checking
+  that the stage is clear before it moves.
+
+## Commands
+
+| Command | Confirmation | Does |
+|---|---|---|
+| `instances` | - | The running instances with a local API (pid, port, simulated). |
+| `status` | - | Status, plus: active calibration, live 3D, DCS state and stale reason, stage position and SET position, ESTOP, axes needing home, pending commands, recording blockers. |
+| `watch [--kind NAME]... [--until NAME] [--count N] [--timeout S]` | - | The app's events as JSON lines. `--until` exits 0 on that event, or 5 if `--timeout` passes first. |
+| `capture start` / `capture stop` | start: motion | System Mode Running / Idle. Stop is refused while a session is not Ready. |
+| `hardware refresh` | motion | Refresh Hardware: retries the failed subsystems while running, rebinds everything while idle. One refresh at a time, whether the GUI or the API asked. |
+| `record start [--accept-setup-difference]` / `record stop` | start: motion (+ laser) | Record. When the recording cameras differ from the active calibration, or the reference-image check finds one moved, it is refused with the details unless `--accept-setup-difference` is given (the GUI asks "Record anyway?"). The check uses each camera's newest frame, so it works without the GUI. |
+| `live3d on` / `live3d off` | - | As Preferences. |
+| `calib list` | - | The calibration library's entries. |
+| `calib activate ID` | - | Sets a library entry active (recorded as by `reachaq-ctl:<user>`). |
+| `calib dcs [--duration S] [--output PATH] [--overwrite]` | - | Calibrate Coordinate System, then save and apply it. See below. |
+| `calib make3d [--cameras a,b,c] [--move-list handwritten\|scout] [--rescout] [--accept-scout-advice] [--activate never\|if-pass\|always]` | motion | Make 3D calibration. See below. |
+| `stage stop` | none | ESTOP every axis now. |
+| `stage home` | motion | Hardware Control ▸ Home. After a STOP it releases the latch. |
+| `stage set X Y Z [--dcs]` | motion | Sets the send position, as Hardware Control's Set buttons do. Values are in motor mm, 0 to 35. With `--dcs` they are DCS mm, which needs a valid, current coordinate system. |
+| `pellet load\|send\|retract\|release\|cover` | motion | The Compound Move buttons. |
+
+`--timeout S` overrides how long a command waits for its result. The defaults are 30 s, 90 s
+for `calib dcs`, 300 s for capture and refresh, and 3 h for `calib make3d`.
+
+### Calibrate Coordinate System
+
+`calib dcs` does what Tools → Calibrate Coordinate System does:
+
+1. Captures the diamond-to-triangle offset from live pose for `--duration` seconds (3 by
+   default). The 30 s timeout ends it early when too few offsets come.
+2. Refuses too little data or noisy data.
+3. Saves the configuration beside the active 3D calibration.
+4. Reloads that calibration, so the DCS applies at once.
+
+It needs:
+
+- acquisition running;
+- live 3D on;
+- an active 3D calibration;
+- a valid DCS configuration loaded (a stale one is fine; this is how one is redone);
+- the pellet presented, so the triangle is visible: run `pellet send` first.
+
+The GUI asks before replacing the DCS file and lets the operator pick another path. Here,
+`--overwrite` replaces it and `--output` saves elsewhere. Without either, an existing file
+is a refusal.
+
+DCS itself moves nothing. The code is `src/reachaq/app/model/dcs_calibration.py`, which the
+GUI calls too.
+
+### Make 3D calibration
+
+`calib make3d` needs System Mode Idle (`capture stop`). It moves the stage through the
+waypoints.
+
+- **Cameras.** `--cameras` takes the names; the default is every camera that can be
+  calibrated. They are ordered as in the GUI: the configured primary first.
+- **Scout advice.** The scout's advice (a camera saw too little of the board) cancels the run
+  unless `--accept-scout-advice` is given.
+- **Reference images** are never captured remotely, because someone has to remove the board.
+- **Install.** A calibration that passes or warns is installed in the library:
+  - `--activate never` (the default) keeps it there, not active. Review it, then
+    `calib activate ID`.
+  - `if-pass` activates it on a pass.
+  - `always` activates it on a pass or a warn.
+- **A failed calibration** is never installed from here. The GUI's "Install anyway" override
+  stays an operator decision.
+
+The result includes the id, the verdict and the quality report text. The code is
+`src/reachaq/app/model/calibration_3d_run.py`.
+
+## Wire format
+
+Each command is a `USER_DEFINED` request (local API command id 100):
+
+- `customCommand` is the command's name (`stage.home`, `calib.dcs`, ...).
+- `data` is a JSON object, with the confirmations in `data.confirm`:
+
+```json
+{"type": "request", "nonce": "h1", "command": "USER_DEFINED", "customCommand": "stage.home", "data": {"confirm": ["motion"]}}
+```
+
+Long jobs answer `pending_with_notification` first, then a second response with the same
+nonce and the result in `data`. They are capture start and stop, hardware refresh, `calib dcs`
+and `calib make3d`.
+
+The commands, their confirmations and their handlers are in
+`src/reachaq/app/model/remote_commands.py` (`COMMANDS`), and the client is
+`src/reachaq/app/ctl.py`.
+
+The older `START_ACQUISITION` and `STOP_ACQUISITION` commands are unchanged and take no
+confirmation. `reachaq-ctl` uses `capture.start` instead, which does.
