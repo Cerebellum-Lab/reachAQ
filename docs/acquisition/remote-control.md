@@ -164,7 +164,7 @@ per-frame spread is not the test: the gate before 2026-12-02, every per-frame st
 |---|---|
 | `MissingData` | fewer than 3 offsets or 10 diamond locations |
 | `LowDetection` | the markers were seen in less than half of the capture's pose frames |
-| `ViewDisagreement` | the cameras do not agree on where the Diamond or the Triangle is: a reprojection residual above 3 px in any camera, or the marker in fewer than 2 cameras |
+| `ViewDisagreement` | the cameras do not agree on where the Diamond or the Triangle is: the median per-frame reprojection residual is above 2 px, more than half the frames are above 5 px, or a marker is in fewer than 2 cameras |
 | `StageMoved` | the reported stage position spread more than 0.05 mm |
 | `NoisyData` | a per-frame stdev above 2 mm (mis-detection, not jitter) |
 | `Drift` | the offset or the diamond moved more than 0.2 mm between the capture's two halves, and by more than 3 times that shift's standard error |
@@ -177,11 +177,16 @@ in the wrong place. On 2026-12-02 the live model put the Diamond and Triangle 30
 markers at 0.98 confidence, and that capture's standard error was 0.023 mm. The check works
 like this:
 
-1. Each camera's median 2D point of the marker is taken over the capture. A camera counts as
-   a view once it saw the marker in at least 3 frames.
-2. The medians are triangulated by the live 3D's N-view DLT.
-3. The point is reprojected into each view, and the residual is the distance in live pixels.
-   The residuals are in `data.stats.viewAgreement`.
+1. In each frame, each marker seen by 2 or more cameras is triangulated by the live 3D's
+   N-view DLT and reprojected into those cameras.
+2. The frame's residual is the largest distance, in live pixels (the 256 px live frames), over
+   the views and both markers.
+3. The capture passes when the median frame residual is at most 2 px. A frame above 5 px does
+   not count as a detection, and more than half such frames is a refusal.
+
+The limits were agreed with the marker-locator work. `data.stats.viewAgreement.frames` gives
+the median, p95, max and the share above 5 px. `viewAgreement.markers` gives, for diagnosis,
+each camera's residual from the point its median 2D points triangulate to.
 
 Real markers reproject at 0.4-0.85 px over three views and 0.01-0.02 px over left and right;
 those phantoms reprojected at 14-78 px and 5-8 px.
@@ -190,7 +195,8 @@ With only two views, an error along the epipolar line triangulates to another po
 reprojects exactly; a third camera sees it.
 
 The check runs on any 2D marker source that fills `DcsSamples.points_2d`, one entry per frame
-of `{camera: {"Diamond": (x, y), "Triangle": (x, y)}}`. It is skipped, and says so in the
+of `{camera: {"Diamond": (x, y), "Triangle": (x, y)}}`. A source that computes the per-frame
+residuals itself (the marker locator) can give them in `DcsSamples.reprojection_px` instead. It is skipped, and says so in the
 stats, when live 3D has no N-camera calibration (legacy or format 2) or no 2D points were
 recorded.
 

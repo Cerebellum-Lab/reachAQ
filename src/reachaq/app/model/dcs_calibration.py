@@ -53,14 +53,17 @@ DCS_MAX_DRIFT = 0.2
 DCS_MIN_DETECTION_RATE = 0.5
 #: Before 2026-12-02 every per-frame stdev had to stay under this; kept for the view's name.
 DCS_NOISY_DISTANCE = 0.2
-#: The views must agree on where each marker is. Its per-camera median 2D point is
-#: triangulated (N-view DLT, the live 3D's own) and reprojected into each camera; a residual
-#: above this (live pixels) in any camera means the cameras are not looking at one point. The
-#: standard error cannot see that: on 2026-12-02 N_full_p36 put Diamond and Triangle in empty
-#: background, 30-50 px off the markers at 0.98 confidence, with an SE of 0.023 mm. Measured by
-#: the pose-precision work: real marker centroids reproject at 0.4-0.85 px over 3 views and
-#: 0.01-0.02 px over left/right; those phantoms at 14-78 px and 5-8 px.
-DCS_MAX_REPROJECTION_PX = 3.0
+#: The views must agree on where each marker is. In each frame, each marker's 2D points are
+#: triangulated (N-view DLT, the live 3D's own) and reprojected into each view; the frame's
+#: residual is the largest over views and markers (live pixels, the 256 px live frames). The
+#: standard error cannot see a precise detection in the wrong place: on 2026-12-02 N_full_p36
+#: put Diamond and Triangle in empty background, 30-50 px off at 0.98 confidence, with an SE of
+#: 0.023 mm. On 64ad82d7 (pose-precision work) real marker centroids reproject at 0.36-0.85 px
+#: over 3 views and 0.012-0.023 px over left/right; those phantoms at 14-78 px and 5.3-7.9 px.
+#: Agreed with the marker-locator work: the median per-frame residual may not exceed this.
+DCS_MAX_REPROJECTION_PX = 2.0
+#: A frame whose residual is above this does not count as a detection of the markers.
+DCS_MAX_FRAME_REPROJECTION_PX = 5.0
 #: A camera's median needs the marker in at least this many of its frames to count as a view.
 DCS_MIN_VIEW_FRAMES = 3
 #: The markers whose views must agree: the two the DCS measures.
@@ -92,6 +95,9 @@ class DcsSamples:
     #: The view-agreement check's input; any marker source (the pose model, a marker locator)
     #: can fill it.
     points_2d: List[Dict[str, Dict[str, Tuple[float, float]]]] = field(default_factory=list)
+    #: Per frame, the largest reprojection residual over views and markers (px), when the
+    #: source computed it (the marker locator); empty, the gate computes it from points_2d.
+    reprojection_px: List[float] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -250,47 +256,107 @@ def live_dcs_cameras(app_model) -> Tuple[Any, ...]:
     return tuple(getattr(algorithm, "live_cameras", ()) or ())
 
 
-def view_agreement(points_2d: List[Dict[str, Dict[str, Tuple[float, float]]]], cameras) -> Dict[str, Any]:
-    """Per marker: each camera's median 2D point (cameras with DCS_MIN_VIEW_FRAMES or more), the
-    point they triangulate to, and each camera's reprojection residual (px) from it.
-
-    {"available": False, "reason": ...} when it cannot be checked: no live 3D cameras, or no
-    2D points recorded."""
+def _reprojection_residuals(views, observed, point) -> List[float]:
+    """Each view's distance (px) from its observed point to `point` reprojected into it."""
     import cv2
+    import numpy as np
+
+    residuals = []
+    for camera, seen in zip(views, observed):
+        rvec, _ = cv2.Rodrigues(np.asarray(camera.projection[:, :3], float))
+        projected, _ = cv2.projectPoints(np.asarray(point, float).reshape(1, 1, 3), rvec,
+                                         np.asarray(camera.projection[:, 3], float),
+                                         camera.matrix, camera.distortions)
+        residuals.append(float(np.linalg.norm(projected.reshape(2) - np.asarray(seen, float))))
+    return residuals
+
+
+def _triangulate(views, observed):
     import numpy as np
 
     from reachaq.inference.triangulation import triangulate_dlt, undistort_normalised
 
-    if not cameras:
-        return {"available": False, "reason": "no live 3D cameras (legacy or format-2 calibration, or live 3D off)"}
-    if not any(points_2d):
-        return {"available": False, "reason": "no per-camera 2D points were recorded"}
-    result: Dict[str, Any] = {"available": True, "limitPx": DCS_MAX_REPROJECTION_PX, "markers": {}}
+    observed = np.asarray(observed, float)
+    normalised = np.stack([undistort_normalised(observed[i][None], camera) for i, camera in enumerate(views)])
+    projections = np.stack([camera.projection for camera in views])
+    return triangulate_dlt(normalised[:, None], projections, np.ones((len(views), 1, 1), bool))[0, 0]
+
+
+def frame_reprojection(frame: Dict[str, Dict[str, Tuple[float, float]]], cameras) -> Optional[float]:
+    """One frame's residual: per marker seen by 2 or more cameras, its points triangulated and
+    reprojected into each; the largest residual over views and markers (px). None when no
+    marker was seen by 2 cameras."""
+    import numpy as np
+
+    worst = None
+    for marker in DCS_MARKERS:
+        views = [camera for camera in cameras if marker in frame.get(camera.name, {})]
+        if len(views) < 2:
+            continue
+        observed = [frame[camera.name][marker] for camera in views]
+        point = _triangulate(views, observed)
+        if not np.isfinite(point).all():
+            continue
+        residual = max(_reprojection_residuals(views, observed, point))
+        worst = residual if worst is None else max(worst, residual)
+    return worst
+
+
+def view_agreement(points_2d: List[Dict[str, Dict[str, Tuple[float, float]]]], cameras,
+                   reprojection_px: Optional[List[float]] = None) -> Dict[str, Any]:
+    """Whether the cameras agree on where the markers are.
+
+    `frames`: the per-frame residual (the source's `reprojection_px` when it gave one, else
+    frame_reprojection over `points_2d`) as its median, p95, max and the share of frames above
+    DCS_MAX_FRAME_REPROJECTION_PX. `markers`: per marker, the cameras that saw it in at least
+    DCS_MIN_VIEW_FRAMES frames and, for diagnosis, each one's residual from the point its
+    median 2D points triangulate to. {"available": False, "reason": ...} when it cannot be
+    checked: no live 3D cameras, or no 2D points and no residuals recorded."""
+    import numpy as np
+
+    if reprojection_px:
+        residuals = [float(v) for v in reprojection_px if v is not None and math.isfinite(v)]
+        source = "source"
+    else:
+        if not cameras:
+            return {"available": False,
+                    "reason": "no live 3D cameras (legacy or format-2 calibration, or live 3D off)"}
+        if not any(points_2d):
+            return {"available": False, "reason": "no per-camera 2D points were recorded"}
+        residuals = [r for r in (frame_reprojection(frame, cameras) for frame in points_2d) if r is not None]
+        source = "points2d"
+    result: Dict[str, Any] = {
+        "available": True,
+        "source": source,
+        "limitPx": DCS_MAX_REPROJECTION_PX,
+        "frameLimitPx": DCS_MAX_FRAME_REPROJECTION_PX,
+        "frames": {"n": len(residuals)},
+        "markers": {},
+    }
+    if residuals:
+        values = np.asarray(residuals, float)
+        result["frames"].update(
+            medianPx=round(float(np.median(values)), 3),
+            p95Px=round(float(np.percentile(values, 95)), 3),
+            maxPx=round(float(values.max()), 3),
+            overLimitShare=round(float((values > DCS_MAX_FRAME_REPROJECTION_PX).mean()), 3),
+        )
+    if not cameras or not any(points_2d):
+        return result
     for marker in DCS_MARKERS:
         views, medians = [], []
         for camera in cameras:
-            seen = [frame[camera.name][marker] for frame in points_2d
-                    if marker in frame.get(camera.name, {})]
+            seen = [frame[camera.name][marker] for frame in points_2d if marker in frame.get(camera.name, {})]
             if len(seen) >= DCS_MIN_VIEW_FRAMES:
                 views.append(camera)
                 medians.append(np.median(np.asarray(seen, float), axis=0))
-        entry: Dict[str, Any] = {"views": [camera.name for camera in views]}
+        entry: Dict[str, Any] = {"views": [camera.name for camera in views], "residualPx": {}}
         result["markers"][marker] = entry
-        if len(views) < 2:
-            entry["residualPx"] = {}
-            continue
-        observed = np.asarray(medians, float)  # (views, 2)
-        normalised = np.stack([undistort_normalised(observed[i][None], camera) for i, camera in enumerate(views)])
-        projections = np.stack([camera.projection for camera in views])
-        point = triangulate_dlt(normalised[:, None], projections, np.ones((len(views), 1, 1), bool))[0, 0]
-        residuals = {}
-        for i, camera in enumerate(views):
-            rotation, translation = camera.projection[:, :3], camera.projection[:, 3]
-            rvec, _ = cv2.Rodrigues(np.asarray(rotation, float))
-            projected, _ = cv2.projectPoints(point.reshape(1, 1, 3), rvec, np.asarray(translation, float),
-                                             camera.matrix, camera.distortions)
-            residuals[camera.name] = round(float(np.linalg.norm(projected.reshape(2) - observed[i])), 3)
-        entry.update(point=_axes(point), residualPx=residuals)
+        if len(views) >= 2:
+            point = _triangulate(views, medians)
+            entry["point"] = _axes(point)
+            entry["residualPx"] = {camera.name: round(r, 3) for camera, r in
+                                   zip(views, _reprojection_residuals(views, medians, point))}
     return result
 
 
@@ -318,7 +384,7 @@ def dcs_statistics(samples: DcsSamples, cameras=()) -> Dict[str, Any]:
     """The capture's numbers, as the refusal or the result reports them (mm; residuals in px).
     `cameras` are the live 3D cameras the view-agreement check reprojects into."""
     stats: Dict[str, Any] = {
-        "viewAgreement": view_agreement(samples.points_2d, cameras),
+        "viewAgreement": view_agreement(samples.points_2d, cameras, samples.reprojection_px),
         "frames": samples.frames,
         "position": _series(samples.positions),
         "offset": _series(samples.offsets),
@@ -346,17 +412,24 @@ def _stability_refusal(stats: Dict[str, Any]):
             "make sure the pellet is presented and the triangle is visible in both cameras")
     agreement = stats.get("viewAgreement") or {}
     if agreement.get("available"):
-        for marker, entry in agreement["markers"].items():
+        for marker, entry in agreement.get("markers", {}).items():
             if len(entry["views"]) < 2:
                 return "ViewDisagreement", (
                     f"the {marker} was found in fewer than 2 cameras ({entry['views'] or 'none'}), so the "
                     "views cannot be checked against each other")
-            worst = {name: px for name, px in entry["residualPx"].items() if px > DCS_MAX_REPROJECTION_PX}
-            if worst:
-                return "ViewDisagreement", (
-                    f"the cameras disagree on where the {marker} is: reprojection residual {worst} px "
-                    f"(at most {DCS_MAX_REPROJECTION_PX} px). The detections are not on one marker; "
-                    "check the camera views before measuring")
+        frames = agreement["frames"]
+        if not frames["n"]:
+            return "ViewDisagreement", "no frame had a marker in 2 cameras, so the views cannot be checked"
+        if frames["medianPx"] > DCS_MAX_REPROJECTION_PX:
+            return "ViewDisagreement", (
+                f"the cameras disagree on where the markers are: median reprojection residual "
+                f"{frames['medianPx']} px (at most {DCS_MAX_REPROJECTION_PX} px; per marker and camera "
+                f"{ {m: e['residualPx'] for m, e in agreement['markers'].items()} }). The detections are not "
+                "on one marker; check the camera views before measuring")
+        if frames["overLimitShare"] > 1 - DCS_MIN_DETECTION_RATE:
+            return "ViewDisagreement", (
+                f"{frames['overLimitShare']:.0%} of the frames reproject more than "
+                f"{DCS_MAX_FRAME_REPROJECTION_PX} px off; too few agree")
     moved = max(stats["position"]["stdev"])
     if moved > DCS_MAX_STAGE_STDEV:
         return "StageMoved", (

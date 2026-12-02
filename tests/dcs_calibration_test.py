@@ -412,3 +412,35 @@ def test_two_views_cannot_see_an_error_along_the_epipolar_line_and_a_third_can()
     assert max(pair["markers"]["Triangle"]["residualPx"].values()) < 1.0
     three = dcs_calibration.view_agreement(_views(shift=shift), CAMERAS_3)
     assert max(three["markers"]["Triangle"]["residualPx"].values()) > dcs_calibration.DCS_MAX_REPROJECTION_PX
+
+
+
+def _stats_with(agreement):
+    zero = {"stdev": [0, 0, 0], "standardError": [0, 0, 0]}
+    return {"viewAgreement": agreement, "position": {"stdev": [0, 0, 0]}, "offset": zero, "rawDiamond": zero}
+
+
+@pytest.mark.parametrize("cameras", [CAMERAS_3, CAMERAS_3[:2]], ids=["3 views", "left/right"])
+def test_real_views_have_a_small_per_frame_residual(cameras):
+    frames = dcs_calibration.view_agreement(_views(cameras=cameras), cameras)["frames"]
+    assert frames["n"] == 20 and frames["medianPx"] < 0.5 and frames["overLimitShare"] == 0
+    assert dcs_calibration._stability_refusal(_stats_with(
+        dcs_calibration.view_agreement(_views(cameras=cameras), cameras))) == (None, None)
+
+
+@pytest.mark.parametrize("residuals, refused", [
+    ([0.4] * 90 + [6.0] * 10, False),   # a few frames off: they are misses, the median is fine
+    ([2.5] * 100, True),                # the median above 2 px
+    ([0.4] * 40 + [6.0] * 60, True),    # most frames off
+])
+def test_the_sources_own_per_frame_residuals_are_gated(residuals, refused):
+    agreement = dcs_calibration.view_agreement([], (), reprojection_px=residuals)
+    assert agreement["available"] is True and agreement["source"] == "source"
+    assert agreement["frames"]["n"] == len(residuals)
+    reason, _ = dcs_calibration._stability_refusal(_stats_with(agreement))
+    assert (reason == "ViewDisagreement") is refused
+
+
+def test_the_limits_agreed_with_the_marker_locator():
+    assert dcs_calibration.DCS_MAX_REPROJECTION_PX == 2.0
+    assert dcs_calibration.DCS_MAX_FRAME_REPROJECTION_PX == 5.0
