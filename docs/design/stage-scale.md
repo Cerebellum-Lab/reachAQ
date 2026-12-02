@@ -113,7 +113,38 @@ only conversion outside it, and it moves onto the same per-axis factor.
 - **Ordered protocols.** Their trial targets (animal base, lanes, training and automatic
   offsets) are DCS values. While the DCS is held off (stale, or live 3D off), Record is
   blocked for an ordered protocol, and a trial compile refuses. Before this guard, a held-off
-  DCS meant the identity map, which sent DCS values to the motor unconverted.
+  DCS meant the identity map, which sent DCS values to the motor unconverted. The compile
+  reads the state and the configuration once, under the DCS state lock, and also refuses a
+  configuration that is loaded but held off.
+- **No DCS file** (Ben, 2026-12-01). Only motor positions can be sent. A center-lane trial
+  at a motor base runs. A trial that uses a left or right lane offset, automatic
+  positioning, a manual pellet shift, a training-plan pellet offset or an animal position
+  in DCS is refused, and Record is blocked naming the trial (or the training-plan phase)
+  and the part. Before, these DCS values went to the motor by the identity map: no flips,
+  so a y or z lane offset went the wrong way, no DCS reference and no stage scale. An
+  animal position in DCS is kept, not zeroed and saved, and not sent; presentation is
+  blocked until X, Y and Z are SET (as while the DCS is held off), which blocks Record
+  while it lasts, and a manual move does not rewrite it. It is not re-sent by itself when
+  the DCS becomes usable (that would move the stage on a live-3D toggle): the operator
+  selects the animal again. An animal position in motor coordinates is used as it is; it was reset
+  to 0 before. Calibrate Coordinate System needs a loaded DCS file, so a rig with none
+  gets one by restoring or copying it.
+- **Reload.** In the acquisition app a reloaded DCS file is held off its consumers until
+  `refresh_dcs_state` decides it is usable (`hold_dcs_on_reload`), so a stale file never
+  reaches the hardware, even briefly. The library settings' stage scale is assigned once,
+  under the same lock.
+- **Unusable file.** A DCS file that exists but cannot be used (a `stage_scale` out of
+  bounds or null, a bad value, YAML that does not parse or is not a mapping, a file that
+  cannot be read, or one that loads but is not fully valid: an old version or a value that
+  is not finite) no longer fails the configuration load, and is not taken as no DCS. It is held off like a stale DCS,
+  with the file and the error as the reason (notice, Record blocker while live 3D is on,
+  refused DCS moves, refused ordered-protocol trials in both live-3D states, also between
+  the reload and its refresh), and animal DCS
+  positions are kept. Calibrate Coordinate System needs a loaded DCS, so the operator fixes
+  the file or restores its backup and reloads the configuration. The pellet-delivery app
+  logs a file that does not load, takes it as no DCS, and refuses a move whose DCS value
+  has no conversion; it has no staleness check, so it still converts with a file that
+  loads but is not fully valid.
 
 ## Not changed
 

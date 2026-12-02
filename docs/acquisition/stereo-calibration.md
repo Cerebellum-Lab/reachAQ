@@ -660,12 +660,17 @@ measures a scale other than 1. Record is blocked until DCS is redone, as for a D
 measured against another calibration. A legacy calibration has scale 1, so its DCS is
 unaffected. A calibration whose scale is more than 10 % from 1 on any axis is refused
 for DCS, because its stage fit is not usable for moves. The same bound holds for the
-`stage_scale` in a DCS file: one outside it (a hand edit) cannot be loaded. The setting must
+`stage_scale` in a DCS file: one outside it (a hand edit) is held off as out of date,
+with the file and the error as the reason, as is any DCS file that cannot be used or is not
+fully valid. The setting must
 be a list of three plain numbers; a null, a string or booleans are refused, never read as a
 scale. Under a legacy calibration a DCS that records a scale other than 1 is out of date.
 While the DCS is held off (out of date, or live 3D off), an ordered protocol cannot record
 and its trials are not sent: their pellet targets are DCS values, which would otherwise go
-to the motor unconverted. With no usable DCS, the
+to the motor unconverted. With no DCS file at all, an ordered protocol sends motor
+positions only: a trial that uses a left or right lane, automatic positioning, a manual
+shift, a training-plan offset or an animal position in DCS is refused and blocks Record,
+and an animal position in DCS is kept but not sent. With no usable DCS, the
 intersession shift is refused, not sent by the axis signs alone. Animal positions and
 shift y-limits saved in DCS keep their values, so after the redo a position d mm from
 the DCS reference lands about d·1.5 % from where it did.

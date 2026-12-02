@@ -3,7 +3,7 @@ import itertools
 import math
 import os
 from pathlib import Path
-from typing import ClassVar, Optional
+from typing import ClassVar, Optional, Tuple
 
 import yaml
 from typing_extensions import Self
@@ -123,12 +123,27 @@ class DiamondTriangleOffsetConfig:
         return None
 
     @classmethod
+    def load_config_or_error(cls, cfg_path: Optional[Path]) -> Tuple[Optional[Self], Optional[str]]:
+        """(load_config(cfg_path), None), or (None, why) for a file that exists but cannot be
+        used: a stage_scale out of bounds or null, a value that is not a coordinate, YAML
+        that does not parse or is not a mapping, or a file that cannot be read. The caller holds the DCS off with that reason, instead of
+        treating it as no DCS or failing the load."""
+        try:
+            return cls.load_config(cfg_path), None
+        except (ValueError, TypeError, OSError, yaml.YAMLError) as error:
+            reason = f"{cfg_path.as_posix() if cfg_path else cfg_path}: {error}"
+            logger.error("Diamond triangle config cannot be used: %s", reason)
+            return None, reason
+
+    @classmethod
     def from_file(cls, path: Path) -> Self:
         with path.expanduser().open() as fh:
             dct = yaml.safe_load(fh)
         if dct is None:
             # in case of empty file
             return cls(used_position=_offset_nans, measured_offset=_offset_nans, version=cls.current_config_version)
+        if not isinstance(dct, dict):
+            raise ValueError(f"expected a mapping of DCS values, got {type(dct).__name__}")
         values = {}
         for k, v in dct.items():
             if k == "version":
@@ -136,7 +151,10 @@ class DiamondTriangleOffsetConfig:
             elif k in ("calibration_id", "frame"):
                 values[k] = None if v is None else str(v)
             else:
-                values[k] = Offset3DTuple(v)
+                try:
+                    values[k] = Offset3DTuple(v)
+                except (TypeError, ValueError) as error:
+                    raise ValueError(f"{k} {v!r} is not three numbers ({error})") from error
         return cls(**values)
 
     def to_file(self, path: Path):

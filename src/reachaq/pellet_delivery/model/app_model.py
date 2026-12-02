@@ -68,7 +68,8 @@ class AppModel(ObservableObject):
 
         self._travel_limits = None  # _alogus_travel_limits
 
-        self._diamond_triangle_config = DiamondTriangleOffsetConfig.load_config(
+        # A file that cannot be used is logged and taken as none: DCS moves give NaN.
+        self._diamond_triangle_config, _ = DiamondTriangleOffsetConfig.load_config_or_error(
             diamond_triangle_config_path)
 
     @property
@@ -268,6 +269,10 @@ class AppModel(ObservableObject):
                            context=uuid.uuid4())
 
     def _exec_xyz(self, value, *, system_cmd):
+        if not math.isfinite(value):
+            # A DCS value with no usable DCS file converts to NaN (to_motor_coordinates).
+            logger.error("%s refused: %r is not a position (no usable coordinate system file?)", system_cmd, value)
+            return None
         return self._send_command(system_cmd, value, context=uuid.uuid4())
 
     def _get_send_xyz(self):
@@ -331,7 +336,7 @@ class AppModel(ObservableObject):
                 raise  # do not take any risk
 
         #
-        self._diamond_triangle_config = DiamondTriangleOffsetConfig.load_config(
+        self._diamond_triangle_config, _ = DiamondTriangleOffsetConfig.load_config_or_error(
             DiamondTriangleOffsetConfig.DEFAULT_CONFIG_PATH)
 
         # only set it after having loaded motor config

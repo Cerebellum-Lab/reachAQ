@@ -255,6 +255,11 @@ class BehaviorAlgorithm(ObservableObject, BehaviorAlgorithmProtocol):
         self._diamond_triangle_offset_config: Optional[DiamondTriangleOffsetConfig] = None
         # Set while the loaded DCS configuration is stale (set_dcs_suppressed).
         self._dcs_suppressed = False
+        # Why the last reload's DCS file cannot be used (reload_diamond_triangle_config).
+        self._dcs_load_error: Optional[str] = None
+        # Hold a reloaded DCS configuration off until its owner decides it is usable; the
+        # acquisition app sets it, as it recomputes staleness after every reload.
+        self.hold_dcs_on_reload = False
 
         self._diamond_triangle_drift: Optional[Offset3DTuple] = None
         self._diamond_triangle_prev_drifts: Deque[Offset3DTuple] = collections.deque(maxlen=150)
@@ -843,6 +848,7 @@ class BehaviorAlgorithm(ObservableObject, BehaviorAlgorithmProtocol):
         # Replaces the loaded configuration; a hold stays until set_dcs_suppressed lifts it.
         prev = self.diamond_triangle_config
         self._diamond_triangle_offset_config = value
+        self._dcs_load_error = None
         self._on_property_changed(BehaviorAlgoProps.DIAMOND_TRIANGLE_CONFIG, self.diamond_triangle_config, prev)
 
     @property
@@ -868,7 +874,22 @@ class BehaviorAlgorithm(ObservableObject, BehaviorAlgorithmProtocol):
         return DiamondTriangleOffsetConfig.load_config(path)
 
     def reload_diamond_triangle_config(self, path: Optional[Path] = None):
-        self.diamond_triangle_config = self.load_diamond_triangle_config(path)
+        """Load the DCS file again. A file that exists but cannot be used loads as None with
+        dcs_load_error set. With hold_dcs_on_reload, the new configuration reaches no consumer
+        until the owner's refresh (the acquisition app's refresh_dcs_state) lifts the hold:
+        it may be stale against the active 3D calibration."""
+        if path is None:
+            path = self._diamond_triangle_offset_config_path
+        cfg, error = DiamondTriangleOffsetConfig.load_config_or_error(path)
+        if self.hold_dcs_on_reload:
+            self.set_dcs_suppressed(True)
+        self.diamond_triangle_config = cfg
+        self._dcs_load_error = error
+
+    @property
+    def dcs_load_error(self) -> Optional[str]:
+        """Why the DCS file the last reload read cannot be used; None when it could be (or is absent)."""
+        return self._dcs_load_error
 
     @property
     def diamond_triangle_drift(self) -> Optional[Offset3DTuple]:

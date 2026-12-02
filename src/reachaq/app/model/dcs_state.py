@@ -50,6 +50,11 @@ ORDERED_PROTOCOL_DCS_BLOCKER = (
     "The ordered protocol's pellet positions are in the coordinate system, which is "
     "unavailable (out of date, or live 3D is off)"
 )
+#: Why DCS is held off when its file exists but cannot be used (a stage_scale out of bounds or
+#: null, a bad value, unparseable YAML); followed by the file and the error.
+DCS_FILE_UNUSABLE = (
+    "Coordinate system file cannot be used. Fix it or restore its backup, then reload the configuration"
+)
 #: What the operator is told once, as DCS becomes stale.
 STALE_NOTICE = f"{STALE_RECORDING_BLOCKER} before running sessions."
 #: The reason when DCS was measured against the active calibration but records another stage
@@ -102,6 +107,18 @@ def stage_scale_of(index: Optional[CalibrationIndex],
         raise ValueError(f"calibration {index.id}: stage scale {scale} is not three numbers within "
                          f"{STAGE_SCALE_BOUND} of 1 (true mm per commanded mm); its stage fit is not usable for moves")
     return scale
+
+
+def invalid_file_reason(cfg: Optional[DiamondTriangleOffsetConfig]) -> Optional[str]:
+    """Why a DCS configuration that loaded is not fully valid (an old version, or a value that
+    is not finite), for DCS_FILE_UNUSABLE; None when it is, or when none loaded."""
+    if cfg is None or cfg.fully_valid:
+        return None
+    if cfg.version != cfg.current_config_version:
+        return f"version {cfg.version}, expected {cfg.current_config_version}"
+    bad = [name for name in ("used_position", "measured_offset", "diamond_coord", "raw_diamond_coord")
+           if not all(math.isfinite(v) for v in getattr(cfg, name))]
+    return f"{', '.join(bad)} not finite"
 
 
 class DcsState(Enum):

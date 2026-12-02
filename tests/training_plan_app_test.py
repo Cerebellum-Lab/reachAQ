@@ -46,7 +46,20 @@ def _recording_token(app_model, tmp_path):
         token=token,
     )
     app_model._protocol_session_seed = 7
+    _use_dcs(app_model)
     return token
+
+
+def _use_dcs(app_model):
+    """A DCS for the compile tests: with none, a manual shift or a plan offset (DCS values) is
+    refused. Unit scale, no offsets: DCS targets convert by the axis flips only."""
+    from reachaq.core import Offset3DTuple
+    from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
+
+    zero = Offset3DTuple(0.0, 0.0, 0.0)
+    app_model.behavior.algorithm.diamond_triangle_config = DiamondTriangleOffsetConfig(
+        used_position=zero, measured_offset=zero, diamond_coord=zero, raw_diamond_coord=zero,
+        version=DiamondTriangleOffsetConfig.current_config_version)
 
 
 def test_plan_offset_is_compiled_into_the_trial_target(app_model, tmp_path):
