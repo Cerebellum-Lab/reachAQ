@@ -22,7 +22,10 @@ All notable changes to reachAQ are recorded here. The format follows
   - the stage must stand still;
   - nothing may drift across the capture;
   - no frame may be far off (2 mm);
-  - the markers must be seen in at least half of the frames.
+  - the markers must be seen in at least half of the frames;
+  - the cameras must agree on where each marker is: reprojected from the per-camera medians,
+    no camera may be more than 3 px off (ViewDisagreement). This catches a model that puts
+    the markers in the wrong place with confidence.
 
   A refusal says which check failed, with the numbers. See
   docs/acquisition/remote-control.md.

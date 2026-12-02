@@ -262,3 +262,153 @@ def test_a_dry_run_saves_nothing_and_posts_nothing(app_model, stale, dcs_path, i
     assert result["rawDiamondCoord"] == [2.0, -18.0, 0.25]
     assert dcs_path.read_bytes() == before and events == []
     assert [c.restored for c in instant_capture] == [True]
+
+
+
+# --- view agreement (reprojection) ------------------------------------------------------
+
+def _camera(name, rotation_deg, translation):
+    import cv2
+    import numpy as np
+
+    from reachaq.inference.triangulation import LiveCamera
+
+    rotation, _ = cv2.Rodrigues(np.radians(np.asarray(rotation_deg, float)).reshape(3, 1))
+    projection = np.hstack([rotation, np.asarray(translation, float).reshape(3, 1)])
+    matrix = np.array([[900.0, 0, 320], [0, 900.0, 240], [0, 0, 1]])
+    distortions = np.array([-0.1, 0.02, 0.0, 0.0, 0.0])
+    return LiveCamera(name, matrix, distortions, projection)
+
+
+CAMERAS_3 = (
+    _camera("left", (0, 15, 0), (-20, 0, 300)),
+    _camera("right", (0, -15, 0), (20, 0, 300)),
+    _camera("camera4", (20, 0, 0), (0, -15, 280)),
+)
+MARKERS_3D = {"Diamond": (5.0, -3.0, 20.0), "Triangle": (8.0, 30.0, 12.0)}
+
+
+def _seen(camera, point):
+    import cv2
+    import numpy as np
+
+    rvec, _ = cv2.Rodrigues(camera.projection[:, :3])
+    pixel, _ = cv2.projectPoints(np.asarray(point, float).reshape(1, 1, 3), rvec, camera.projection[:, 3],
+                                 camera.matrix, camera.distortions)
+    return tuple(float(v) for v in pixel.reshape(2))
+
+
+def _views(n_frames=20, *, shift=None, cameras=CAMERAS_3, jitter=0.3):
+    """Each camera sees each marker where it is, with +-jitter px; `shift` = (camera, marker, dx)
+    moves one camera's detection off the marker, as a phantom does."""
+    frames = []
+    for i in range(n_frames):
+        frame = {}
+        for camera in cameras:
+            frame[camera.name] = {}
+            for marker, point in MARKERS_3D.items():
+                x, y = _seen(camera, point)
+                d = jitter if i % 2 else -jitter
+                if shift and shift[0] == camera.name and shift[1] == marker:
+                    x += shift[2]
+                    y += shift[3] if len(shift) > 3 else 0.0
+                frame[camera.name][marker] = (x + d, y - d)
+        frames.append(frame)
+    return frames
+
+
+@pytest.mark.parametrize("cameras", [CAMERAS_3, CAMERAS_3[:2]], ids=["3 views", "left/right"])
+def test_views_on_the_real_markers_agree(cameras):
+    result = dcs_calibration.view_agreement(_views(cameras=cameras), cameras)
+    assert result["available"] is True
+    for marker, entry in result["markers"].items():
+        assert entry["views"] == [c.name for c in cameras]
+        assert max(entry["residualPx"].values()) < 0.5, (marker, entry)
+        assert entry["point"] == pytest.approx(MARKERS_3D[marker], abs=0.5)
+
+
+@pytest.mark.parametrize("cameras, shift", [
+    (CAMERAS_3, ("camera4", "Diamond", 40.0)),
+    # Across the epipolar line: two views can only see that component.
+    (CAMERAS_3[:2], ("right", "Triangle", 0.0, 8.0)),
+], ids=["3 views, 40 px off", "left/right, 8 px off the epipolar line"])
+def test_a_phantom_detection_is_refused_as_view_disagreement(cameras, shift):
+    stats = {"viewAgreement": dcs_calibration.view_agreement(_views(shift=shift, cameras=cameras), cameras),
+             "position": {"stdev": [0, 0, 0]}}
+    reason, message = dcs_calibration._stability_refusal(stats)
+    assert reason == "ViewDisagreement" and shift[1] in message
+    residuals = stats["viewAgreement"]["markers"][shift[1]]["residualPx"]
+    assert max(residuals.values()) > dcs_calibration.DCS_MAX_REPROJECTION_PX
+
+
+def test_a_marker_in_one_camera_only_cannot_be_checked_and_is_refused():
+    frames = _views()
+    for frame in frames:
+        for name in ("right", "camera4"):
+            frame[name].pop("Triangle")
+    stats = {"viewAgreement": dcs_calibration.view_agreement(frames, CAMERAS_3)}
+    reason, message = dcs_calibration._stability_refusal(stats)
+    assert reason == "ViewDisagreement" and "fewer than 2 cameras" in message
+
+
+def test_a_camera_that_saw_a_marker_in_too_few_frames_is_not_a_view():
+    frames = _views()
+    for frame in frames[2:]:
+        frame["camera4"].pop("Diamond")
+    entry = dcs_calibration.view_agreement(frames, CAMERAS_3)["markers"]["Diamond"]
+    assert entry["views"] == ["left", "right"]
+
+
+@pytest.mark.parametrize("points, cameras, reason", [
+    (lambda: _views(), (), "no live 3D cameras"),
+    (lambda: [{} for _ in range(5)], CAMERAS_3, "no per-camera 2D points"),
+])
+def test_without_cameras_or_points_the_check_says_it_did_not_run(points, cameras, reason):
+    result = dcs_calibration.view_agreement(points(), cameras)
+    assert result["available"] is False and reason in result["reason"]
+    assert dcs_calibration._stability_refusal({"viewAgreement": result, "position": {"stdev": [0, 0, 0]},
+                                               "offset": {"stdev": [0, 0, 0], "standardError": [0, 0, 0]},
+                                               "rawDiamond": {"stdev": [0, 0, 0], "standardError": [0, 0, 0]}}) \
+        == (None, None)
+
+
+def test_the_capture_records_each_cameras_marker_points(app_model, monkeypatch):
+    from reachaq.inference.pose_algorithm import PoseLocation
+
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    capture = DcsCapture(app_model, duration=60, timeout=60)
+    response = SimpleNamespace(
+        get_parts_3d_offset=lambda a, b: Offset3DTuple(1, 2, 3),
+        locations_3d={}, raw_loc_3d={},
+        camera_names=("left", "right"),
+        locations=[{"Diamond": PoseLocation(3, 10.0, 20.0), "Triangle": PoseLocation(4, 30.0, 40.0)},
+                   {"Diamond": PoseLocation(3, -1, -1)}],
+    )
+    capture.start()
+    try:
+        capture._record(response)
+    finally:
+        samples = capture.stop()
+        capture.restore_status()
+    assert samples.points_2d == [{"left": {"Diamond": (10.0, 20.0), "Triangle": (30.0, 40.0)}}]
+
+
+def test_evaluate_refuses_a_capture_whose_views_disagree(app_model, stale):
+    samples = _jittered(400)
+    samples.points_2d = _views(400, shift=("camera4", "Diamond", 40.0))
+    events = []
+    with pytest.raises(DcsFailure) as raised:
+        evaluate_dcs(app_model, samples, cameras=CAMERAS_3, post_event=lambda kind, data=None: events.append(data))
+    assert raised.value.reason == "ViewDisagreement"
+    assert events == [dict(reason="ViewDisagreement")]
+    assert raised.value.stats["viewAgreement"]["markers"]["Diamond"]["residualPx"]["camera4"] > 3
+
+
+def test_two_views_cannot_see_an_error_along_the_epipolar_line_and_a_third_can():
+    # Left and right here are side by side, so an x shift runs along the epipolar line: it
+    # moves the triangulated point and reprojects exactly. A third camera sees it.
+    shift = ("right", "Triangle", 40.0)
+    pair = dcs_calibration.view_agreement(_views(shift=shift, cameras=CAMERAS_3[:2]), CAMERAS_3[:2])
+    assert max(pair["markers"]["Triangle"]["residualPx"].values()) < 1.0
+    three = dcs_calibration.view_agreement(_views(shift=shift), CAMERAS_3)
+    assert max(three["markers"]["Triangle"]["residualPx"].values()) > dcs_calibration.DCS_MAX_REPROJECTION_PX

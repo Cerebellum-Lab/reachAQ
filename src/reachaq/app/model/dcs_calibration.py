@@ -15,7 +15,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from reachaq.core import EventManager, Offset3DTuple, calculate_std_dev_manual
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
@@ -53,6 +53,18 @@ DCS_MAX_DRIFT = 0.2
 DCS_MIN_DETECTION_RATE = 0.5
 #: Before 2026-12-02 every per-frame stdev had to stay under this; kept for the view's name.
 DCS_NOISY_DISTANCE = 0.2
+#: The views must agree on where each marker is. Its per-camera median 2D point is
+#: triangulated (N-view DLT, the live 3D's own) and reprojected into each camera; a residual
+#: above this (live pixels) in any camera means the cameras are not looking at one point. The
+#: standard error cannot see that: on 2026-12-02 N_full_p36 put Diamond and Triangle in empty
+#: background, 30-50 px off the markers at 0.98 confidence, with an SE of 0.023 mm. Measured by
+#: the pose-precision work: real marker centroids reproject at 0.4-0.85 px over 3 views and
+#: 0.01-0.02 px over left/right; those phantoms at 14-78 px and 5-8 px.
+DCS_MAX_REPROJECTION_PX = 3.0
+#: A camera's median needs the marker in at least this many of its frames to count as a view.
+DCS_MIN_VIEW_FRAMES = 3
+#: The markers whose views must agree: the two the DCS measures.
+DCS_MARKERS = ("Diamond", "Triangle")
 
 PostEvent = Callable[..., Any]
 
@@ -76,6 +88,10 @@ class DcsSamples:
     raw_diamond_3d: List[Offset3DTuple] = field(default_factory=list)
     #: Pose frames seen during the capture, markers or not; 0 when not counted.
     frames: int = 0
+    #: Per frame, each camera's 2D marker points: {camera name: {marker: (x, y)}}, live pixels.
+    #: The view-agreement check's input; any marker source (the pose model, a marker locator)
+    #: can fill it.
+    points_2d: List[Dict[str, Dict[str, Tuple[float, float]]]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -175,6 +191,7 @@ class DcsCapture:
         if new_offset is not None:
             samples.offsets.append(new_offset)
             samples.positions.append(self._app_model.hardware.last_position)
+        samples.points_2d.append(_points_2d(pose_response))
         dia_loc3d = pose_response.locations_3d.get(SceneElement.Diamond)
         raw_dia_3d = pose_response.raw_loc_3d.get(SceneElement.Diamond)
         if dia_loc3d is not None:
@@ -209,6 +226,74 @@ class DcsCapture:
             self._app_model.status = self._prev_status
 
 
+def _points_2d(pose_response) -> Dict[str, Dict[str, Tuple[float, float]]]:
+    """The response's DCS marker points per camera (live pixels); {} when it does not name its cameras."""
+    names = tuple(getattr(pose_response, "camera_names", ()) or ())
+    locations = getattr(pose_response, "locations", None) or []
+    points = {}
+    for name, found in zip(names, locations):
+        seen = {}
+        for marker in DCS_MARKERS:
+            location = found.get(marker) if found else None
+            if location is not None and math.isfinite(location.x) and math.isfinite(location.y) \
+                    and location.x >= 0 and location.y >= 0:
+                seen[marker] = (float(location.x), float(location.y))
+        if seen:
+            points[name] = seen
+    return points
+
+
+def live_dcs_cameras(app_model) -> Tuple[Any, ...]:
+    """The live 3D cameras (intrinsics at live geometry, motor-frame projection), or () when
+    live 3D has none (a legacy or format-2 calibration, or live 3D off)."""
+    algorithm = getattr(app_model, "_pose_algorithm", None)
+    return tuple(getattr(algorithm, "live_cameras", ()) or ())
+
+
+def view_agreement(points_2d: List[Dict[str, Dict[str, Tuple[float, float]]]], cameras) -> Dict[str, Any]:
+    """Per marker: each camera's median 2D point (cameras with DCS_MIN_VIEW_FRAMES or more), the
+    point they triangulate to, and each camera's reprojection residual (px) from it.
+
+    {"available": False, "reason": ...} when it cannot be checked: no live 3D cameras, or no
+    2D points recorded."""
+    import cv2
+    import numpy as np
+
+    from reachaq.inference.triangulation import triangulate_dlt, undistort_normalised
+
+    if not cameras:
+        return {"available": False, "reason": "no live 3D cameras (legacy or format-2 calibration, or live 3D off)"}
+    if not any(points_2d):
+        return {"available": False, "reason": "no per-camera 2D points were recorded"}
+    result: Dict[str, Any] = {"available": True, "limitPx": DCS_MAX_REPROJECTION_PX, "markers": {}}
+    for marker in DCS_MARKERS:
+        views, medians = [], []
+        for camera in cameras:
+            seen = [frame[camera.name][marker] for frame in points_2d
+                    if marker in frame.get(camera.name, {})]
+            if len(seen) >= DCS_MIN_VIEW_FRAMES:
+                views.append(camera)
+                medians.append(np.median(np.asarray(seen, float), axis=0))
+        entry: Dict[str, Any] = {"views": [camera.name for camera in views]}
+        result["markers"][marker] = entry
+        if len(views) < 2:
+            entry["residualPx"] = {}
+            continue
+        observed = np.asarray(medians, float)  # (views, 2)
+        normalised = np.stack([undistort_normalised(observed[i][None], camera) for i, camera in enumerate(views)])
+        projections = np.stack([camera.projection for camera in views])
+        point = triangulate_dlt(normalised[:, None], projections, np.ones((len(views), 1, 1), bool))[0, 0]
+        residuals = {}
+        for i, camera in enumerate(views):
+            rotation, translation = camera.projection[:, :3], camera.projection[:, 3]
+            rvec, _ = cv2.Rodrigues(np.asarray(rotation, float))
+            projected, _ = cv2.projectPoints(point.reshape(1, 1, 3), rvec, np.asarray(translation, float),
+                                             camera.matrix, camera.distortions)
+            residuals[camera.name] = round(float(np.linalg.norm(projected.reshape(2) - observed[i])), 3)
+        entry.update(point=_axes(point), residualPx=residuals)
+    return result
+
+
 def _axes(value) -> List[float]:
     return [round(float(v), 4) for v in value]
 
@@ -229,9 +314,11 @@ def _series(values: List[Offset3DTuple]) -> Dict[str, Any]:
     return result
 
 
-def dcs_statistics(samples: DcsSamples) -> Dict[str, Any]:
-    """The capture's numbers, as the refusal or the result reports them (mm)."""
+def dcs_statistics(samples: DcsSamples, cameras=()) -> Dict[str, Any]:
+    """The capture's numbers, as the refusal or the result reports them (mm; residuals in px).
+    `cameras` are the live 3D cameras the view-agreement check reprojects into."""
     stats: Dict[str, Any] = {
+        "viewAgreement": view_agreement(samples.points_2d, cameras),
         "frames": samples.frames,
         "position": _series(samples.positions),
         "offset": _series(samples.offsets),
@@ -248,15 +335,28 @@ def dcs_statistics(samples: DcsSamples) -> Dict[str, Any]:
 def _stability_refusal(stats: Dict[str, Any]):
     """(reason, message) for the first check `stats` fails, or (None, None).
 
-    The markers must be seen, the stage must stand still, no frame may be far off (a
-    mis-detection, not jitter), nothing may drift across the capture, and each saved average
-    must be known to DCS_MAX_STANDARD_ERROR."""
+    The markers must be seen, the cameras must agree on where they are, the stage must stand
+    still, no frame may be far off (a mis-detection, not jitter), nothing may drift across the
+    capture, and each saved average must be known to DCS_MAX_STANDARD_ERROR."""
     rates = stats.get("detectionRate") or {}
     low = {name: rate for name, rate in rates.items() if rate < DCS_MIN_DETECTION_RATE}
     if low:
         return "LowDetection", (
             f"the markers were seen in too few frames ({low}, at least {DCS_MIN_DETECTION_RATE} needed); "
             "make sure the pellet is presented and the triangle is visible in both cameras")
+    agreement = stats.get("viewAgreement") or {}
+    if agreement.get("available"):
+        for marker, entry in agreement["markers"].items():
+            if len(entry["views"]) < 2:
+                return "ViewDisagreement", (
+                    f"the {marker} was found in fewer than 2 cameras ({entry['views'] or 'none'}), so the "
+                    "views cannot be checked against each other")
+            worst = {name: px for name, px in entry["residualPx"].items() if px > DCS_MAX_REPROJECTION_PX}
+            if worst:
+                return "ViewDisagreement", (
+                    f"the cameras disagree on where the {marker} is: reprojection residual {worst} px "
+                    f"(at most {DCS_MAX_REPROJECTION_PX} px). The detections are not on one marker; "
+                    "check the camera views before measuring")
     moved = max(stats["position"]["stdev"])
     if moved > DCS_MAX_STAGE_STDEV:
         return "StageMoved", (
@@ -283,7 +383,8 @@ def _stability_refusal(stats: Dict[str, Any]):
     return None, None
 
 
-def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEvent] = None) -> DcsMeasurement:
+def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEvent] = None,
+                 cameras: Optional[Tuple[Any, ...]] = None) -> DcsMeasurement:
     """Average the samples and check them. Raises DcsFailure (after posting calibrationDcsFailed)
     when there is too little data, it is noisy, there is no active calibration or its stage
     scale is unusable; posts calibrationDcsCompleted when they are good."""
@@ -303,7 +404,7 @@ def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEve
         fail("MissingData",
              "Coordinate-system calibration failed: insufficient data. Send the pellet so the "
              "triangle is visible in both cameras, then retry calibration.")
-    stats = dcs_statistics(samples)
+    stats = dcs_statistics(samples, live_dcs_cameras(app_model) if cameras is None else cameras)
     logger.info("coordinate-system capture: %s", stats)
     # Unrounded: the report's figures are rounded for reading.
     avg_pos = calculate_std_dev_manual(samples.positions)[0]

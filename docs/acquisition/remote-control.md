@@ -164,12 +164,35 @@ per-frame spread is not the test: the gate before 2026-12-02, every per-frame st
 |---|---|
 | `MissingData` | fewer than 3 offsets or 10 diamond locations |
 | `LowDetection` | the markers were seen in less than half of the capture's pose frames |
+| `ViewDisagreement` | the cameras do not agree on where the Diamond or the Triangle is: a reprojection residual above 3 px in any camera, or the marker in fewer than 2 cameras |
 | `StageMoved` | the reported stage position spread more than 0.05 mm |
 | `NoisyData` | a per-frame stdev above 2 mm (mis-detection, not jitter) |
 | `Drift` | the offset or the diamond moved more than 0.2 mm between the capture's two halves, and by more than 3 times that shift's standard error |
 | `NoisyData` | the standard error of the offset or of the diamond is above 0.05 mm; a longer `--duration` lowers it |
 
 The limits are `DCS_*` in `dcs_calibration.py`.
+
+The view check exists because the standard error cannot see a detection that is precise but
+in the wrong place. On 2026-12-02 the live model put the Diamond and Triangle 30-50 px off the
+markers at 0.98 confidence, and that capture's standard error was 0.023 mm. The check works
+like this:
+
+1. Each camera's median 2D point of the marker is taken over the capture. A camera counts as
+   a view once it saw the marker in at least 3 frames.
+2. The medians are triangulated by the live 3D's N-view DLT.
+3. The point is reprojected into each view, and the residual is the distance in live pixels.
+   The residuals are in `data.stats.viewAgreement`.
+
+Real markers reproject at 0.4-0.85 px over three views and 0.01-0.02 px over left and right;
+those phantoms reprojected at 14-78 px and 5-8 px.
+
+With only two views, an error along the epipolar line triangulates to another point and
+reprojects exactly; a third camera sees it.
+
+The check runs on any 2D marker source that fills `DcsSamples.points_2d`, one entry per frame
+of `{camera: {"Diamond": (x, y), "Triangle": (x, y)}}`. It is skipped, and says so in the
+stats, when live 3D has no N-camera calibration (legacy or format 2) or no 2D points were
+recorded.
 
 ### Make 3D calibration
 
