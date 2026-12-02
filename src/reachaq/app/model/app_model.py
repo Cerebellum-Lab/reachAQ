@@ -245,6 +245,7 @@ from reachaq.device import (
     LaserControllerStillClosing,
 )
 from reachaq.app.model.hardware_scan import HardwareScanEntry, scan_can_adapters, scan_gpus
+from reachaq.app.model.hardware_tracking import HardwareEvent, HardwareEventLog, HardwareTracker
 from reachaq.app.model.nidaq_discovery import device_name_from_channel, discover_nidaq_devices
 from reachaq.app.model.nidaq_channel_plan import build_nidaq_acquisition_configuration
 from reachaq.app.model.nidaq_validation import (
@@ -981,6 +982,8 @@ class AppModel(ObservableObject):
         # Which configured cameras are 2D only (uncalibrated_reasons), after every calibration
         # or configuration load.
         CAMERA_CALIBRATION = "camera_calibration"
+        # Each new HardwareEvent (connection history, hardware_tracking); the value is the event.
+        HARDWARE_EVENTS = "hardware_events"
 
     def __init__(
             self,
@@ -1300,6 +1303,12 @@ class AppModel(ObservableObject):
         )
         # The last finalized session's latency status, for its metadata.
         self._latency_status: dict = {}
+        # The hardware's connection history (docs/design/hardware-section.md): built from the
+        # models' own state changes, never by polling a device.
+        self._hardware_event_log = HardwareEventLog()
+        self._hardware_tracker = HardwareTracker(self._hardware_event_log)
+        self._hardware_refreshed_wall_time: Optional[float] = None
+        self._hardware_event_log.subscribe(self._on_hardware_event)
 
         self._inference_queue = None
         self._inference_cameras: Tuple[VideoCaptureModel, ...] = ()
@@ -1501,6 +1510,7 @@ class AppModel(ObservableObject):
         self._rpc_service: Optional[RpcService] = None
 
         self._hardware.property_changed += self._on_hardware_property_changed
+        self.property_changed += self._track_own_property_changed
         self._hardware.command_failed += self._on_hardware_command_failed
         self._nidaq_signal_monitor.property_changed += (
             self._on_nidaq_monitor_property_changed
@@ -3612,6 +3622,11 @@ class AppModel(ObservableObject):
             # Every calibration and configuration load ends here, so the cameras' "2D only"
             # tags follow them.
             self.property_changed(self.Props.CAMERA_CALIBRATION, self.uncalibrated_reasons, None)
+            index, folder = self._active_calibration_index, self._active_calibration_dir
+            self._hardware_tracker.observe_calibration(
+                index.id if index is not None else (folder.name if folder is not None else None),
+                state.value,
+                self._dcs_stale_reason)
             if state is prev and self._dcs_stale_reason == prev_reason:
                 return state
             logger.info("coordinate system (DCS) %s -> %s", prev.value, state.value)
@@ -4388,6 +4403,53 @@ class AppModel(ObservableObject):
         return tuple(self._cameras)
 
     @property
+    def hardware_events(self) -> Tuple[HardwareEvent, ...]:
+        """The hardware's connection history, oldest first (the last 500 events)."""
+        return self._hardware_event_log.events()
+
+    @property
+    def hardware_can_state(self) -> Optional[dict]:
+        """The last CAN connection state ({state, error}), or None before the first."""
+        return self._hardware_tracker.can_state
+
+    @property
+    def hardware_refreshed_wall_time(self) -> Optional[float]:
+        """When the last hardware refresh finished (time.time()), or None before one."""
+        return self._hardware_refreshed_wall_time
+
+    def _on_hardware_event(self, event: HardwareEvent) -> None:
+        # Kept with the session it happened in, as ESTOPs are; Record resets them.
+        session = self.__dict__.get("_recording_session")
+        if session is not None:
+            session.add_hardware_event(event.to_record())
+        self.property_changed(self.Props.HARDWARE_EVENTS, event, None)
+
+    def _track_own_property_changed(self, name: str, value, _previous) -> None:
+        if name == self.Props.SUBSYSTEM_STATUSES:
+            # Guarded: a raising handler would stop the later property_changed handlers.
+            try:
+                self._hardware_tracker.observe_subsystems(value or {})
+            except Exception:
+                logger.exception("hardware event tracking of the subsystem statuses failed")
+
+    def _track_hardware_property(self, name: str, value) -> None:
+        hard, tracker = self._hardware, self._hardware_tracker
+        if name == hard.CAN_CONNECTION_STATE_PROPERTY:
+            tracker.observe_can_state(value)
+        elif name == hard.PELLET_VERSION_PROPERTY:
+            tracker.observe_pellet_version(value)
+        elif name == hard.DEVICE_PELLET_STATUS_TIMEOUT_ENGAGED:
+            tracker.observe_status_timeout(bool(value))
+        elif name == hard.PELLET_READY_PROPERTY:
+            tracker.observe_pellet_ready(bool(value))
+        elif name == hard.PELLET_ESTOP_PROPERTY:
+            tracker.observe_estop(value)
+        elif name == hard.PELLET_DRIVER_FAULT_PROPERTY:
+            tracker.observe_driver_faults(value or ())
+        elif name == getattr(hard, "PELLET_STEPPER_FAULT_PROPERTY", None):
+            tracker.observe_stepper_fault(value)
+
+    @property
     def reach_cameras(self) -> Tuple[VideoCaptureModel, ...]:
         return self._reach_cameras
 
@@ -4799,6 +4861,8 @@ class AppModel(ObservableObject):
         details: List[str] = []
         warnings_list: List[str] = []
         scan_results: Dict[str, HardwareScanEntry] = {}
+        # Configured devices the refresh found or not, for the connection history.
+        presence: Dict[str, bool] = {}
         try:
             can_transport = CanTransportConfiguration.from_environment()
             selected_can_interface = can_transport.channel
@@ -4834,6 +4898,10 @@ class AppModel(ObservableObject):
                     and camera_source_binding_key(camera.camera_source.url) not in source_bindings
                 )
             ]
+            for camera in self._cameras:
+                if camera.is_enabled and camera.camera_source is not None:
+                    presence[camera.name] = (
+                        camera_source_binding_key(camera.camera_source.url) in source_bindings)
             details.append(f"cameras {len(camera_sources)} source(s)")
             source_names = tuple(
                 source.name or source.url
@@ -4890,6 +4958,9 @@ class AppModel(ObservableObject):
                 for name in self.configured_nidaq_device_names
                 if name not in discovered_nidaq_names
             )
+            if self._hardware.nidaq_enabled and not nidaq_error:
+                for name in self.configured_nidaq_device_names:
+                    presence[name] = name in discovered_nidaq_names
             if self._hardware.nidaq_enabled and missing_nidaq_names:
                 missing_text = ", ".join(missing_nidaq_names)
                 warnings_list.append(f"configured NI-DAQ device(s) not discovered: {missing_text}")
@@ -4985,6 +5056,11 @@ class AppModel(ObservableObject):
         except Exception:
             logger.exception("NI-DAQ wiring verification could not be read")
 
+        self._hardware_refreshed_wall_time = time.time()
+        try:
+            self._hardware_tracker.observe_presence(presence)
+        except Exception:
+            logger.exception("hardware event tracking of the refresh failed")
         previous_scan_results = self._hardware_scan_results
         self._hardware_scan_results = scan_results
         self._on_property_changed(
@@ -12690,6 +12766,10 @@ class AppModel(ObservableObject):
                     ApiEventKind.animalUpdated, animal.to_api_status())
 
     def _on_hardware_property_changed(self, name: str, value, _):
+        try:
+            self._track_hardware_property(name, value)
+        except Exception:
+            logger.exception("hardware event tracking failed for %s", name)
         animal = self._selected_animal
         hard = self._hardware
         if name == hard.CAN_CONNECTION_STATE_PROPERTY:
@@ -13614,6 +13694,11 @@ class AppModel(ObservableObject):
                 ),
                 "hardware": {
                     "configured": hardware_configured,
+                    # Connect, disconnect, fault and recovery events since Record.
+                    "events": [
+                        dict(event)
+                        for event in self._recording_session.hardware_events
+                    ],
                     "atRecord": _compact_subsystem_snapshot(
                         self._recording_session.hardware_status_at_record
                     ),
