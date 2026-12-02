@@ -1,0 +1,51 @@
+"""Operator actions shared by the GUI's buttons and the local API, so both act and refuse alike."""
+
+import threading
+from typing import Optional
+from uuid import UUID
+
+from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
+
+#: One hardware refresh at a time, whether the GUI or the local API asked for it.
+_refresh_lock = threading.Lock()
+
+REFRESH_IN_PROGRESS = "Hardware refresh already in progress"
+
+
+def stage_home(app_model) -> Optional[UUID]:
+    """Hardware Control ▸ Home: after a stop (ESTOP) only the operator's home releases the
+    board's latch (home_after_estop); otherwise the pellet machine's forced home. The token
+    of the command sent, or None when it was refused (the reason is logged)."""
+    hardware = app_model.hardware
+    if hardware.estop_active:
+        return hardware.home_after_estop()
+    return app_model.behavior.system_machine.pellet.move_home(force=True)
+
+
+def hardware_refresh_refusal(app_model) -> Optional[str]:
+    """Why Refresh Hardware cannot run now, or None. While acquisition runs it retries the
+    failed subsystems, which is refused during recording or analysis; otherwise it rebinds
+    all hardware, which needs System Mode Idle."""
+    if _refresh_lock.locked():
+        return REFRESH_IN_PROGRESS
+    if app_model.acquisition_started:
+        if app_model.session_recording_status is not SessionRecordingStatus.READY:
+            return "Hardware retry is unavailable during recording or analysis"
+        return None
+    if app_model.status != AppModelStatus.IDLE:
+        return "Hardware refresh is unavailable while System Mode is changing"
+    return None
+
+
+def refresh_hardware(app_model) -> str:
+    """Refresh Hardware: retry the failed subsystems while acquisition runs, else rebind all
+    hardware. Returns the message the GUI shows. Call hardware_refresh_refusal first; a
+    refresh already running raises RuntimeError(REFRESH_IN_PROGRESS)."""
+    if not _refresh_lock.acquire(blocking=False):
+        raise RuntimeError(REFRESH_IN_PROGRESS)
+    try:
+        if app_model.acquisition_started:
+            return app_model.retry_failed_subsystems()
+        return app_model.refresh_hardware_bindings()
+    finally:
+        _refresh_lock.release()

@@ -6,8 +6,6 @@ import threading
 import time
 import math
 import traceback
-import dataclasses
-import getpass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -48,13 +46,14 @@ from reachaq.pyside.xyz_label import XYZQLabel
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.app_model import AppModel
 from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
-from reachaq.app.model.calibration_install import decide_install, install_calibration, override_record
+from reachaq.app.model.calibration_install import install_new_calibration
 from reachaq.app.model.calibration_reminder import (
     MAKE_CALIBRATION_MENU_PATH, calibration_due, due_label_text, reminder_text)
 from reachaq.app.model.dcs_calibration import (DEFAULT_DCS_DURATION, DEFAULT_DCS_TIMEOUT, DCS_NOISY_DISTANCE,
                                                DcsCapture, DcsFailure, DcsSamples, default_dcs_path,
                                                evaluate_dcs, save_dcs)
 from reachaq.app.model.dcs_state import DcsState
+from reachaq.app.model.operator_actions import hardware_refresh_refusal, refresh_hardware
 from reachaq.app.model.helpers import get_config_location
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
@@ -556,18 +555,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("NI-DAQ discovery is already in progress", 5000)
             return
         retry_running = self._app_model.acquisition_started
-        if (
-            retry_running
-            and self._app_model.session_recording_status
-            is not SessionRecordingStatus.READY
-        ):
-            self.statusBar().showMessage(
-                "Hardware retry is unavailable during recording or analysis",
-                5000,
-            )
-            return
-        if not retry_running and self._app_model.status != AppModelStatus.IDLE:
-            self.statusBar().showMessage("Hardware refresh is unavailable while System Mode is changing", 5000)
+        refusal = hardware_refresh_refusal(self._app_model)
+        if refusal is not None:
+            self.statusBar().showMessage(refusal, 5000)
             return
 
         self.refresh_hardware_action.setEnabled(False)
@@ -584,11 +574,7 @@ class MainWindow(QMainWindow):
 
         def refresh_worker():
             try:
-                message = (
-                    self._app_model.retry_failed_subsystems()
-                    if retry_running
-                    else self._app_model.refresh_hardware_bindings()
-                )
+                message = refresh_hardware(self._app_model)
                 is_error = False
             except Exception as exc:
                 logger.exception("Hardware refresh failed")
@@ -974,29 +960,10 @@ class MainWindow(QMainWindow):
         whether it was made active), or None when a failed calibration is kept out. Loading it
         is left to the caller.
         """
-        install, override, activate = decide_install(
-            report.verdict, lambda: self._ask_install_failed_3d_calib(report),
-            lambda: self._ask_activate_3d_calib(report))
-        if not install:
-            logger.notice("kept the previous 3D calibration: %s (%s) failed its quality checks", new_dir, index.id)
-            return None
-        if override:
-            record = override_record(getpass.getuser(), datetime.now())
-            # The library keeps it as a decision about the calibration; the calibration is not edited.
-            report = dataclasses.replace(report, override=record)
-            logger.warning("3D calibration %s: override recorded (install pending): %s", index.id, record)
-        try:
-            installed = install_calibration(
-                new_dir, Path(self._preferences.configuration_location), now=datetime.now(),
-                by=getpass.getuser(), override=record if override else None, activate=activate)
-        except Exception:
-            logger.error("3D calibration %s: install failed", index.id)
-            raise
-        if not activate:
-            logger.success("3D calibration %s: kept in the library, not active", index.id)
-            return installed, report, False
-        logger.success("3D calibration %s: installed", index.id)
-        return installed, report, True
+        return install_new_calibration(
+            new_dir, index, report, Path(self._preferences.configuration_location),
+            ask_override=lambda: self._ask_install_failed_3d_calib(report),
+            ask_activate=lambda: self._ask_activate_3d_calib(report))
 
     def _ask_activate_3d_calib(self, report: QualityReport) -> bool:
         """Whether to make a calibration whose report passed or warned the active one.

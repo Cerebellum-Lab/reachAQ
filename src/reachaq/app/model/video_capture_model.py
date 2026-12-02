@@ -49,6 +49,9 @@ from reachaq.app.model.user_preferences import UserPreferences
 
 logger = get_verbose_logger(__name__)
 
+#: As the camera views' DISPLAYED_FRAME_MAX_AGE: an older frame is not a current one.
+LATEST_FRAME_MAX_AGE = 1.0
+
 
 def create_camera_list(
     *,
@@ -224,6 +227,10 @@ class VideoCaptureModel(ObservableObject, ProjectDependentProtocol):
         self._display_dots_detection = True
 
         self._display_update_fcn = None
+        #: The newest frame the reader handed over and when (time.monotonic), for checks
+        #: that need a current frame without the GUI (latest_frame).
+        self._latest_frame: Optional[ndarray] = None
+        self._latest_frame_at: Optional[float] = None
         self._stim_detection_configuration = None
         #: Pellet presence from this camera's frames (params pellet_roi_*);
         #: the state is shared with the capture child, so made here, once.
@@ -548,7 +555,16 @@ class VideoCaptureModel(ObservableObject, ProjectDependentProtocol):
     def set_display_fcn(self, display_fcn):
         self._display_update_fcn = display_fcn
 
+    def latest_frame(self, max_age: float = LATEST_FRAME_MAX_AGE) -> Optional[ndarray]:
+        """The newest frame the reader handed over (its own copy), or None before the first, and
+        when it is older than `max_age` seconds (the camera stalled or capture stopped)."""
+        frame, at = self._latest_frame, self._latest_frame_at
+        if frame is None or at is None or time.monotonic() - at > max_age:
+            return None
+        return frame
+
     def refresh_image(self, data: ndarray, frame_id: int = -1):
+        self._latest_frame, self._latest_frame_at = data, time.monotonic()
         if self._frame_count == 0:
             self._start = time.perf_counter_ns()
 
