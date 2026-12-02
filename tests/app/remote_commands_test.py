@@ -94,11 +94,13 @@ def test_stage_home_releases_an_operator_stop_as_the_gui_home_does(manual_ok, ap
     assert rsp.result is ApiCommandRequestResult.SUCCESS and rsp.data["token"] == "tok"
 
 
-def test_a_refused_home_says_so(manual_ok, app_model, monkeypatch):
+def test_home_runs_the_machines_own_transition(manual_ok, app_model, monkeypatch):
+    # The real pellet machine on the fixture's board: the transition's outcome comes back,
+    # not the relayed trigger's empty answer (which read a home that went out as refused).
     monkeypatch.setattr(type(app_model.hardware), "estop_active", property(lambda self: False))
-    monkeypatch.setattr(app_model.behavior.system_machine.pellet, "move_home", lambda **kw: False)
     rsp = _call(app_model, "stage.home", _motion())
-    assert rsp.result is ApiCommandRequestResult.FAILED and "Home refused" in rsp.error_message
+    assert rsp.result is ApiCommandRequestResult.SUCCESS, rsp.error_message
+    assert rsp.data["sent"] is True and "home" in rsp.data["state"]
 
 
 @pytest.fixture
@@ -141,18 +143,76 @@ def test_stage_set_in_dcs_needs_a_current_coordinate_system(app_model, sets, mon
 ])
 def test_pellet_commands_are_the_buttons_forced(manual_ok, app_model, monkeypatch, name, attribute):
     calls = []
-    monkeypatch.setattr(app_model.behavior.system_machine.pellet, attribute,
-                        lambda **kw: calls.append(kw) or True)
+    monkeypatch.setattr(remote_commands, "_pellet_transition",
+                        lambda app, trigger, **kw: calls.append((trigger, kw)) or {"sent": True})
     rsp = _call(app_model, f"pellet.{name}", _motion())
     assert rsp.result is ApiCommandRequestResult.SUCCESS
-    assert calls and calls[0]["force"] is True
+    assert calls[0][0] == attribute and calls[0][1]["force"] is True
 
 
-def test_pellet_send_is_the_send_button(manual_ok, app_model, monkeypatch):
-    monkeypatch.setattr(app_model, "request_pellet_send", lambda *, force: force)
+def test_pellet_send_outside_a_protocol_session_is_the_machines_send(manual_ok, app_model, monkeypatch):
+    calls = []
+    monkeypatch.setattr(remote_commands, "_pellet_transition",
+                        lambda app, trigger, **kw: calls.append(trigger) or {"sent": True})
+    monkeypatch.setattr(app_model, "request_pellet_send", pytest.fail)
     assert _call(app_model, "pellet.send", _motion()).result is ApiCommandRequestResult.SUCCESS
+    assert calls == ["send_pellet"]
+
+
+def test_pellet_send_in_a_protocol_session_runs_the_trial(manual_ok, app_model, monkeypatch):
+    monkeypatch.setattr(type(app_model), "selected_ordered_protocol", property(lambda self: object()))
+    monkeypatch.setattr(type(app_model.behavior.algorithm), "is_in_session", property(lambda self: True))
+    monkeypatch.setattr(remote_commands, "_stimulus_rows_enabled", lambda app: False)
+    monkeypatch.setattr(app_model, "request_pellet_send", lambda *, force: force)
+    rsp = _call(app_model, "pellet.send", _motion())
+    assert rsp.result is ApiCommandRequestResult.SUCCESS and rsp.data["protocolTrial"] is True
     monkeypatch.setattr(app_model, "request_pellet_send", lambda *, force: False)
     assert _call(app_model, "pellet.send", _motion()).result is ApiCommandRequestResult.FAILED
+
+
+class _Event:
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def trigger(self, model, **kwargs):
+        self.calls.append(kwargs)
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+def _machine_app(monkeypatch, event, *, run=True):
+    from reachaq.behavior import BehaviorAlgorithm
+
+    pellet = SimpleNamespace(machine=SimpleNamespace(events={"send_pellet": event}), state="HOME")
+    queued = []
+    monkeypatch.setattr(BehaviorAlgorithm, "put_func_call",
+                        classmethod(lambda cls, func, *a, **k: func() if run else queued.append(func)))
+    monkeypatch.setattr(remote_commands, "PELLET_TRANSITION_TIMEOUT_S", 0.2)
+    return SimpleNamespace(behavior=SimpleNamespace(system_machine=SimpleNamespace(pellet=pellet)),
+                           hardware=SimpleNamespace(last_command_refusal="travel"))
+
+
+@pytest.mark.parametrize("result, message", [
+    (True, None),
+    (False, "refused by the pellet machine in state HOME"),
+    (RuntimeError("Can't trigger event send_pellet from state SENDING"), "Can't trigger event"),
+])
+def test_a_pellet_transition_reports_what_the_machine_did(monkeypatch, result, message):
+    event = _Event(result)
+    app = _machine_app(monkeypatch, event)
+    if message is None:
+        assert remote_commands._pellet_transition(app, "send_pellet", force=True) == {"sent": True, "state": "HOME"}
+    else:
+        with pytest.raises(remote_commands.CommandRefused, match=message):
+            remote_commands._pellet_transition(app, "send_pellet", force=True)
+    assert event.calls == [{"force": True}]
+
+
+def test_a_pellet_transition_the_behavior_thread_never_runs_is_not_called_sent(monkeypatch):
+    app = _machine_app(monkeypatch, _Event(True), run=False)
+    with pytest.raises(remote_commands.CommandRefused, match="did not run it"):
+        remote_commands._pellet_transition(app, "send_pellet", force=True)
 
 
 def test_live3d_set_switches_and_reports(app_model):
@@ -292,7 +352,7 @@ def test_manual_commands_need_the_board(app_model):
 
 def test_send_in_a_stimulus_protocol_needs_the_laser_confirmation(manual_ok, app_model, monkeypatch):
     monkeypatch.setattr(remote_commands, "_stimulus_rows_enabled", lambda app: True)
-    monkeypatch.setattr(app_model, "request_pellet_send", lambda *, force: True)
+    monkeypatch.setattr(remote_commands, "_pellet_transition", lambda app, trigger, **kw: {"sent": True})
     rsp = _call(app_model, "pellet.send", _motion())
     assert rsp.result is ApiCommandRequestResult.FAILED and "--confirm-laser" in rsp.error_message
     rsp = _call(app_model, "pellet.send", {"confirm": ["motion", "laser"]})

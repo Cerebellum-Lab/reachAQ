@@ -317,12 +317,52 @@ def _stage_stop(app_model, data):
     return {"sent": True}
 
 
+#: How long a pellet command may wait for the behavior thread to run its transition.
+PELLET_TRANSITION_TIMEOUT_S = 10.0
+
+
+def _pellet_transition(app_model, trigger: str, **kwargs) -> Dict[str, Any]:
+    """Run the pellet machine's `trigger` as the GUI's button does, and say what happened.
+
+    The GUI calls the machine's relayed trigger, which queues the transition to the behavior
+    thread and returns before it runs, so its return value says nothing (a send that went out
+    read as refused). Here the transition's own event is triggered on that same thread and its
+    outcome brought back: False when the machine's conditions refuse it, the exception when
+    the transition cannot run (a wrong state, or the device refusing the command)."""
+    from reachaq.behavior import BehaviorAlgorithm
+
+    pellet = app_model.behavior.system_machine.pellet
+    event = pellet.machine.events[trigger]
+    outcome: Dict[str, Any] = {}
+    done = threading.Event()
+
+    def run():
+        try:
+            outcome["ok"] = bool(event.trigger(pellet, **kwargs))
+        except Exception as err:  # reported to the caller, not raised on the behavior thread
+            outcome["error"] = f"{type(err).__name__}: {err}"
+        finally:
+            done.set()
+
+    BehaviorAlgorithm.put_func_call(run, wait=False)
+    if not done.wait(PELLET_TRANSITION_TIMEOUT_S):
+        raise CommandRefused(f"pellet {trigger}: the behavior thread did not run it within "
+                             f"{PELLET_TRANSITION_TIMEOUT_S:.0f} s; check status before retrying")
+    if "error" in outcome:
+        raise CommandRefused(f"pellet {trigger} refused: {outcome['error']}{_refusal_detail(app_model)}")
+    if not outcome["ok"]:
+        raise CommandRefused(f"pellet {trigger} refused by the pellet machine in state {pellet.state}")
+    return {"sent": True, "state": str(pellet.state)}
+
+
 @_command("stage.home", confirm=(MOTION,), help="Hardware Control ▸ Home (releases an operator STOP)")
 def _stage_home(app_model, data):
-    from reachaq.app.model.operator_actions import stage_home
-
     _require_manual_commands(app_model)
-    return _token(stage_home(app_model), "Home", app_model)
+    hardware = app_model.hardware
+    if hardware.estop_active:
+        # As operator_actions.stage_home: after a STOP only the operator's home releases the latch.
+        return _token(hardware.home_after_estop(), "Home", app_model)
+    return _pellet_transition(app_model, "move_home", force=True)
 
 
 @_command("stage.set", confirm=(MOTION,),
@@ -361,21 +401,30 @@ def _stage_set(app_model, data):
     return {"sent": True, "motorTarget": targets, "tokens": tokens}
 
 
-def _pellet(name: str, call: Callable[[Any], Any], help: str, extra_confirm=None):
-    @_command(f"pellet.{name}", confirm=(MOTION,), extra_confirm=extra_confirm, help=help)
+def _pellet(name: str, trigger: str, help: str, **kwargs):
+    @_command(f"pellet.{name}", confirm=(MOTION,), help=help)
     def handler(app_model, data):
         _require_manual_commands(app_model)
-        return _token(call(app_model), f"pellet {name}", app_model)
+        return _pellet_transition(app_model, trigger, force=True, **kwargs)
     return handler
 
 
-_pellet("load", lambda m: m.behavior.system_machine.pellet.load_pellet(force=True, reason="api"), "Load")
-# In a session with an ordered protocol, Send runs the row's trial, stimulus included.
-_pellet("send", lambda m: m.request_pellet_send(force=True), "Send (present the pellet)",
-        extra_confirm=_record_confirmations)
-_pellet("retract", lambda m: m.behavior.system_machine.pellet.move_retract(force=True), "Retract")
-_pellet("release", lambda m: m.behavior.system_machine.pellet.release_pellet(force=True), "Release")
-_pellet("cover", lambda m: m.behavior.system_machine.pellet.cover_pellet(force=True), "Cover")
+_pellet("load", "load_pellet", "Load", reason="api")
+_pellet("retract", "move_retract", "Retract")
+_pellet("release", "release_pellet", "Release")
+_pellet("cover", "cover_pellet", "Cover")
+
+
+@_command("pellet.send", confirm=(MOTION,), extra_confirm=_record_confirmations, help="Send (present the pellet)")
+def _pellet_send(app_model, data):
+    _require_manual_commands(app_model)
+    if app_model.selected_ordered_protocol is None or not app_model.behavior.algorithm.is_in_session:
+        return _pellet_transition(app_model, "send_pellet", force=True)
+    # In a session with an ordered protocol, Send runs the row's trial, stimulus included: its
+    # preparation runs on a thread of its own, so this says only that it was handed over.
+    if not app_model.request_pellet_send(force=True):
+        raise CommandRefused(f"the protocol's trial send was refused{_refusal_detail(app_model)}")
+    return {"sent": True, "protocolTrial": True}
 
 
 # --- dispatch --------------------------------------------------------------------------
