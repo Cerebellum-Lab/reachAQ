@@ -1,0 +1,213 @@
+"""reachaq-ctl (app/ctl.py) end to end over a real local API service on port 0.
+
+The service's delegate is the registry's own dispatch over a stand-in app model, so the
+wire, the confirmations, the long-job notification, the exit codes and the rig lock are
+all exercised; the handlers themselves are covered in remote_commands_test.
+"""
+
+import json
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from reachaq.app import ctl
+from reachaq.app.model import remote_commands
+from reachaq.app.model.remote_commands import RemoteCommand, handle_remote_command
+from reachaq.core.api import ApiOptions, RpcService
+
+needs_flock = pytest.mark.skipif(ctl.fcntl is None, reason="flock is POSIX only")
+
+
+@pytest.fixture
+def service(monkeypatch):
+    calls = []
+    app = SimpleNamespace(rpc_service=None)
+
+    def fake(name, result=None, *, long_running=False, confirm=(), error=None):
+        def handler(app_model, data):
+            calls.append((name, data))
+            if error is not None:
+                raise remote_commands.CommandRefused(error)
+            return result
+        monkeypatch.setitem(remote_commands.COMMANDS, name,
+                            RemoteCommand(name, handler, frozenset(confirm), long_running))
+
+    rpc = RpcService(ApiOptions(port=0, discovery_dir=None))
+    rpc.command_request_delegate = lambda request: handle_remote_command(app, request)
+    app.rpc_service = rpc
+    assert rpc.start()
+    yield SimpleNamespace(port=rpc.port, calls=calls, fake=fake, rpc=rpc)
+    rpc.stop()
+
+
+def _ctl(capsys, *argv):
+    code = ctl.main(list(argv))
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    return code, lines
+
+
+@pytest.fixture
+def lock_path(tmp_path):
+    return str(tmp_path / "rig.lock")
+
+
+def test_a_read_only_command_prints_one_json_object(service, capsys):
+    service.fake("status", {"appStatus": "idle"})
+    code, (out,) = _ctl(capsys, "status", "--port", str(service.port))
+    assert code == ctl.EXIT_OK
+    assert out == {"ok": True, "command": "status", "result": "success", "data": {"appStatus": "idle"}, "error": None}
+
+
+def test_a_missing_confirmation_exits_2_without_connecting(service, capsys, lock_path):
+    service.fake("stage.home", {"sent": True}, confirm=("motion",))
+    code, (out,) = _ctl(capsys, "stage", "home", "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_USAGE and out["ok"] is False and "--confirm-motion" in out["error"]
+    assert service.calls == []
+
+
+def test_the_confirmation_reaches_the_app(service, capsys, lock_path):
+    service.fake("stage.home", {"sent": True}, confirm=("motion",))
+    code, (out,) = _ctl(capsys, "stage", "home", "--confirm-motion", "--port", str(service.port),
+                        "--rig-lock", lock_path)
+    assert code == ctl.EXIT_OK and out["data"] == {"sent": True}
+    assert service.calls == [("stage.home", {"confirm": ["motion"]})]
+
+
+def test_a_confirmation_only_the_app_knows_exits_2(service, capsys, lock_path):
+    # record.start's laser confirmation depends on the selected protocol.
+    service.fake("record.start", confirm=("motion", "laser"))
+    code, (out,) = _ctl(capsys, "record", "start", "--confirm-motion", "--port", str(service.port),
+                        "--rig-lock", lock_path)
+    assert code == ctl.EXIT_USAGE and "--confirm-laser" in out["error"]
+
+
+def test_a_refusal_exits_1_with_the_reason(service, capsys, lock_path):
+    service.fake("stage.stop", error="the pellet board is not connected")
+    code, (out,) = _ctl(capsys, "stage", "stop", "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_FAILED
+    assert out["ok"] is False and out["result"] == "failed" and out["error"] == "the pellet board is not connected"
+
+
+def test_stage_set_sends_its_values(service, capsys, lock_path):
+    service.fake("stage.set", {"sent": True}, confirm=("motion",))
+    code, _ = _ctl(capsys, "stage", "set", "1", "2.5", "3", "--dcs", "--confirm-motion",
+                   "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_OK
+    assert service.calls == [("stage.set", {"x": 1.0, "y": 2.5, "z": 3.0, "dcs": True, "confirm": ["motion"]})]
+
+
+def test_a_long_job_waits_for_its_final_result(service, capsys, lock_path):
+    service.fake("calib.dcs", {"path": "/cfg/diamond.yaml"}, long_running=True)
+    code, (out,) = _ctl(capsys, "calib", "dcs", "--overwrite", "--duration", "4",
+                        "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_OK and out["data"] == {"path": "/cfg/diamond.yaml"}
+    assert service.calls == [("calib.dcs", {"duration": 4.0, "overwrite": True, "confirm": []})]
+
+
+def test_a_long_job_that_does_not_finish_times_out(service, capsys, lock_path, monkeypatch):
+    release = threading.Event()
+
+    def slow(app_model, data):
+        release.wait(5)
+        return {}
+
+    monkeypatch.setitem(remote_commands.COMMANDS, "calib.dcs", RemoteCommand("calib.dcs", slow, frozenset(), True))
+    try:
+        code, (out,) = _ctl(capsys, "calib", "dcs", "--timeout", "0.3",
+                            "--port", str(service.port), "--rig-lock", lock_path)
+    finally:
+        release.set()
+    assert code == ctl.EXIT_TIMEOUT and "no answer" in out["error"]
+
+
+def test_make3d_options_reach_the_app(service, capsys, lock_path):
+    service.fake("calib.make3d", {}, long_running=True, confirm=("motion",))
+    code, _ = _ctl(capsys, "calib", "make3d", "--cameras", "left, right", "--move-list", "scout", "--rescout",
+                   "--activate", "if-pass", "--confirm-motion", "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_OK
+    (_, data), = service.calls
+    assert data["cameras"] == ["left", "right"] and data["moveList"] == "scout" and data["rescout"] is True
+    assert data["activate"] == "if-pass" and data["acceptScoutAdvice"] is False
+
+
+def test_no_instance_exits_3(capsys):
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    code, (out,) = _ctl(capsys, "status", "--port", str(port))
+    assert code == ctl.EXIT_NO_INSTANCE and "cannot reach" in out["error"]
+
+
+def test_usage_errors_exit_2(capsys):
+    assert ctl.main(["stage", "set", "1", "2"]) == ctl.EXIT_USAGE
+
+
+@needs_flock
+def test_a_busy_rig_lock_exits_4_and_sends_nothing(service, capsys, lock_path):
+    service.fake("stage.stop", {"sent": True})
+    with open(lock_path, "a") as handle:
+        ctl.fcntl.flock(handle, ctl.fcntl.LOCK_EX | ctl.fcntl.LOCK_NB)
+        code, (out,) = _ctl(capsys, "stage", "stop", "--port", str(service.port), "--rig-lock", lock_path)
+        assert code == ctl.EXIT_LOCK_BUSY and "held by another process" in out["error"]
+        assert service.calls == []
+        # Inside the caller's own flock: checked, not taken.
+        code, (out,) = _ctl(capsys, "stage", "stop", "--lock-held", "--port", str(service.port),
+                            "--rig-lock", lock_path)
+        assert code == ctl.EXIT_OK and out["rigLock"] == "held-by-caller"
+
+
+@needs_flock
+def test_lock_held_with_nothing_holding_it_exits_4(service, capsys, lock_path):
+    service.fake("stage.stop", {"sent": True})
+    code, (out,) = _ctl(capsys, "stage", "stop", "--lock-held", "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_LOCK_BUSY and "nothing holds" in out["error"]
+    assert service.calls == []
+
+
+@needs_flock
+def test_a_mutating_command_holds_the_lock_while_it_runs(service, capsys, lock_path, monkeypatch):
+    held = []
+
+    def probe(app_model, data):
+        with open(lock_path, "a") as handle:
+            try:
+                ctl.fcntl.flock(handle, ctl.fcntl.LOCK_EX | ctl.fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+        return {}
+
+    monkeypatch.setitem(remote_commands.COMMANDS, "stage.stop", RemoteCommand("stage.stop", probe, frozenset(), False))
+    code, (out,) = _ctl(capsys, "stage", "stop", "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_OK and out["rigLock"] == "taken" and held == [True]
+
+
+@needs_flock
+def test_a_read_only_command_ignores_a_busy_lock(service, capsys, lock_path):
+    service.fake("status", {})
+    with open(lock_path, "a") as handle:
+        ctl.fcntl.flock(handle, ctl.fcntl.LOCK_EX | ctl.fcntl.LOCK_NB)
+        code, _ = _ctl(capsys, "status", "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_OK
+
+
+def test_watch_prints_events_until_the_one_asked_for(service, capsys):
+    from reachaq.core.api import ApiEvent, ApiEventKind
+
+    def publish():
+        import time
+        # After the client connected: the service sends events to connected clients only.
+        deadline = time.monotonic() + 5
+        while not service.rpc._clients and time.monotonic() < deadline:
+            time.sleep(0.02)
+        for kind in (ApiEventKind.systemStatus, ApiEventKind.calibrationDcsCompleted, ApiEventKind.systemStatus):
+            service.rpc.send_event(ApiEvent(kind=kind, context={}))
+
+    threading.Thread(target=publish, daemon=True).start()
+    code, lines = _ctl(capsys, "watch", "--until", "calibrationDcsCompleted", "--timeout", "5",
+                       "--port", str(service.port))
+    assert code == ctl.EXIT_OK
+    assert [line["name"] for line in lines] == ["systemStatus", "calibrationDcsCompleted"]

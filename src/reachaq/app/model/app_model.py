@@ -13991,7 +13991,9 @@ class AppModel(ObservableObject):
             return self._handle_rpc_async_command(request, self.capture_stop)
 
         elif cmd == ApiCommand.USER_DEFINED:
-            logger.verbose("TODO")
+            # The operator commands (reachaq-ctl): remote_commands.COMMANDS by customCommand.
+            from reachaq.app.model.remote_commands import handle_remote_command
+            return handle_remote_command(self, request)
 
         elif cmd == ApiCommand.GET_CONFIGURATION:
             project_info = self._project_info

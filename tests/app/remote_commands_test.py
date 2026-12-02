@@ -1,0 +1,267 @@
+"""The local API's operator commands (app/model/remote_commands.py) against the app model."""
+
+import threading
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+
+from reachaq.core.api import ApiCommand, ApiCommandRequest, ApiCommandRequestResult
+from reachaq.app.model import remote_commands
+from reachaq.app.model.camera_setup_check import CameraSetupCheck
+from reachaq.app.model.hardware_model import OPERATOR_STOP_REASON
+from reachaq.app.model.remote_commands import COMMANDS, handle_remote_command
+
+
+def _request(name, data=None, nonce="n1"):
+    return ApiCommandRequest(command=ApiCommand.USER_DEFINED, nonce=nonce, custom_command=name, data=data)
+
+
+def _call(app_model, name, data=None, **kwargs):
+    return handle_remote_command(app_model, _request(name, data, **kwargs))
+
+
+def _motion(**data):
+    return {"confirm": ["motion"], **data}
+
+
+def test_every_command_that_moves_the_stage_needs_motion_and_stop_needs_nothing():
+    moving = {"capture.start", "hardware.refresh", "record.start", "calib.make3d", "stage.home", "stage.set",
+              "pellet.load", "pellet.send", "pellet.retract", "pellet.release", "pellet.cover"}
+    assert {name for name, c in COMMANDS.items() if "motion" in c.confirm} == moving
+    assert COMMANDS["stage.stop"].confirm == frozenset()
+
+
+def test_an_unknown_command_is_unrecognized(app_model):
+    rsp = _call(app_model, "stage.fly")
+    assert rsp.result is ApiCommandRequestResult.UNRECOGNIZED
+    assert "stage.home" in rsp.error_message
+
+
+def test_data_must_be_an_object(app_model):
+    rsp = _call(app_model, "status", data=[1, 2])
+    assert rsp.result is ApiCommandRequestResult.FAILED
+
+
+@pytest.mark.parametrize("name", ["stage.home", "stage.set", "pellet.send", "capture.start", "calib.make3d"])
+def test_a_motion_command_without_its_confirmation_is_refused_before_it_runs(app_model, name, monkeypatch):
+    ran = []
+    monkeypatch.setitem(COMMANDS, name, COMMANDS[name].__class__(
+        name, lambda *a: ran.append(1), COMMANDS[name].confirm, COMMANDS[name].long_running))
+    rsp = _call(app_model, name, {"confirm": ["laser"]})
+    assert rsp.result is ApiCommandRequestResult.FAILED
+    assert "needs confirmation: motion" in rsp.error_message and "--confirm-motion" in rsp.error_message
+    assert ran == []
+
+
+def test_the_user_defined_request_reaches_the_registry_through_the_app_model(app_model):
+    rsp = app_model._handle_rpc_service_command(_request("status"))
+    assert rsp.result is ApiCommandRequestResult.SUCCESS
+    assert rsp.nonce == "n1" and rsp.command is ApiCommand.USER_DEFINED
+
+
+def test_status_reports_calibration_dcs_and_stage(app_model):
+    data = _call(app_model, "status").data
+    assert data["appStatus"] == app_model.status.value
+    assert data["calibration"]["dcsState"] == app_model.dcs_state.value
+    assert set(data["stage"]) >= {"connected", "estop", "axesNeedingHome", "position", "setPosition"}
+    assert "acquisition_state" in data
+
+
+def test_stage_stop_is_the_operator_stop(app_model, monkeypatch):
+    estop = mock.Mock(return_value=True)
+    monkeypatch.setattr(app_model.hardware, "estop", estop)
+    rsp = _call(app_model, "stage.stop")
+    assert rsp.result is ApiCommandRequestResult.SUCCESS
+    estop.assert_called_once_with(OPERATOR_STOP_REASON)
+
+
+def test_stage_stop_not_sent_fails(app_model, monkeypatch):
+    monkeypatch.setattr(app_model.hardware, "estop", lambda reason: False)
+    assert _call(app_model, "stage.stop").result is ApiCommandRequestResult.FAILED
+
+
+def test_stage_home_releases_an_operator_stop_as_the_gui_home_does(app_model, monkeypatch):
+    monkeypatch.setattr(type(app_model.hardware), "estop_active", property(lambda self: True))
+    monkeypatch.setattr(app_model.hardware, "home_after_estop", lambda: "tok")
+    rsp = _call(app_model, "stage.home", _motion())
+    assert rsp.result is ApiCommandRequestResult.SUCCESS and rsp.data["token"] == "tok"
+
+
+def test_a_refused_home_says_so(app_model, monkeypatch):
+    monkeypatch.setattr(type(app_model.hardware), "estop_active", property(lambda self: False))
+    monkeypatch.setattr(app_model.behavior.system_machine.pellet, "move_home", lambda **kw: False)
+    rsp = _call(app_model, "stage.home", _motion())
+    assert rsp.result is ApiCommandRequestResult.FAILED and "Home refused" in rsp.error_message
+
+
+@pytest.fixture
+def sets(app_model, monkeypatch):
+    calls = []
+    for axis in "xyz":
+        monkeypatch.setattr(app_model.hardware, f"set_{axis}",
+                            lambda value, *, sender, axis=axis: calls.append((axis, value, sender)) or f"t{axis}")
+    return calls
+
+
+def test_stage_set_sets_all_three_axes(app_model, sets, monkeypatch):
+    monkeypatch.setattr(app_model.hardware, "refuse_xyz_outside_travel", lambda xyz: False)
+    rsp = _call(app_model, "stage.set", _motion(x=1, y=2.5, z=3))
+    assert rsp.result is ApiCommandRequestResult.SUCCESS
+    assert sets == [("x", 1.0, "API-Set"), ("y", 2.5, "API-Set"), ("z", 3.0, "API-Set")]
+
+
+def test_stage_set_outside_the_travel_sets_no_axis(app_model, sets, monkeypatch):
+    monkeypatch.setattr(app_model.hardware, "refuse_xyz_outside_travel", lambda xyz: True)
+    rsp = _call(app_model, "stage.set", _motion(x=1, y=2, z=3))
+    assert rsp.result is ApiCommandRequestResult.FAILED and sets == []
+
+
+@pytest.mark.parametrize("data", [dict(x=-1, y=0, z=0), dict(x=0, y=36, z=0), dict(x=0, y=0), dict(x="a", y=0, z=0)])
+def test_stage_set_refuses_what_hardware_control_cannot_enter(app_model, sets, data):
+    rsp = _call(app_model, "stage.set", _motion(**data))
+    assert rsp.result is ApiCommandRequestResult.FAILED and sets == []
+
+
+def test_stage_set_in_dcs_needs_a_current_coordinate_system(app_model, sets, monkeypatch):
+    monkeypatch.setattr(app_model.behavior.algorithm, "diamond_triangle_config", None, raising=False)
+    rsp = _call(app_model, "stage.set", _motion(x=1, y=2, z=3, dcs=True))
+    assert rsp.result is ApiCommandRequestResult.FAILED and "coordinate system" in rsp.error_message
+    assert sets == []
+
+
+@pytest.mark.parametrize("name, attribute", [
+    ("load", "load_pellet"), ("retract", "move_retract"), ("release", "release_pellet"), ("cover", "cover_pellet"),
+])
+def test_pellet_commands_are_the_buttons_forced(app_model, monkeypatch, name, attribute):
+    calls = []
+    monkeypatch.setattr(app_model.behavior.system_machine.pellet, attribute,
+                        lambda **kw: calls.append(kw) or True)
+    rsp = _call(app_model, f"pellet.{name}", _motion())
+    assert rsp.result is ApiCommandRequestResult.SUCCESS
+    assert calls and calls[0]["force"] is True
+
+
+def test_pellet_send_is_the_send_button(app_model, monkeypatch):
+    monkeypatch.setattr(app_model, "request_pellet_send", lambda *, force: force)
+    assert _call(app_model, "pellet.send", _motion()).result is ApiCommandRequestResult.SUCCESS
+    monkeypatch.setattr(app_model, "request_pellet_send", lambda *, force: False)
+    assert _call(app_model, "pellet.send", _motion()).result is ApiCommandRequestResult.FAILED
+
+
+def test_live3d_set_switches_and_reports(app_model):
+    rsp = _call(app_model, "live3d.set", {"enabled": False})
+    assert rsp.result is ApiCommandRequestResult.SUCCESS and rsp.data["live3d"] is False
+    assert app_model.live_3d_enabled is False
+    assert _call(app_model, "live3d.set", {}).result is ApiCommandRequestResult.FAILED
+
+
+def test_calib_activate_gives_the_models_refusal(app_model):
+    rsp = _call(app_model, "calib.activate", {"id": "0" * 32})
+    assert rsp.result is ApiCommandRequestResult.FAILED and "was not set active" in rsp.error_message
+
+
+def test_calib_list_lists_the_library(app_model):
+    rsp = _call(app_model, "calib.list")
+    assert rsp.result is ApiCommandRequestResult.SUCCESS and isinstance(rsp.data["entries"], list)
+
+
+@pytest.fixture
+def setup_check(monkeypatch):
+    def use(check):
+        monkeypatch.setattr("reachaq.app.model.camera_setup_check.check_camera_setup", lambda app, frames: check)
+    return use
+
+
+def test_record_refuses_a_setup_difference_unless_accepted(app_model, monkeypatch, setup_check):
+    setup_check(CameraSetupCheck(True, ["Added, not in the calibration: camera9"]))
+    discard, acknowledge = mock.Mock(), mock.Mock()
+    start = mock.Mock(return_value=True)
+    monkeypatch.setattr(app_model, "discard_reference_check", discard)
+    monkeypatch.setattr(app_model, "acknowledge_setup_difference", acknowledge)
+    monkeypatch.setattr(app_model, "start_recording", start)
+
+    rsp = _call(app_model, "record.start", _motion())
+    assert rsp.result is ApiCommandRequestResult.FAILED and "camera9" in rsp.error_message
+    discard.assert_called_once()
+    start.assert_not_called()
+
+    rsp = _call(app_model, "record.start", _motion(acceptSetupDifference=True))
+    assert rsp.result is ApiCommandRequestResult.SUCCESS
+    acknowledge.assert_called_once()
+    start.assert_called_once()
+
+
+def test_record_with_a_matching_setup_starts_without_acknowledging(app_model, monkeypatch, setup_check):
+    setup_check(CameraSetupCheck(False, note="2D only: stimCam (not calibrated)"))
+    acknowledge = mock.Mock()
+    monkeypatch.setattr(app_model, "acknowledge_setup_difference", acknowledge)
+    monkeypatch.setattr(app_model, "start_recording", lambda: True)
+    rsp = _call(app_model, "record.start", _motion())
+    assert rsp.result is ApiCommandRequestResult.SUCCESS and rsp.data["note"].startswith("2D only")
+    acknowledge.assert_not_called()
+
+
+def test_record_with_a_stimulus_protocol_also_needs_the_laser_confirmation(app_model, monkeypatch, setup_check):
+    setup_check(CameraSetupCheck(False))
+    monkeypatch.setattr(remote_commands, "_stimulus_rows_enabled", lambda app: True)
+    monkeypatch.setattr(app_model, "start_recording", lambda: True)
+    rsp = _call(app_model, "record.start", _motion())
+    assert rsp.result is ApiCommandRequestResult.FAILED and "--confirm-laser" in rsp.error_message
+    rsp = _call(app_model, "record.start", {"confirm": ["motion", "laser"]})
+    assert rsp.result is ApiCommandRequestResult.SUCCESS
+
+
+def test_a_refused_record_gives_the_blockers(app_model, monkeypatch, setup_check):
+    setup_check(CameraSetupCheck(False))
+    monkeypatch.setattr(app_model, "start_recording", lambda: False)
+    monkeypatch.setattr(type(app_model), "recording_blockers", property(lambda self: ("No animal selected",)))
+    rsp = _call(app_model, "record.start", _motion())
+    assert rsp.result is ApiCommandRequestResult.FAILED and "No animal selected" in rsp.error_message
+
+
+def test_a_long_job_answers_pending_then_sends_its_result(app_model, monkeypatch):
+    sent, done = [], threading.Event()
+    rpc = SimpleNamespace(send_command_result=lambda rsp: (sent.append(rsp), done.set()),
+                          command_request_delegate=None)
+    monkeypatch.setattr(app_model, "_rpc_service", rpc)
+    monkeypatch.setattr("reachaq.app.model.dcs_calibration.run_dcs",
+                        lambda app, **kw: {"path": "/x.yaml", "kw": kw})
+    rsp = _call(app_model, "calib.dcs", {"duration": 5, "overwrite": True}, nonce="dcs1")
+    assert rsp.result is ApiCommandRequestResult.PENDING_WITH_NOTIFICATION
+    assert done.wait(5)
+    final, = sent
+    assert final.nonce == "dcs1" and final.result is ApiCommandRequestResult.SUCCESS
+    assert final.data["kw"]["duration"] == 5.0 and final.data["kw"]["overwrite"] is True
+
+
+def test_a_long_job_that_is_refused_sends_the_reason(app_model, monkeypatch):
+    from reachaq.app.model.dcs_calibration import DcsFailure
+
+    sent, done = [], threading.Event()
+    monkeypatch.setattr(app_model, "_rpc_service", SimpleNamespace(
+        send_command_result=lambda rsp: (sent.append(rsp), done.set())))
+
+    def refuse(app, **kw):
+        raise DcsFailure("live 3D is off")
+
+    monkeypatch.setattr("reachaq.app.model.dcs_calibration.run_dcs", refuse)
+    _call(app_model, "calib.dcs")
+    assert done.wait(5)
+    assert sent[0].result is ApiCommandRequestResult.FAILED and sent[0].error_message == "live 3D is off"
+
+
+def test_capture_stop_is_refused_during_a_session(app_model, monkeypatch):
+    from reachaq.app.model.app_model_status import SessionRecordingStatus
+
+    sent, done = [], threading.Event()
+    monkeypatch.setattr(app_model, "_rpc_service", SimpleNamespace(
+        send_command_result=lambda rsp: (sent.append(rsp), done.set())))
+    monkeypatch.setattr(type(app_model), "session_recording_status",
+                        property(lambda self: SessionRecordingStatus.RECORDING))
+    stop = mock.Mock()
+    monkeypatch.setattr(app_model, "capture_stop", stop)
+    _call(app_model, "capture.stop")
+    assert done.wait(5)
+    assert sent[0].result is ApiCommandRequestResult.FAILED
+    stop.assert_not_called()
