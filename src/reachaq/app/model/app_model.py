@@ -13977,6 +13977,20 @@ class AppModel(ObservableObject):
         cmd = request.command
         rsp = None  # let caller handle it
         if cmd == ApiCommand.START_ACQUISITION:
+            # Starting acquisition connects the pellet board, which homes the stage: as for
+            # every motion command (remote_commands), the caller confirms it in data.confirm.
+            data = request.data if isinstance(request.data, dict) else {}
+            if "motion" not in (data.get("confirm") or ()):
+                return ApiCommandRequestResponse(
+                    result=ApiCommandRequestResult.FAILED,
+                    nonce=request.nonce,
+                    command=cmd,
+                    error_code=ApiCommandRequestErrorKind.COMMAND_ERROR,
+                    error_message=(
+                        "START_ACQUISITION needs confirmation: motion (data: {\"confirm\": [\"motion\"]}); "
+                        "starting acquisition connects the pellet board, which homes the stage"
+                    ),
+                )
             return self._handle_rpc_async_command(request, self.capture_start)
 
         elif cmd == ApiCommand.STOP_ACQUISITION:

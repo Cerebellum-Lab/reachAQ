@@ -352,3 +352,22 @@ def test_no_capture_start_during_a_hardware_refresh(app_model):
 
     with operator_actions._refresh_lock:
         assert app_model.capture_start() is False
+
+
+@pytest.mark.parametrize("data", [None, {}, {"confirm": ["laser"]}, [1]])
+def test_the_legacy_start_needs_the_motion_confirmation(app_model, monkeypatch, data):
+    monkeypatch.setattr(app_model, "capture_start", pytest.fail)
+    request = ApiCommandRequest(command=ApiCommand.START_ACQUISITION, nonce="s1", data=data)
+    rsp = app_model._handle_rpc_service_command(request)
+    assert rsp.result is ApiCommandRequestResult.FAILED and rsp.nonce == "s1"
+    assert "needs confirmation: motion" in rsp.error_message
+
+
+def test_the_legacy_start_with_the_confirmation_starts(app_model, monkeypatch):
+    started, done = [], threading.Event()
+    monkeypatch.setattr(app_model, "capture_start", lambda: started.append(1) or True)
+    monkeypatch.setattr(app_model, "_rpc_service", SimpleNamespace(send_command_result=lambda rsp: done.set()))
+    request = ApiCommandRequest(command=ApiCommand.START_ACQUISITION, nonce="s2", data={"confirm": ["motion"]})
+    rsp = app_model._handle_rpc_service_command(request)
+    assert rsp.result is ApiCommandRequestResult.PENDING_WITH_NOTIFICATION
+    assert done.wait(5) and started == [1]

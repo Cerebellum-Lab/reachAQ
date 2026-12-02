@@ -10,6 +10,10 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Changed
 
+- **Breaking (local API): `START_ACQUISITION` needs the motion confirmation.** A request
+  must carry `"data": {"confirm": ["motion"]}`, because starting acquisition connects the
+  pellet board, which homes the stage. Without it the request fails and nothing starts. A
+  client that sent it bare must add the confirmation. `STOP_ACQUISITION` is unchanged.
 - **Calibrate Coordinate System judges the averages it saves, not each frame.** Steady
   keypoint jitter (0.2-0.7 mm per frame on christielab10) made the old gate, every per-frame
   stdev under 0.2 mm, refuse every capture, although the mean was good to about 0.03 mm.

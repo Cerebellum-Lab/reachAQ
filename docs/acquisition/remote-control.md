@@ -213,5 +213,6 @@ The commands, their confirmations and their handlers are in
 `src/reachaq/app/model/remote_commands.py` (`COMMANDS`), and the client is
 `src/reachaq/app/ctl.py`.
 
-The older `START_ACQUISITION` and `STOP_ACQUISITION` commands are unchanged and take no
-confirmation. `reachaq-ctl` uses `capture.start` instead, which does.
+The older `START_ACQUISITION` command needs the same motion confirmation
+(`"data": {"confirm": ["motion"]}`). `STOP_ACQUISITION` needs none. `reachaq-ctl` uses
+`capture.start` and `capture.stop`.
