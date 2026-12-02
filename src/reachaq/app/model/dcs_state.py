@@ -272,9 +272,11 @@ def same_fit_ids(root: Path, index: Optional[CalibrationIndex],
 
 def active_library_index(config_dir: Path) -> Tuple[Optional[CalibrationIndex], Optional[str]]:
     """(the index of the library's active calibration, None) for a tool that reads the
-    library without changing it; index None for a legacy entry. (None, why) when there is no
-    usable active calibration: no active.yaml (the acquisition app imports and activates on
-    its first start; this never does), an unreadable pointer, or an index that does not load."""
+    library without changing it; index None for a legacy entry, and for an entry whose
+    calibration.yaml does not read as a format-2/3 one (is_multires_calibration), as the
+    acquisition app takes it too. (None, why) when there is no usable active calibration: no
+    active.yaml (the acquisition app imports and activates on its first start; this never
+    does), an unreadable pointer, or a format-2/3 index that does not load."""
     root = library_root(Path(config_dir).expanduser())
     if not (root / ACTIVE_FILE).is_file():
         return None, f"there is no active 3D calibration in {root} (start reachAQ once)"
@@ -294,7 +296,9 @@ def library_dcs_gate(config_dir: Path, dcs_path: Path) -> Tuple[Optional[Diamond
     """(the DCS configuration at `dcs_path` if it may convert moves, None) or (None, why not),
     taken against the active calibration of the library under `config_dir` as the acquisition
     app takes it (dcs_usability), for a tool that loads the DCS file on its own: the
-    pellet-delivery tool. Live 3D is the acquisition app's own hold and is not part of it."""
+    pellet-delivery tool. Live 3D is the acquisition app's own hold and is not part of it.
+    The settings are read now; the app reads them at its last calibration load, so after an
+    edit of settings.yaml the two agree once the app has reloaded (its DCS records its scale)."""
     cfg, load_error = DiamondTriangleOffsetConfig.load_config_or_error(dcs_path)
     if cfg is None and load_error is None:
         return None, NO_DCS_FILE

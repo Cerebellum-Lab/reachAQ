@@ -197,6 +197,9 @@ class PelletControl(QWidget):
         in the coordinate system while it cannot convert (out of date, unusable, or none)."""
         if self._combo_coordinate_system.currentData() != CoordinateSystem.Diamond:
             return xyz
+        # Checked again before every move: reachAQ may have made a 3D calibration or redone
+        # DCS while this tool stayed connected.
+        self._app_model.reload_dcs()
         reason = self._app_model.dcs_unavailable_reason
         if reason:
             QMessageBox.warning(self, "Coordinate system", f"Not moved: {reason}. Motor moves are still allowed.")

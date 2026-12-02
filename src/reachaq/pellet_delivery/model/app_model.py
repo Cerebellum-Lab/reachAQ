@@ -86,7 +86,8 @@ class AppModel(ObservableObject):
         whether it may convert moves: measured against the active 3D calibration's fit, in its
         frame and with its stage scale, and fully valid. Otherwise no DCS configuration is used
         (DCS readouts are NaN and moves given in DCS refuse) and dcs_unavailable_reason says
-        why, until DCS is redone in reachAQ and this is reloaded (at connect). Motor moves are
+        why, until DCS is redone in reachAQ and this is reloaded (at connect, and before every move
+        given in DCS: pellet_control._to_motor). Motor moves are
         not affected."""
         try:
             config_dir = self._configuration_location or stored_configuration_location()

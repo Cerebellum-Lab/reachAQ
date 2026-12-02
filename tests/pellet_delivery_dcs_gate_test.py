@@ -155,3 +155,43 @@ def test_a_nan_move_is_refused_by_the_model_too(tmp_path):
     with mock.patch.object(model, "_send_command") as send:
         assert model.set_y(model.to_motor_coordinates(Offset3DTuple(0.0, 1.0, 0.0)).y) is None
     send.assert_not_called()
+
+
+def _wired_control(model, coordinate_system, value=5.0):
+    spin = SimpleNamespace(value=lambda: value)
+    control = _control(model, coordinate_system)
+    control._x_pos = control._y_pos = control._z_pos = spin
+    control._to_motor = lambda xyz: PelletControl._to_motor(control, xyz)
+    control._send_axis = lambda command, axis: PelletControl._send_axis(control, command, axis)
+    return control
+
+
+def test_a_set_button_in_dcs_sends_nothing_while_refused_and_the_converted_axis_once_usable(tmp_path):
+    config = _library(tmp_path)
+    path = _dcs(tmp_path / "dcs.yaml", calibration_id="f" * 32)
+    model = _model(config, path)
+    control = _wired_control(model, CoordinateSystem.Diamond, value=4.7)
+    with mock.patch.object(model, "_send_command") as send, \
+            mock.patch("reachaq.pellet_delivery.view.pellet_control.QMessageBox"):
+        PelletControl._set_x(control)
+        send.assert_not_called()
+        # DCS redone in reachAQ while the tool stays connected: the next move takes it.
+        _dcs(path)
+        PelletControl._set_x(control)
+    send.assert_called_once()
+    assert send.call_args.args[:2] == (SystemCommandKind.SET_X, 7.0)
+
+
+def test_a_dcs_that_goes_stale_while_connected_is_refused_at_the_next_move(tmp_path):
+    config = _library(tmp_path)
+    path = _dcs(tmp_path / "dcs.yaml")
+    model = _model(config, path)
+    assert model.dcs_unavailable_reason is None
+    # A new active calibration's settings measure another stage scale.
+    settings_path(library_root(config)).write_text("stage_axis_scale: [0.9853, 0.9986, 0.9873]\n")
+    control = _wired_control(model, CoordinateSystem.Diamond)
+    with mock.patch.object(model, "_send_command") as send, \
+            mock.patch("reachaq.pellet_delivery.view.pellet_control.QMessageBox") as box:
+        PelletControl._move_y(control)
+    send.assert_not_called()
+    assert STAGE_SCALE_RECORDING_BLOCKER in box.warning.call_args.args[2]
