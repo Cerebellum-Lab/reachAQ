@@ -12,6 +12,28 @@ _refresh_lock = threading.Lock()
 REFRESH_IN_PROGRESS = "Hardware refresh already in progress"
 
 
+def refresh_in_progress() -> bool:
+    """A hardware refresh is running (refresh_hardware), from the GUI or the local API."""
+    return _refresh_lock.locked()
+
+
+def manual_command_refusal(app_model) -> Optional[str]:
+    """Why Hardware Control's manual commands (Home, Set, the Compound Move buttons) are
+    unavailable now, or None: the panel's own rule. They need the board connected, its
+    connect finished (configured and homed), a firmware that accepts commands, and no
+    command still in flight. STOP is never refused."""
+    hardware = app_model.hardware
+    if not hardware.pellet_version:
+        return "the pellet board is not connected"
+    if not hardware.pellet_ready:
+        return "the pellet board is still connecting (configuring and homing)"
+    if not hardware.pellet_commands_allowed:
+        return "the pellet board's firmware does not accept commands; see Hardware Status"
+    if hardware.pending_tokens:
+        return "a pellet command is still running; wait for it (reachaq-ctl status shows pendingTokens)"
+    return None
+
+
 def stage_home(app_model) -> Optional[UUID]:
     """Hardware Control ▸ Home: after a stop (ESTOP) only the operator's home releases the
     board's latch (home_after_estop); otherwise the pellet machine's forced home. The token

@@ -737,8 +737,8 @@ class MainWindow(QMainWindow):
         capture = DcsCapture(
             app_model, duration=calib_duration, timeout=DEFAULT_DIAMOND_TRIANGLE_CALIB_TIMEOUT,
             on_done=lambda: InvokeMethod(self.on_calibrate_diamond_triangle, False))
-        # The view's handle on the capture's timer, cancelled again by the handler.
-        self._timer_calibrate_diamond_triangle = no_op_timer
+        # Cancelled by the handler and when the window closes, as the timer it replaces was.
+        self._timer_calibrate_diamond_triangle = capture
         action.setChecked(True)
         action.setIcon(_toolbar_icon("fa5s.crosshairs", color=_TOOLBAR_ICON_WARNING_COLOR))
         capture.start()

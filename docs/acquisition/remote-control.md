@@ -47,21 +47,37 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
 - **Confirmations.** Every command that can move the pellet stage needs `--confirm-motion`.
   - Capture start, Refresh Hardware and Record count as motion: connecting the pellet board
     homes the stage, and a session sends pellets.
-  - Record also needs `--confirm-laser` when the selected protocol has a row with a stimulus.
+  - Record and `pellet send` also need `--confirm-laser` when the selected protocol has a row
+    with a stimulus: in a session, Send runs the row's trial, stimulus included.
   - The app checks the confirmations itself. A client that writes to the socket directly
     cannot skip them.
 - **`stage stop` needs no confirmation.** It is the operator STOP (ESTOP), and only an
   operator Home releases it: Hardware Control ▸ Home, or `stage home`.
 - **The app's own guards apply unchanged.** These include ESTOP, travel limits, axes needing
   a home, the presentation block, and a Ready session. Calibration and Record also refuse
-  while another calibration or a session is running. `stage set` checks all three axes first,
-  and sets none when any one is refused.
+  while another calibration or a session is running.
+  - Home, Set and the pellet buttons follow Hardware Control's rule. They need the board
+    connected, its connect finished, a firmware that accepts commands, and no command still
+    in flight.
+  - Capture start and stop follow System Mode's rule: a Ready session, Idle or Running, and
+    no hardware refresh running. The app's own capture start refuses during a refresh too,
+    whoever asks.
+  - One long job runs at a time (capture, refresh, DCS, 3D calibration). A second one is
+    refused while the first runs.
+  - `stage set` checks all three axes against the travel before it sends anything. If the
+    board refuses a later axis, for example after a STOP, the reply names the axes already
+    sent: set again.
 - **The rig lock.** Commands that change anything take the rig exclusive lock
   `/tmp/reachaq-rig-exclusive.lock` (`flock -n`) for as long as they run, and exit 4 when
   something else holds it.
   - In a sequence already wrapped in `flock`, pass `--lock-held`. The lock is then checked
     to be held, not taken.
   - Read-only commands never take the lock: `instances`, `status`, `watch` and `calib list`.
+  - Neither do the stops, `stage stop` and `record stop`. A `calib make3d` holds the lock for
+    as long as the stage moves, and its ESTOP must still go through.
+  - The lock lasts as long as `reachaq-ctl` runs. On a timeout (exit 5) or Ctrl-C it is
+    released while the app may still be running the job. Check with `status`; `stage stop`
+    halts motion.
 
   ```bash
   flock -n /tmp/reachaq-rig-exclusive.lock sh -c '
@@ -93,15 +109,16 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
 | `stage set X Y Z [--dcs]` | motion | Sets the send position, as Hardware Control's Set buttons do. Values are in motor mm, 0 to 35. With `--dcs` they are DCS mm, which needs a valid, current coordinate system. |
 | `pellet load\|send\|retract\|release\|cover` | motion | The Compound Move buttons. |
 
-`--timeout S` overrides how long a command waits for its result. The defaults are 30 s, 90 s
-for `calib dcs`, 300 s for capture and refresh, and 3 h for `calib make3d`.
+`--timeout S` overrides how long a command waits for its result. The defaults are 30 s;
+the DCS duration plus 120 s for `calib dcs`; 300 s for capture and refresh; and 3 h for
+`calib make3d`.
 
 ### Calibrate Coordinate System
 
 `calib dcs` does what Tools → Calibrate Coordinate System does:
 
 1. Captures the diamond-to-triangle offset from live pose for `--duration` seconds (3 by
-   default). The 30 s timeout ends it early when too few offsets come.
+   default, at most 60). The 30 s timeout ends it early when too few offsets come.
 2. Refuses too little data or noisy data.
 3. Saves the configuration beside the active 3D calibration.
 4. Reloads that calibration, so the DCS applies at once.
@@ -138,6 +155,8 @@ waypoints.
   - `always` activates it on a pass or a warn.
 - **A failed calibration** is never installed from here. The GUI's "Install anyway" override
   stays an operator decision.
+- **An activated calibration that cannot be loaded** is reported as a failure that asks for a
+  restart, though it is installed and active. The GUI says the same.
 
 The result includes the id, the verdict and the quality report text. The code is
 `src/reachaq/app/model/calibration_3d_run.py`.

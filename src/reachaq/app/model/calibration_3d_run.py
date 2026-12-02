@@ -111,6 +111,9 @@ def run_3d_calibration(
 
     prev_status, app_model.status = app_model.status, AppModelStatus.CALIBRATION_3D
     result: Dict[str, Any] = {"cameras": [camera.name for camera in chosen], "scoutAdvice": advice_seen}
+    error: Optional[BaseException] = None
+    # As the GUI (_finish_3d_calib): the app is given back once the install and the reload are
+    # done, on every path, before the event says how it went.
     try:
         try:
             _capture_dir, new_dir, index, report = make_calibration(
@@ -122,20 +125,27 @@ def run_3d_calibration(
                 ask_activate=lambda: _wants_active(activate, report.verdict))
         except Exception as err:
             logger.exception("3d-calib failed: %s", err)
-            post_event(ApiEventKind.calibration3dFailed, dict(reason=str(err)))
-            raise Calibration3dRefused(f"3D calibration failed: {err or type(err).__name__}") from err
-        result.update(calibrationId=index.id, verdict=report.verdict, report=report.to_text(),
-                      installed=installed is not None, active=False, path=None, loadError=None)
-        if installed is not None:
-            installed_dir, _report, activated = installed
-            result.update(path=Path(installed_dir).as_posix(), active=activated)
-            if activated:
-                try:
-                    app_model.reload_calib(installed_dir)
-                except Exception as err:
-                    logger.exception("3D calibration %s: installed, but could not be loaded", index.id)
-                    result["loadError"] = str(err) or type(err).__name__
+            error = err
+        else:
+            result.update(calibrationId=index.id, verdict=report.verdict, report=report.to_text(),
+                          installed=installed is not None, active=False, path=None, loadError=None)
+            if installed is not None:
+                installed_dir, _report, activated = installed
+                result.update(path=Path(installed_dir).as_posix(), active=activated)
+                if activated:
+                    try:
+                        app_model.reload_calib(installed_dir)
+                    except Exception as err:
+                        logger.exception("3D calibration %s: installed, but could not be loaded", index.id)
+                        result["loadError"] = str(err) or type(err).__name__
     finally:
         app_model.status = prev_status
+    if error is not None:
+        post_event(ApiEventKind.calibration3dFailed, dict(reason=str(error)))
+        raise Calibration3dRefused(f"3D calibration failed: {error or type(error).__name__}") from error
     post_event(ApiEventKind.calibration3dCompleted)
+    if result.get("loadError"):
+        raise Calibration3dRefused(
+            f"3D calibration {result['calibrationId']} is installed and active, but could not be loaded: "
+            f"{result['loadError']}. Restart the app.")
     return result

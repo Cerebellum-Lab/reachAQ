@@ -147,29 +147,32 @@ def test_scout_advice_is_declined_unless_accepted(produced, installs):
     assert answers == [False, True]
 
 
-def test_a_failure_posts_failed_and_gives_the_status_back(installs):
+def test_a_failure_gives_the_status_back_then_posts_failed(installs):
     app, events = _App(CAMERAS), []
 
     def make(*a, **k):
         raise RuntimeError("the board was not seen")
 
     with pytest.raises(Calibration3dRefused, match="the board was not seen"):
-        run_3d_calibration(app, make_calibration=make, post_event=lambda kind, *a: events.append(kind))
-    assert events == [ApiEventKind.calibration3dFailed]
-    assert app.status is AppModelStatus.IDLE
+        run_3d_calibration(app, make_calibration=make,
+                           post_event=lambda kind, *a: events.append((kind, app.status)))
+    assert events == [(ApiEventKind.calibration3dFailed, AppModelStatus.IDLE)]
 
 
-def test_a_reload_that_fails_is_reported_not_raised(produced, installs):
+def test_a_reload_that_fails_completes_but_says_restart(produced, installs):
+    # As the GUI: installed is completed, and the operator is told to restart.
     index, report = produced
-    app = _App(CAMERAS)
+    app, events = _App(CAMERAS), []
 
     def reload_fails(folder):
         raise OSError("preset gone")
 
     app.reload_calib = reload_fails
-    result = run_3d_calibration(app, activate="always", post_event=lambda *a: None,
-                                make_calibration=lambda *a, **k: (None, Path("/n"), index, report("pass")))
-    assert result["active"] is True and result["loadError"] == "preset gone"
+    with pytest.raises(Calibration3dRefused, match="could not be loaded: preset gone. Restart the app"):
+        run_3d_calibration(app, activate="always", post_event=lambda kind, *a: events.append(kind),
+                           make_calibration=lambda *a, **k: (None, Path("/n"), index, report("pass")))
+    assert events == [ApiEventKind.calibration3dCompleted]
+    assert app.status is AppModelStatus.IDLE
 
 
 # --- operator_actions ------------------------------------------------------------------
@@ -228,6 +231,34 @@ def test_home_releases_a_stop_only_when_there_is_one(estop, expected):
 
 
 # --- current frames --------------------------------------------------------------------
+
+@pytest.mark.parametrize("hardware, reason", [
+    (dict(pellet_version=""), "not connected"),
+    (dict(pellet_ready=False), "still connecting"),
+    (dict(pellet_commands_allowed=False), "firmware"),
+    (dict(pending_tokens=["t"]), "still running"),
+    ({}, None),
+])
+def test_manual_commands_follow_the_panels_rule(hardware, reason):
+    state = dict(pellet_version="2.4.0", pellet_ready=True, pellet_commands_allowed=True, pending_tokens=[])
+    state.update(hardware)
+    got = operator_actions.manual_command_refusal(SimpleNamespace(hardware=SimpleNamespace(**state)))
+    assert (got is None) if reason is None else (reason in got)
+
+
+def test_a_cancelled_dcs_capture_never_reports_done(app_model, monkeypatch):
+    from reachaq.app.model.dcs_calibration import DcsCapture
+
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    done = []
+    capture = DcsCapture(app_model, duration=60, timeout=60, on_done=lambda: done.append(1))
+    capture.start()
+    capture.cancel()
+    capture._finish()  # the timeout firing late
+    capture.stop()
+    capture.restore_status()
+    assert done == []
+
 
 def test_the_model_keeps_each_cameras_newest_frame(app_model):
     camera = app_model.cameras[0]

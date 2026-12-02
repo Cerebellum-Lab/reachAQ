@@ -62,6 +62,11 @@ class RemoteCommand:
 
 COMMANDS: Dict[str, RemoteCommand] = {}
 
+#: One long job at a time (capture, refresh, DCS, 3D calibration): each checks the app's state
+#: and then changes it, and two at once would both pass the check.
+_job_lock = threading.Lock()
+_job_name: Optional[str] = None
+
 
 def _command(name: str, *, confirm: Iterable[str] = (), long_running: bool = False,
              extra_confirm=None, help: str = ""):
@@ -106,6 +111,27 @@ def _record_confirmations(app_model) -> Iterable[str]:
     return (LASER,) if _stimulus_rows_enabled(app_model) else ()
 
 
+def _require_system_mode(app_model) -> None:
+    """The GUI's System Mode rule: a Ready session, Idle or Running, and no hardware refresh."""
+    from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
+    from reachaq.app.model.operator_actions import REFRESH_IN_PROGRESS, refresh_in_progress
+
+    if app_model.session_recording_status is not SessionRecordingStatus.READY:
+        raise CommandRefused(f"System Mode cannot change while a session is {app_model.session_recording_status.value}")
+    if app_model.status not in (AppModelStatus.IDLE, AppModelStatus.RUNNING):
+        raise CommandRefused(f"System Mode cannot change while the app is {app_model.status.value}")
+    if refresh_in_progress():
+        raise CommandRefused(REFRESH_IN_PROGRESS)
+
+
+def _require_manual_commands(app_model) -> None:
+    from reachaq.app.model.operator_actions import manual_command_refusal
+
+    refusal = manual_command_refusal(app_model)
+    if refusal is not None:
+        raise CommandRefused(refusal)
+
+
 # --- status ----------------------------------------------------------------------------
 
 @_command("status", help="system status, calibration, DCS, live 3D, stage and ESTOP")
@@ -145,6 +171,7 @@ def _status(app_model, data):
 @_command("capture.start", confirm=(MOTION,), long_running=True,
           help="System Mode Running: connects the hardware, which homes the pellet stage")
 def _capture_start(app_model, data):
+    _require_system_mode(app_model)
     if not app_model.capture_start():
         raise CommandRefused("acquisition did not start; see the app log")
     return {"appStatus": app_model.status.value}
@@ -152,8 +179,10 @@ def _capture_start(app_model, data):
 
 @_command("capture.stop", long_running=True, help="System Mode Idle")
 def _capture_stop(app_model, data):
-    from reachaq.app.model.app_model_status import SessionRecordingStatus
+    from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
 
+    if app_model.status not in (AppModelStatus.IDLE, AppModelStatus.RUNNING):
+        raise CommandRefused(f"System Mode cannot change while the app is {app_model.status.value}")
     status = app_model.session_recording_status
     if status is not SessionRecordingStatus.READY:
         raise CommandRefused(
@@ -248,7 +277,10 @@ def _calib_dcs(app_model, data):
     from reachaq.app.model.dcs_calibration import DEFAULT_DCS_DURATION, DcsFailure, run_dcs
 
     try:
-        return run_dcs(app_model, duration=float(data.get("duration") or DEFAULT_DCS_DURATION),
+        duration = DEFAULT_DCS_DURATION if data.get("duration") is None else float(data["duration"])
+        if not 0 < duration <= 60:
+            raise CommandRefused("duration must be more than 0 and at most 60 seconds")
+        return run_dcs(app_model, duration=duration,
                        save_path=data.get("path"), overwrite=bool(data.get("overwrite")))
     except DcsFailure as err:
         raise CommandRefused(str(err)) from err
@@ -283,6 +315,7 @@ def _stage_stop(app_model, data):
 def _stage_home(app_model, data):
     from reachaq.app.model.operator_actions import stage_home
 
+    _require_manual_commands(app_model)
     return _token(stage_home(app_model), "Home", app_model)
 
 
@@ -308,26 +341,32 @@ def _stage_set(app_model, data):
     if outside:
         raise CommandRefused(
             f"outside Hardware Control's range [{STAGE_SET_MIN}, {STAGE_SET_MAX}] mm: {', '.join(outside)}")
+    _require_manual_commands(app_model)
     if hardware.refuse_xyz_outside_travel(targets):
         raise CommandRefused("outside the configured travel; nothing was set (see the app log)")
     tokens = []
     for axis, target in zip("xyz", targets):
         token = getattr(hardware, f"set_{axis}")(target, sender=API_SET_SENDER)
         if token is None:
-            raise CommandRefused(f"SET {axis.upper()} refused after {len(tokens)} axis(es){_refusal_detail(app_model)}")
+            sent = ", ".join("xyz"[:len(tokens)]) or "none"
+            raise CommandRefused(f"SET {axis.upper()} refused{_refusal_detail(app_model)}; "
+                                 f"already sent: {sent} (the set position is now mixed; set again)")
         tokens.append(str(token))
     return {"sent": True, "motorTarget": targets, "tokens": tokens}
 
 
-def _pellet(name: str, call: Callable[[Any], Any], help: str):
-    @_command(f"pellet.{name}", confirm=(MOTION,), help=help)
+def _pellet(name: str, call: Callable[[Any], Any], help: str, extra_confirm=None):
+    @_command(f"pellet.{name}", confirm=(MOTION,), extra_confirm=extra_confirm, help=help)
     def handler(app_model, data):
+        _require_manual_commands(app_model)
         return _token(call(app_model), f"pellet {name}", app_model)
     return handler
 
 
 _pellet("load", lambda m: m.behavior.system_machine.pellet.load_pellet(force=True, reason="api"), "Load")
-_pellet("send", lambda m: m.request_pellet_send(force=True), "Send (present the pellet)")
+# In a session with an ordered protocol, Send runs the row's trial, stimulus included.
+_pellet("send", lambda m: m.request_pellet_send(force=True), "Send (present the pellet)",
+        extra_confirm=_record_confirmations)
 _pellet("retract", lambda m: m.behavior.system_machine.pellet.move_retract(force=True), "Retract")
 _pellet("release", lambda m: m.behavior.system_machine.pellet.release_pellet(force=True), "Release")
 _pellet("cover", lambda m: m.behavior.system_machine.pellet.cover_pellet(force=True), "Cover")
@@ -382,8 +421,19 @@ def handle_remote_command(app_model, request: ApiCommandRequest) -> ApiCommandRe
     if not command.long_running:
         return _run(app_model, request, command, data)
 
+    global _job_name
+    if not _job_lock.acquire(blocking=False):
+        return _response(request, ApiCommandRequestResult.FAILED,
+                         message=f"{name} refused: {_job_name or 'another long command'} is still running")
+    _job_name = name
+
     def execute():
-        response = _run(app_model, request, command, data)
+        global _job_name
+        try:
+            response = _run(app_model, request, command, data)
+        finally:
+            _job_name = None
+            _job_lock.release()
         rpc = app_model.rpc_service
         if rpc is not None:
             rpc.send_command_result(response)

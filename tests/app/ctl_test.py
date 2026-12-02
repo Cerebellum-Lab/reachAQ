@@ -84,7 +84,7 @@ def test_a_confirmation_only_the_app_knows_exits_2(service, capsys, lock_path):
 
 def test_a_refusal_exits_1_with_the_reason(service, capsys, lock_path):
     service.fake("stage.stop", error="the pellet board is not connected")
-    code, (out,) = _ctl(capsys, "stage", "stop", "--port", str(service.port), "--rig-lock", lock_path)
+    code, (out,) = _ctl(capsys, "stage", "stop", "--port", str(service.port))
     assert code == ctl.EXIT_FAILED
     assert out["ok"] is False and out["result"] == "failed" and out["error"] == "the pellet board is not connected"
 
@@ -147,23 +147,45 @@ def test_usage_errors_exit_2(capsys):
 
 @needs_flock
 def test_a_busy_rig_lock_exits_4_and_sends_nothing(service, capsys, lock_path):
-    service.fake("stage.stop", {"sent": True})
+    service.fake("stage.home", {"sent": True}, confirm=("motion",))
+    home = ("stage", "home", "--confirm-motion", "--port", str(service.port), "--rig-lock", lock_path)
     with open(lock_path, "a") as handle:
         ctl.fcntl.flock(handle, ctl.fcntl.LOCK_EX | ctl.fcntl.LOCK_NB)
-        code, (out,) = _ctl(capsys, "stage", "stop", "--port", str(service.port), "--rig-lock", lock_path)
+        code, (out,) = _ctl(capsys, *home)
         assert code == ctl.EXIT_LOCK_BUSY and "held by another process" in out["error"]
         assert service.calls == []
         # Inside the caller's own flock: checked, not taken.
-        code, (out,) = _ctl(capsys, "stage", "stop", "--lock-held", "--port", str(service.port),
-                            "--rig-lock", lock_path)
+        code, (out,) = _ctl(capsys, *home, "--lock-held")
         assert code == ctl.EXIT_OK and out["rigLock"] == "held-by-caller"
 
 
 @needs_flock
+@pytest.mark.parametrize("argv, name", [(("stage", "stop"), "stage.stop"), (("record", "stop"), "record.stop")])
+def test_the_stops_never_wait_on_the_rig_lock(service, capsys, lock_path, argv, name):
+    # A make3d holds the lock for hours while the stage moves; its ESTOP must still go.
+    service.fake(name, {"sent": True})
+    with open(lock_path, "a") as handle:
+        ctl.fcntl.flock(handle, ctl.fcntl.LOCK_EX | ctl.fcntl.LOCK_NB)
+        code, (out,) = _ctl(capsys, *argv, "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_OK and "rigLock" not in out
+    assert [call[0] for call in service.calls] == [name]
+
+
+@needs_flock
 def test_lock_held_with_nothing_holding_it_exits_4(service, capsys, lock_path):
-    service.fake("stage.stop", {"sent": True})
-    code, (out,) = _ctl(capsys, "stage", "stop", "--lock-held", "--port", str(service.port), "--rig-lock", lock_path)
+    service.fake("stage.home", {"sent": True}, confirm=("motion",))
+    code, (out,) = _ctl(capsys, "stage", "home", "--confirm-motion", "--lock-held", "--port", str(service.port),
+                        "--rig-lock", lock_path)
     assert code == ctl.EXIT_LOCK_BUSY and "nothing holds" in out["error"]
+    assert service.calls == []
+
+
+@needs_flock
+def test_a_lock_file_that_cannot_be_opened_exits_4(service, capsys, tmp_path):
+    service.fake("stage.home", {"sent": True}, confirm=("motion",))
+    code, (out,) = _ctl(capsys, "stage", "home", "--confirm-motion", "--port", str(service.port),
+                        "--rig-lock", str(tmp_path))  # a directory
+    assert code == ctl.EXIT_LOCK_BUSY and "cannot open the rig lock" in out["error"]
     assert service.calls == []
 
 
@@ -180,8 +202,10 @@ def test_a_mutating_command_holds_the_lock_while_it_runs(service, capsys, lock_p
                 held.append(True)
         return {}
 
-    monkeypatch.setitem(remote_commands.COMMANDS, "stage.stop", RemoteCommand("stage.stop", probe, frozenset(), False))
-    code, (out,) = _ctl(capsys, "stage", "stop", "--port", str(service.port), "--rig-lock", lock_path)
+    monkeypatch.setitem(remote_commands.COMMANDS, "pellet.load",
+                        RemoteCommand("pellet.load", probe, frozenset({"motion"}), False))
+    code, (out,) = _ctl(capsys, "pellet", "load", "--confirm-motion", "--port", str(service.port),
+                        "--rig-lock", lock_path)
     assert code == ctl.EXIT_OK and out["rigLock"] == "taken" and held == [True]
 
 

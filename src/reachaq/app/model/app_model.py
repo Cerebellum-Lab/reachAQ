@@ -10431,6 +10431,12 @@ class AppModel(ObservableObject):
                 self.on_error("AppModelStatus change error",
                               f"Target status {target_status} not valid for source status {before_status}")
                 return False
+            # A refresh rebinds the hardware this start would open; the GUI disables Run
+            # during its own, and a local API refresh holds the same lock (operator_actions).
+            from reachaq.app.model.operator_actions import REFRESH_IN_PROGRESS, refresh_in_progress
+            if refresh_in_progress():
+                logger.error("Acquisition not started: %s", REFRESH_IN_PROGRESS)
+                return False
             if not self._acquisition.begin_start():
                 logger.warning("Acquisition already starting")
                 return False

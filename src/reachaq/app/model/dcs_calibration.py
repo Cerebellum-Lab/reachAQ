@@ -160,6 +160,15 @@ class DcsCapture:
             self._recording = False
             self._finish()
 
+    def cancel(self) -> None:
+        """Stop collecting and cancel the timeout, so on_done is not called from here on (the
+        window closing). stop() still gives the samples and delivery back."""
+        self._recording = False
+        with self._done_lock:
+            self._done = True
+        if self._timer is not None:
+            self._timer.cancel()
+
     def stop(self) -> DcsSamples:
         logger.notice("finished diamond-triangle calibration")
         self._recording = False

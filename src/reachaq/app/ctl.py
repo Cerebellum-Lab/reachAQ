@@ -19,7 +19,7 @@ Commands that change anything take the rig exclusive lock (``flock -n`` on
 /tmp/reachaq-rig-exclusive.lock) for as long as they run, and exit 4 when another
 holder has it. Inside a sequence already wrapped in ``flock``, pass ``--lock-held``:
 the lock is then checked to be held, not taken. Read-only commands (instances,
-status, watch, calib list) never take it.
+status, watch, calib list) and the stops (stage stop, record stop) never take it.
 
 Exit codes:
 
@@ -80,6 +80,8 @@ CONFIRMATIONS = {
 }
 
 READ_ONLY = {"instances", "status", "watch", "calib.list"}
+#: Never wait on the rig lock: stopping must work while a long job (make3d) holds it.
+STOPS = {"stage.stop", "record.stop"}
 
 
 class CtlError(Exception):
@@ -106,7 +108,11 @@ def rig_lock(path: Path, *, held: bool) -> Iterator[str]:
         yield "unsupported"
         return
     path = Path(path)
-    with open(path, "a") as handle:
+    try:
+        handle = open(path, "a")
+    except OSError as err:
+        raise CtlError(f"cannot open the rig lock {path}: {err}", EXIT_LOCK_BUSY) from None
+    with handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             taken = True
@@ -167,7 +173,8 @@ def request(client, command: str, data: Dict[str, Any], *, timeout: float, api_c
             first = client.wait_response(nonce, timeout=timeout)
     except queue.Empty:
         raise CtlError(f"{command}: no answer within {timeout:.0f} s; the app may still be running it "
-                       "(reachaq-ctl status / watch)", EXIT_TIMEOUT) from None
+                       "and the rig lock is released (reachaq-ctl status / watch; stage stop to halt motion)",
+                       EXIT_TIMEOUT) from None
     return _outcome(command, first)
 
 
@@ -264,12 +271,15 @@ def run(args) -> int:
                        EXIT_USAGE)
     data["confirm"] = _confirmations(args)
     timeout = args.timeout if args.timeout is not None else LONG_TIMEOUTS.get(command, DEFAULT_TIMEOUT)
+    if command == "calib.dcs" and args.timeout is None:
+        # The capture, its 30 s timeout for too few offsets, and the save and reload.
+        timeout = args.duration + 30.0 + LONG_TIMEOUTS["calib.dcs"]
 
     def call():
         with connect(args) as client:
             return request(client, command, data, timeout=timeout)
 
-    if command in READ_ONLY:
+    if command in READ_ONLY or command in STOPS:
         payload = call()
     else:
         with rig_lock(args.rig_lock, held=args.lock_held) as lock:
