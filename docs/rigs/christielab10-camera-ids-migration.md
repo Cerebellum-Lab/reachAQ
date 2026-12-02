@@ -1,7 +1,8 @@
 # christielab10: camera ids, motor-frame 3D and the DCS redo (deploy note)
 
-For the deploy of `feat/camera-independence` on christielab10. The rig runs v4.1.0, system
-configuration version 59, with 3D calibration 758099ae active (session003, left, right and camera4).
+For the deploy of `feat/camera-independence` on christielab10. The rig runs v4.1.0 (04cf182d), system
+configuration version 59, with 3D calibration 64ad82d7 active (2026-12-02, left, right and camera4;
+stimCam was not connected) and live 3D on.
 
 ## 1. Camera names change: old name → new id
 
@@ -20,19 +21,21 @@ is the old `right`. New session files are `<prefix>camera1.mp4` … `<prefix>cam
 columns `frame_present_camera1…4`, metadata keys `camera1…4`. Sessions recorded before keep their
 old names, and every reader reads both.
 
-Unchanged: the primary camera is still the old `left` (now `camera3`); calibration 758099ae matches
+Unchanged: the primary camera is still the old `left` (now `camera3`); calibration 64ad82d7 matches
 every camera by serial, so it stays valid; the legacy left-right pair (if a legacy calibration is
 ever activated again) is still the cameras in slots 0 and 1, now camera3 and camera4.
 
 ## 2. Deploy steps
 
-**First, a calibration that fits.** On 2026-11-30, 758099ae no longer fitted christielab10: the
-stage-scale capture triangulated the ChArUco board through it at about 16 px RMS (0.42 px when it
-was made on 2026-11-25). A static check found that the cameras moved (every pair by 0.25-0.65° and
-0.5-1.4 mm, likely a common ~1° turn of the camera assembly against the stage) while the intrinsics
-held. Order: tighten the camera mounts and stage base; recapture a 3-camera calibration and
-activate it; then this deploy. Do steps 5 and later (the DCS redo) only on that calibration; a DCS
-measured on 758099ae would go stale anyway when the new one is activated.
+**The calibration is done.** On 2026-11-30 the previous calibration, 758099ae, no longer fitted
+christielab10 (the cameras had moved, about 16 px RMS on the ChArUco board). The camera mount was
+replaced (v18) and the stage put on rigid spacers, and 64ad82d7 was captured and activated on
+2026-12-02 (quality WARN only for the stage scale, motor_scale_dev 0.0169); 758099ae stays in the
+library for rollback, and the state before activation is in
+`~/deploy-backups/20261202-calib-activate-64ad82d7/`. The diamond and triangle markers were
+installed the same day, and Ben ran Calibrate Coordinate System on v4.1.0 against 64ad82d7 with the
+stage parked at (0.47, 19.0, 5.98). That DCS records calibration id 64ad82d7 but no frame, so after
+this deploy it is out of date (step 5).
 
 **Before any stage motion** (the recapture and the DCS redo both move the stage): home every axis.
 The pellet board was migrated to its new boot chain on 2026-11-30 (pellet 2.4.0, capability bit 9,
@@ -54,17 +57,20 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    from calibration** gives camera4, left, right; put stimCam first by hand — and **Confirm order**).
 4. Start the app. No "Camera order" warning should appear; the camera panels read
    "camera1 · stimCam", "camera2 · camera4", "camera3 · left", "camera4 · right".
-5. **Switch live 3D on and redo the coordinate system.** christielab10 has `live3d: false` in
-   `~/reachAQ/calibrations/settings.yaml` today. Switch it on (Preferences → Behavior → Live 3D),
-   then run Tools → Calibrate Coordinate System. The current `diamond_triangle_offset.yaml` records
-   no calibration id and no frame, so under 758099ae it is out of date: while live 3D is on, Record
+5. **Switch live 3D on and redo the coordinate system.** christielab10 already has `live3d: true` in
+   `~/reachAQ/calibrations/settings.yaml` (Preferences → Behavior → Live 3D); run Tools → Calibrate
+   Coordinate System. The current `diamond_triangle_offset.yaml` (written by v4.1.0 on 2026-12-02)
+   records calibration id 64ad82d7 but no frame, and its raw 3D is in v4.1.0's left-right frame, so
+   under 64ad82d7 it is out of date: while live 3D is on, Record
    stays blocked until the redo (with live 3D off a stale DCS does not block Record, except for an
    ordered protocol, but the drift monitor and DCS moves stay unavailable). With the stage-scale
    correction deployed, add `stage_axis_scale` to the same settings file and restart first
    (`docs/rigs/christielab10.md`), so that the redo also records `stage_scale`. The redo writes `frame: motor` into the DCS
    configuration and the offsets file
-   (`~/reachAQ/calibrations/.offsets/758099ae…/camera_offsets-<UTC>.pkl`), and records the
-   calibration id.
+   (`~/reachAQ/calibrations/.offsets/64ad82d7…/camera_offsets-<UTC>.pkl`), and records the
+   calibration id. The redo samples the stage's reported position and the live diamond; it does not
+   move the stage, so it can be done where the stage is parked (with the pellet board connected and
+   homed).
 6. If a stimulation camera with a serial is attached to slot 3 later, its key changes from `slot3`
    to the serial: the app then warns that the order changed; confirm it again in Preferences.
 
@@ -88,6 +94,6 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
 
 v4.1.0 refuses a version-60 configuration. To roll back: restore
 `system_configuration.yaml.bak-before-v60` (version 59), then the code. A DCS redone after the deploy
-(`frame: motor`) is read by v4.1.0 as an ordinary DCS for 758099ae, but its raw coordinates are in
+(`frame: motor`) is read by v4.1.0 as an ordinary DCS for 64ad82d7, but its raw coordinates are in
 the motor frame, not the left-right frame v4.1.0 uses: **redo the DCS after a rollback.** Sessions
 recorded meanwhile keep their camera1..4 names; v4.1.0's offline analysis does not read them.
