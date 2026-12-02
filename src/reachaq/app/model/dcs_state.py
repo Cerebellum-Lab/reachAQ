@@ -18,11 +18,17 @@ against any id of that lineage fits it.
 
 import math
 from enum import Enum
-from typing import Iterable, Mapping, Optional, Tuple
+from pathlib import Path
+from typing import Dict, Iterable, Mapping, Optional, Tuple
+
+import yaml
 
 from reachaq.core.diamond_triangle_config import STAGE_SCALE_BOUND, DiamondTriangleOffsetConfig
 from reachaq.core.logging import get_verbose_logger
-from reachaq.inference.multires_calibration.store import CalibrationIndex
+from reachaq.inference.multires_calibration.library import (
+    ACTIVE_FILE, active_id, fit_lineage, library_root, read_settings, settings_path,
+)
+from reachaq.inference.multires_calibration.store import CalibrationIndex, is_multires_calibration, load_index
 from reachaq.inference.triangulation import MOTOR_FRAME_MARKER
 
 logger = get_verbose_logger(__name__)
@@ -192,3 +198,115 @@ def stage_scale_reason(cfg: DiamondTriangleOffsetConfig, active_index: Calibrati
     if not all(math.isclose(a, b, rel_tol=1e-9) for a, b in zip(cfg.stage_scale, expected)):
         return STAGE_SCALE_RECORDING_BLOCKER
     return None
+
+
+#: Why DCS-valued moves refuse when there is no DCS file at all.
+NO_DCS_FILE = "There is no coordinate system file"
+
+
+def dcs_usability(cfg: Optional[DiamondTriangleOffsetConfig], load_error: Optional[str],
+                  active_index: Optional[CalibrationIndex], same_fit_ids: Iterable[str] = (),
+                  settings: Optional[Mapping] = None) -> Tuple[DcsState, Optional[str]]:
+    """(the state of the DCS file as loaded, why it is STALE or None): the one decision the
+    acquisition app (refresh_dcs_state) and the pellet-delivery tool both take.
+
+    A file that exists but cannot be used (`load_error`, from load_config_or_error) or that
+    loaded but is not fully valid is STALE with DCS_FILE_UNUSABLE and the reason, never taken
+    as no DCS. Otherwise dcs_state and stale_reason decide (calibration id and fit lineage,
+    frame, stage scale)."""
+    unusable_file = load_error or invalid_file_reason(cfg)
+    if unusable_file:
+        return DcsState.STALE, f"{DCS_FILE_UNUSABLE} ({unusable_file})"
+    return (dcs_state(cfg, active_index, same_fit_ids, settings),
+            stale_reason(cfg, active_index, same_fit_ids, settings))
+
+
+def unreadable_settings(path: Path) -> Optional[str]:
+    """Why the library settings file at `path` cannot be read as a mapping; None when it is
+    missing, empty, or reads. read_settings gives {} for all of these alike."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as err:
+        return f"{type(err).__name__}: {err}"
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as err:
+        return f"YAML error: {' '.join(str(err).split())[:200]}"
+    if data is None or isinstance(data, dict):
+        return None
+    return f"not a mapping ({type(data).__name__})"
+
+
+def stage_scale_settings(root: Path, settings: Optional[Mapping] = None) -> Dict:
+    """The stage-scale part of the library settings in `root` (read_settings, or `settings`
+    as already read), as stage_scale_of takes it: {STAGE_SCALE_SETTING: value} when set,
+    {SETTINGS_UNREADABLE: why} when the file exists but cannot be read, else {}."""
+    if settings is None:
+        settings = read_settings(root)
+    if STAGE_SCALE_SETTING in settings:
+        return {STAGE_SCALE_SETTING: settings[STAGE_SCALE_SETTING]}
+    if not settings:
+        # read_settings gives {} for a missing, empty or unreadable file alike; only the
+        # last hides a stage_axis_scale, and a DCS redo would then record the wrong scale.
+        unreadable = unreadable_settings(settings_path(root))
+        if unreadable:
+            return {SETTINGS_UNREADABLE: unreadable}
+    return {}
+
+
+def same_fit_ids(root: Path, index: Optional[CalibrationIndex],
+                 cfg: Optional[DiamondTriangleOffsetConfig]) -> Tuple[str, ...]:
+    """The ids with the library calibration `index`'s fit (library.fit_lineage): its own
+    ancestors with the same sensor/fit.yaml, and the DCS's calibration when `index` is among
+    that one's ancestors (a DCS redone on a reference copy, its parent made active again)."""
+    if index is None:
+        return ()
+    ids = fit_lineage(root, index.id)
+    measured = None if cfg is None else cfg.calibration_id
+    if measured and measured not in ids and index.id in fit_lineage(root, measured):
+        ids += (measured,)
+    return ids
+
+
+def active_library_index(config_dir: Path) -> Tuple[Optional[CalibrationIndex], Optional[str]]:
+    """(the index of the library's active calibration, None) for a tool that reads the
+    library without changing it; index None for a legacy entry, and for an entry whose
+    calibration.yaml does not read as a format-2/3 one (is_multires_calibration), as the
+    acquisition app takes it too. (None, why) when there is no usable active calibration: no
+    active.yaml (the acquisition app imports and activates on its first start; this never
+    does), an unreadable pointer, or a format-2/3 index that does not load."""
+    root = library_root(Path(config_dir).expanduser())
+    if not (root / ACTIVE_FILE).is_file():
+        return None, f"there is no active 3D calibration in {root} (start reachAQ once)"
+    calibration_id = active_id(root)
+    if calibration_id is None:
+        return None, f"the active 3D calibration in {root} cannot be read"
+    folder = root / calibration_id
+    if not is_multires_calibration(folder):
+        return None, None  # a legacy calibration: no index
+    try:
+        return load_index(folder), None
+    except Exception as error:
+        return None, f"the active 3D calibration {calibration_id} cannot be read: {error}"
+
+
+def library_dcs_gate(config_dir: Path, dcs_path: Path) -> Tuple[Optional[DiamondTriangleOffsetConfig], Optional[str]]:
+    """(the DCS configuration at `dcs_path` if it may convert moves, None) or (None, why not),
+    taken against the active calibration of the library under `config_dir` as the acquisition
+    app takes it (dcs_usability), for a tool that loads the DCS file on its own: the
+    pellet-delivery tool. Live 3D is the acquisition app's own hold and is not part of it.
+    The settings are read now; the app reads them at its last calibration load, so after an
+    edit of settings.yaml the two agree once the app has reloaded (its DCS records its scale)."""
+    cfg, load_error = DiamondTriangleOffsetConfig.load_config_or_error(dcs_path)
+    if cfg is None and load_error is None:
+        return None, NO_DCS_FILE
+    index, unresolved = active_library_index(config_dir)
+    if unresolved is not None:
+        return None, f"Coordinate system cannot be checked: {unresolved}"
+    root = library_root(Path(config_dir).expanduser())
+    state, reason = dcs_usability(cfg, load_error, index, same_fit_ids(root, index, cfg), stage_scale_settings(root))
+    if state is DcsState.VALID:
+        return cfg, None
+    return None, reason or STALE_RECORDING_BLOCKER

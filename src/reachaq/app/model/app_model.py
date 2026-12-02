@@ -228,7 +228,7 @@ TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
 from reachaq.app.model.dcs_state import (
     DCS_FILE_UNUSABLE, ORDERED_PROTOCOL_DCS_BLOCKER, SETTINGS_UNREADABLE, STAGE_SCALE_SETTING,
-    STALE_RECORDING_BLOCKER, DcsState, dcs_state, invalid_file_reason, stale_reason,
+    STALE_RECORDING_BLOCKER, DcsState, dcs_usability, same_fit_ids, unreadable_settings,
 )
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
@@ -710,21 +710,8 @@ def _load_camera_offsets(
 
 
 def _unreadable_settings(path: Path) -> Optional[str]:
-    """Why the library settings file at `path` cannot be read as a mapping; None when it is
-    missing, empty, or reads. read_settings gives {} for all of these alike."""
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError) as err:
-        return f"{type(err).__name__}: {err}"
-    try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as err:
-        return f"YAML error: {' '.join(str(err).split())[:200]}"
-    if data is None or isinstance(data, dict):
-        return None
-    return f"not a mapping ({type(data).__name__})"
+    """dcs_state.unreadable_settings, looked up at call time (tests replace it here)."""
+    return unreadable_settings(path)
 
 
 def _readable_index(folder: Path) -> Optional[CalibrationIndex]:
@@ -2671,12 +2658,12 @@ class AppModel(ObservableObject):
         settings = read_settings(self.calibration_library_root)
         self._live_settings = settings
         # Read here, so the stage scale follows the same once-per-load rule (stage_scale_settings).
+        root = self.calibration_library_root
         stage_scale_settings = (
             {STAGE_SCALE_SETTING: settings[STAGE_SCALE_SETTING]} if STAGE_SCALE_SETTING in settings else {})
         if not settings:
-            # read_settings gives {} for a missing, empty or unreadable file alike; only the
-            # last hides a stage_axis_scale, and a DCS redo would then record the wrong scale.
-            unreadable = _unreadable_settings(settings_path(self.calibration_library_root))
+            # As dcs_state.stage_scale_settings, through _unreadable_settings.
+            unreadable = _unreadable_settings(settings_path(root))
             if unreadable:
                 stage_scale_settings = {SETTINGS_UNREADABLE: unreadable}
         # Assigned once, under the lock refresh_dcs_state reads it with: never an empty
@@ -3647,16 +3634,11 @@ class AppModel(ObservableObject):
             same_fit = self._same_fit_ids(loaded)
             settings = self._stage_scale_settings  # read with the calibration, not here
             prev_reason = self._dcs_stale_reason
-            unusable_file = algo.dcs_load_error or invalid_file_reason(loaded)
-            if unusable_file:
-                # A DCS file that exists but cannot be used (it did not load, or loaded but is not
-                # fully valid) is held off like a stale one, not taken as no DCS: DCS positions are
-                # kept, and DCS-valued moves and ordered-protocol trials refuse.
-                state = DcsState.STALE
-                self._dcs_stale_reason = f"{DCS_FILE_UNUSABLE} ({unusable_file})"
-            else:
-                state = dcs_state(loaded, self._active_calibration_index, same_fit, settings)
-                self._dcs_stale_reason = stale_reason(loaded, self._active_calibration_index, same_fit, settings)
+            # The decision the pellet-delivery tool takes too: a file that exists but cannot be
+            # used is held off like a stale one, not taken as no DCS, so DCS positions are kept
+            # and DCS-valued moves and ordered-protocol trials refuse.
+            state, self._dcs_stale_reason = dcs_usability(
+                loaded, algo.dcs_load_error, self._active_calibration_index, same_fit, settings)
             prev, self._dcs_state = self._dcs_state, state
             # Held off while stale, and with live 3D off: there are no 3D offsets to measure against.
             algo.set_dcs_suppressed(state is DcsState.STALE or not self.live_3d_enabled)
@@ -3688,12 +3670,7 @@ class AppModel(ObservableObject):
         index, folder = self._active_calibration_index, self._active_calibration_dir
         if index is None or folder is None or not self._is_library_entry(folder):
             return ()
-        root = self.calibration_library_root
-        ids = fit_lineage(root, index.id)
-        measured = None if cfg is None else cfg.calibration_id
-        if measured and measured not in ids and index.id in fit_lineage(root, measured):
-            ids += (measured,)
-        return ids
+        return same_fit_ids(self.calibration_library_root, index, cfg)
 
     def _hand_dcs_to_hardware(self, cfg: Optional[DiamondTriangleOffsetConfig]) -> None:
         """Give the hardware the DCS configuration its consumers use: None while a stale one is

@@ -6,6 +6,8 @@ from functools import partial, partialmethod
 from pathlib import Path
 from typing import Optional
 
+from reachaq.app.model.dcs_state import library_dcs_gate
+from reachaq.app.model.user_preferences import stored_configuration_location
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 from reachaq.core import (ObservableObject, SystemMessageHandler, SystemCommandKind, MessageHandler, Motor,
                               EventManager, Offset3DTuple, MotorConfigurations, SystemStatusMessageKind)
@@ -30,6 +32,7 @@ class AppModel(ObservableObject):
         self,
         *,
         diamond_triangle_config_path: Path = DiamondTriangleOffsetConfig.DEFAULT_CONFIG_PATH,
+        configuration_location: Optional[Path] = None,
     ):
         super().__init__()
 
@@ -68,9 +71,40 @@ class AppModel(ObservableObject):
 
         self._travel_limits = None  # _alogus_travel_limits
 
-        # A file that cannot be used is logged and taken as none: DCS moves give NaN.
-        self._diamond_triangle_config, _ = DiamondTriangleOffsetConfig.load_config_or_error(
-            diamond_triangle_config_path)
+        # The DCS file and reachAQ's configuration location (its calibration library), None
+        # for the one reachAQ's preferences hold, read at each reload_dcs.
+        self._diamond_triangle_config_path = diamond_triangle_config_path
+        self._configuration_location = configuration_location
+        self._diamond_triangle_config: Optional[DiamondTriangleOffsetConfig] = None
+        self._dcs_unavailable_reason: Optional[str] = None
+        self.reload_dcs()
+
+    DCS_UNAVAILABLE_REASON = "dcs_unavailable_reason"
+
+    def reload_dcs(self) -> None:
+        """Load the DCS file and decide, as the acquisition app does (dcs_state.library_dcs_gate),
+        whether it may convert moves: measured against the active 3D calibration's fit, in its
+        frame and with its stage scale, and fully valid. Otherwise no DCS configuration is used
+        (DCS readouts are NaN and moves given in DCS refuse) and dcs_unavailable_reason says
+        why, until DCS is redone in reachAQ and this is reloaded (at connect, and before every move
+        given in DCS: pellet_control._to_motor). Motor moves are
+        not affected."""
+        try:
+            config_dir = self._configuration_location or stored_configuration_location()
+            cfg, reason = library_dcs_gate(config_dir, self._diamond_triangle_config_path)
+        except Exception as error:
+            logger.exception("could not check the coordinate system file")
+            cfg, reason = None, f"Coordinate system cannot be checked: {error}"
+        if reason:
+            logger.warning("Moves given in the coordinate system are refused: %s", reason)
+        prev = self._dcs_unavailable_reason
+        self._diamond_triangle_config, self._dcs_unavailable_reason = cfg, reason
+        self._on_property_changed(self.DCS_UNAVAILABLE_REASON, reason, prev)
+
+    @property
+    def dcs_unavailable_reason(self) -> Optional[str]:
+        """Why moves given in the coordinate system are refused; None when they convert."""
+        return self._dcs_unavailable_reason
 
     @property
     def user_settings(self) -> UserSettings:
@@ -270,8 +304,9 @@ class AppModel(ObservableObject):
 
     def _exec_xyz(self, value, *, system_cmd):
         if not math.isfinite(value):
-            # A DCS value with no usable DCS file converts to NaN (to_motor_coordinates).
-            logger.error("%s refused: %r is not a position (no usable coordinate system file?)", system_cmd, value)
+            # A DCS value with no usable DCS converts to NaN (to_motor_coordinates).
+            logger.error("%s refused: %r is not a position (%s)", system_cmd, value,
+                         self._dcs_unavailable_reason or "no usable coordinate system")
             return None
         return self._send_command(system_cmd, value, context=uuid.uuid4())
 
@@ -335,9 +370,8 @@ class AppModel(ObservableObject):
                 self.hardware_configuration = None
                 raise  # do not take any risk
 
-        #
-        self._diamond_triangle_config, _ = DiamondTriangleOffsetConfig.load_config_or_error(
-            DiamondTriangleOffsetConfig.DEFAULT_CONFIG_PATH)
+        # Again at every connect: DCS may have been redone, or a 3D calibration made, since.
+        self.reload_dcs()
 
         # only set it after having loaded motor config
         self.travel_limits = _alogus_travel_limits
