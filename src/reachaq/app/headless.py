@@ -80,12 +80,17 @@ def _exec_main(args, calib_dir=None):
         app_model.set_runtime_live_inference_override(args.live_inference)
 
     target_status = args.start_mode
-    if not app_model.capture_start(target_status=target_status):
+    # Idle opens no hardware (no pellet-board connect, so no home): the host only serves the
+    # local API until a client starts acquisition (reachaq-ctl capture start).
+    # capture_start refuses IDLE as a target, which stopped an idle host before it served.
+    from reachaq.app.model.app_model_status import AppModelStatus
+    if target_status != AppModelStatus.IDLE and not app_model.capture_start(target_status=target_status):
         logger.error("failed to start capture")
         app_model.on_close()
         return 1
 
-    logger.success("App is now running")
+    logger.success("App is now running" if target_status != AppModelStatus.IDLE
+                   else "App is idle; the local API is serving")
 
     app_model.on_activated()
 
@@ -104,6 +109,20 @@ def _exec_main(args, calib_dir=None):
     return exit_rc
 
 
+def _stop_on_terminate():
+    """`kill <pid>` (SIGTERM) and a hang-up (SIGHUP, the ssh session that started it closing)
+    stop the host as Ctrl-C does: on_close stops the camera, pose and NI-DAQ processes.
+    Without this they ended the main process alone, and its spawn children stayed behind
+    holding the cameras and /dev/nipalk. SIGKILL cannot be caught: never kill -9 the host."""
+    import signal
+
+    for name in ("SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        # A signal the caller ignores stays ignored: `nohup` keeps the host past the session.
+        if number is not None and signal.getsignal(number) is signal.SIG_DFL:
+            signal.signal(number, signal.default_int_handler)
+
+
 def parse_start_mode(value: str):
     from reachaq.app.model.app_model_status import AppModelStatus
     try:
@@ -120,6 +139,7 @@ def parse_start_mode(value: str):
 def main():
     faulthandler.enable()
     set_start_method("spawn")
+    _stop_on_terminate()
 
     # must be AFTER set_start_method before:
 

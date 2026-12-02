@@ -10,6 +10,20 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Changed
 
+- **Calibrate Coordinate System judges the averages it saves, not each frame.** Steady
+  keypoint jitter (0.2-0.7 mm per frame on christielab10) made the old gate, every per-frame
+  stdev under 0.2 mm, refuse every capture, although the mean was good to about 0.03 mm.
+  The new checks:
+  - each saved average must have a standard error of at most 0.05 mm;
+  - the stage must stand still;
+  - nothing may drift across the capture;
+  - no frame may be far off (2 mm);
+  - the markers must be seen in at least half of the frames.
+
+  A refusal says which check failed, with the numbers. See
+  docs/acquisition/remote-control.md.
+- `reachaq-headless` stops cleanly on SIGTERM and SIGHUP, as on Ctrl-C. Its camera, pose and
+  NI-DAQ processes no longer outlive it.
 - **Cameras are named camera1..N**, left to right as seen from behind the camera
   mount, from a serial-keyed `cameraOrder` in the system configuration (version
   60; version 59 still loads). Files, timing columns, metadata keys and all logic

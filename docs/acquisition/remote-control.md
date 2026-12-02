@@ -18,6 +18,14 @@ the operator GUI or a headless host is running:
   reachaq-headless --start-mode idle -c ~/reachAQ/system_configuration.yaml &
   ```
 
+Stop a headless host with Ctrl-C or `kill <pid>` (SIGTERM). A hang-up (SIGHUP) stops it the
+same way, unless it was started with `nohup`. All three stop its camera, pose and NI-DAQ
+processes. Never `kill -9` it: the spawned processes would stay behind holding the cameras and
+`/dev/nipalk`.
+
+If that happened, find them by `multiprocessing.spawn` in `ps`, not by `reachaq`, and kill them
+by PID.
+
 The client finds the instance through the local API's discovery record. When a `--simulate`
 instance runs beside the rig's, pass `--instance rig` or `--instance simulated`. `--port`
 skips discovery.
@@ -109,7 +117,7 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
 | `calib make3d [--cameras a,b,c] [--move-list handwritten\|scout] [--rescout] [--accept-scout-advice] [--activate never\|if-pass\|always]` | motion | Make 3D calibration. See below. |
 | `stage stop` | none | ESTOP every axis now. |
 | `stage home` | motion | Hardware Control ▸ Home. After a STOP it releases the latch. |
-| `stage set X Y Z [--dcs]` | motion | Sets the send position, as Hardware Control's Set buttons do. Values are in motor mm, 0 to 35. With `--dcs` they are DCS mm, which needs a valid, current coordinate system. |
+| `stage set X Y Z [--dcs]` | motion | Sets the send position, as Hardware Control's Set buttons do. Values are in motor mm, 0 to 35. With `--dcs` they are DCS mm, which needs a valid, current coordinate system. It only stores the position: nothing moves until `pellet send`. The board's acknowledgement is not arrival either; `status` shows `position` once the stage stops. |
 | `pellet load\|send\|retract\|release\|cover` | motion | The Compound Move buttons. |
 
 `--timeout S` sets how long a command waits for its result. By default a command waits 30 s,
@@ -121,7 +129,8 @@ and a long job (capture, refresh, `calib dcs`, `calib make3d`) waits until it en
 
 1. Captures the diamond-to-triangle offset from live pose for `--duration` seconds (3 by
    default, at most 60). The 30 s timeout ends it early when too few offsets come.
-2. Refuses too little data or noisy data.
+2. Checks the capture (see "The DCS checks" below). A refusal names the check that failed,
+   and the JSON's `data.stats` gives the capture's numbers. A result has them too.
 3. Saves the configuration beside the active 3D calibration.
 4. Reloads that calibration, so the DCS applies at once.
 
@@ -139,6 +148,28 @@ is a refusal.
 
 DCS itself moves nothing. The code is `src/reachaq/app/model/dcs_calibration.py`, which the
 GUI calls too.
+
+#### The DCS checks
+
+Keypoint jitter is steady and unbiased. On christielab10 (2026-12-02, 1501 frames with the
+stage still) it was 1-3.6 px in the 256 px model input, or 0.2-0.7 mm per frame in 3D, with
+no outliers, while the mean was good to about 0.03 mm.
+
+So the saved averages are judged by their standard error (per-frame stdev / sqrt(n)). The
+per-frame spread is not the test: the gate before 2026-12-02, every per-frame stdev under
+0.2 mm, refused every capture. The checks, in order, with their reason in the
+`calibrationDcsFailed` event:
+
+| Reason | Refused when |
+|---|---|
+| `MissingData` | fewer than 3 offsets or 10 diamond locations |
+| `LowDetection` | the markers were seen in less than half of the capture's pose frames |
+| `StageMoved` | the reported stage position spread more than 0.05 mm |
+| `NoisyData` | a per-frame stdev above 2 mm (mis-detection, not jitter) |
+| `Drift` | the offset or the diamond moved more than 0.2 mm between the capture's two halves, and by more than 3 times that shift's standard error |
+| `NoisyData` | the standard error of the offset or of the diamond is above 0.05 mm; a longer `--duration` lowers it |
+
+The limits are `DCS_*` in `dcs_calibration.py`.
 
 ### Make 3D calibration
 
