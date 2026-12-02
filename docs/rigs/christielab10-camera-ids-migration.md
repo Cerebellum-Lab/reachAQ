@@ -33,9 +33,10 @@ replaced (v18) and the stage put on rigid spacers, and 64ad82d7 was captured and
 2026-12-02 (quality WARN only for the stage scale, motor_scale_dev 0.0169); 758099ae stays in the
 library for rollback, and the state before activation is in
 `~/deploy-backups/20261202-calib-activate-64ad82d7/`. The diamond and triangle markers were
-installed the same day, and Ben ran Calibrate Coordinate System on v4.1.0 against 64ad82d7 with the
-stage parked at (0.47, 19.0, 5.98). That DCS records calibration id 64ad82d7 but no frame, so after
-this deploy it is out of date (step 5).
+installed the same day, and a DCS was run on v4.1.0 against 64ad82d7 (through an offscreen driver,
+not from the GUI) with the stage parked at (0.47, 19.0, 5.98). **That DCS is unusable:** the live
+pose model `N_full_p36` misplaces the new markers, so it measured the wrong points (step 5). It also
+records no frame, so after this deploy the app reports it out of date as well.
 
 **Before any stage motion** (the recapture and the DCS redo both move the stage): home every axis.
 The pellet board was migrated to its new boot chain on 2026-11-30 (pellet 2.4.0, capability bit 9,
@@ -57,16 +58,18 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    from calibration** gives camera4, left, right; put stimCam first by hand — and **Confirm order**).
 4. Start the app. No "Camera order" warning should appear; the camera panels read
    "camera1 · stimCam", "camera2 · camera4", "camera3 · left", "camera4 · right".
-5. **Live 3D off; the coordinate-system redo waits for a retrained pose model.** On 2026-12-02
+5. **Live 3D off; the coordinate-system redo is deferred to its own step.** On 2026-12-02
    the live pose model (`N_full_p36`) did not land on the newly installed diamond, star and
    triangle markers in any camera: its detections sit beside them, tens of preset px off, while
    64ad82d7 itself fits to 0.2 px. Any DCS measured with it, including the one v4.1.0 wrote that day,
-   measures the wrong points. So, with the app closed, back up
+   measures the wrong points: treat the existing DCS as unusable, not only out of date. So, with the
+   app closed, back up
    `~/reachAQ/calibrations/settings.yaml` and set `live3d: false` in it (Ben, 2026-12-02); Record
    then runs on 2D pose. With live 3D off, the stale DCS does not block Record, except for an
    ordered protocol, but the drift monitor and DCS moves stay unavailable.
 
-   Once a retrained model tracks the markers, switch live 3D on and run Tools → Calibrate Coordinate
+   The redo waits for a retrained or replacement pose model that Ben has approved, and is then done
+   as a step of its own: switch live 3D on and run Tools → Calibrate Coordinate
    System. The current `diamond_triangle_offset.yaml` (written by v4.1.0 on 2026-12-02) records
    calibration id 64ad82d7 but no frame, and its raw 3D is in v4.1.0's left-right frame, so under
    64ad82d7 it is out of date ("measured by an earlier version, in a different 3D frame"); while
@@ -76,11 +79,11 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    configuration and the offsets file
    (`~/reachAQ/calibrations/.offsets/64ad82d7…/camera_offsets-<UTC>.pkl`), and records the
    calibration id.
-   - **Stage motion:** the redo itself only samples the stage's reported position and the live
-     diamond, but connecting the pellet board (every app start with the controller enabled, and
-     every hardware refresh) homes the stage to (0, 0, 0). So starting the app is stage motion, and
-     a DCS at another position needs a move there (move, not set: set only stores the send
-     position).
+   - **Stage motion, Ben's go required:** the redo itself only samples `hardware.last_position`
+     and the live diamond and commands no move, but opening the app with the pellet board
+     connected (and every hardware refresh) homes the stage to (0, 0, 0), and getting it back to
+     the park position needs move_x/y/z (set_x/y/z only store the send position). Both are stage
+     motion: ask Ben before starting the app for the redo and before the move.
    - **Noise gate:** with the markers installed, the live per-frame spread of the diamond-triangle
      offset is about 0.5 mm per axis, above the stock 0.2 mm limit, so every redo fails "too
      noisy" until the gate tests the standard error of the mean instead (Ben's decision,
