@@ -148,8 +148,9 @@ only conversion outside it, and it moves onto the same per-axis factor.
   calibration and `settings.yaml` from reachAQ's library (the configuration location in
   reachAQ's preferences), without importing or activating anything, and applies
   `dcs_usability`, the function `refresh_dcs_state` uses (calibration id and fit lineage,
-  frame, stage scale, unusable or not fully valid file). It checks at start and at every
-  connect. A DCS the app would not use converts nothing: its DCS readouts are NaN, and a
+  frame, stage scale, unusable or not fully valid file). It checks at start, at every
+  connect and before every move given in DCS, so a calibration made or DCS redone while it
+  stays connected is taken at the next move. A DCS the app would not use converts nothing: its DCS readouts are NaN, and a
   move given in DCS is refused with the app's reason (also when there is no DCS file or no
   readable active calibration). Motor moves are unaffected. Live 3D is the acquisition
   app's own hold and does not apply to the tool, which has no 3D.
