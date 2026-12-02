@@ -688,13 +688,15 @@ class MainWindow(QMainWindow):
         offsets: List[Offset3DTuple],  # diamond-triangle offsets (inference coordinate system)
         diamond_locs3d: List[Offset3DTuple],  # diamond loc3d (inference coordinate system)
         raw_diamond_3d: List[Offset3DTuple],
+        frames: int = 0,  # pose frames seen during the capture
     ):
         """Evaluate and save a finished capture (dcs_calibration), asking where to save over an
         existing file and saying how it went."""
         self._timer_calibrate_diamond_triangle.cancel()
         app_model = self._app_model
         samples = DcsSamples(positions=list(positions), offsets=list(offsets),
-                             diamond_locs3d=list(diamond_locs3d), raw_diamond_3d=list(raw_diamond_3d))
+                             diamond_locs3d=list(diamond_locs3d), raw_diamond_3d=list(raw_diamond_3d),
+                             frames=frames)
         try:
             measurement = evaluate_dcs(app_model, samples, post_event=self._post_api_event)
         except DcsFailure as failure:
@@ -776,6 +778,7 @@ class MainWindow(QMainWindow):
                 offsets=samples.offsets,
                 diamond_locs3d=samples.diamond_locs3d,
                 raw_diamond_3d=samples.raw_diamond_3d,
+                frames=samples.frames,
             )
         finally:
             capture.restore_status()

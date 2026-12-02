@@ -45,7 +45,12 @@ API_SET_SENDER = "API-Set"
 
 
 class CommandRefused(Exception):
-    """The command was not run; the message says why."""
+    """The command was not run, or did not succeed; the message says why, and `data` holds
+    what the caller needs to see that (a DCS capture's numbers)."""
+
+    def __init__(self, message: str, data: Any = None):
+        super().__init__(message)
+        self.data = data
 
 
 @dataclass(frozen=True)
@@ -283,7 +288,7 @@ def _calib_dcs(app_model, data):
         return run_dcs(app_model, duration=duration,
                        save_path=data.get("path"), overwrite=bool(data.get("overwrite")))
     except DcsFailure as err:
-        raise CommandRefused(str(err)) from err
+        raise CommandRefused(str(err), None if err.stats is None else {"stats": err.stats}) from err
 
 
 @_command("calib.make3d", confirm=(MOTION,), long_running=True,
@@ -388,7 +393,7 @@ def _run(app_model, request, command: RemoteCommand, data) -> ApiCommandRequestR
         result = command.handler(app_model, data)
     except CommandRefused as err:
         logger.warning("API %s refused: %s", command.name, err)
-        return _response(request, ApiCommandRequestResult.FAILED, message=str(err))
+        return _response(request, ApiCommandRequestResult.FAILED, message=str(err), data=err.data)
     except Exception as err:
         logger.exception("API %s failed: %s", command.name, err)
         return _response(request, ApiCommandRequestResult.EXCEPTION, message=f"{type(err).__name__}: {err}",

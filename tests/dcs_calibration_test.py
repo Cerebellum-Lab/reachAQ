@@ -85,12 +85,34 @@ def test_the_capture_ends_once_whether_by_timeout_or_duration(app_model, running
     assert done == [1]
 
 
+def _jittered(n, *, jitter=0.5, ramp=0.0, offset=Offset3DTuple(4.0, -33.0, -8.0),
+              raw=Offset3DTuple(3.0, -19.0, 0.5), positions=None, frames=0):
+    """`n` frames of steady keypoint jitter (+-jitter mm, alternating, so the per-frame stdev
+    is about `jitter`) around fixed values, with `ramp` mm of drift from first to last."""
+    def at(base, i):
+        delta = (jitter if i % 2 else -jitter) + ramp * i / max(n - 1, 1)
+        return Offset3DTuple(base.x + delta, base.y - delta, base.z + delta)
+    return DcsSamples(
+        positions=positions or [Offset3DTuple(7.0, 4.5, 6.5)] * n,
+        offsets=[at(offset, i) for i in range(n)],
+        diamond_locs3d=[Offset3DTuple(0.1, 0.2, 0.3)] * n,
+        raw_diamond_3d=[at(raw, i) for i in range(n)],
+        frames=frames,
+    )
+
+
 @pytest.mark.parametrize("samples, reason", [
     (DcsSamples(), "MissingData"),
-    (DcsSamples(positions=[Offset3DTuple(0, 0, 0), Offset3DTuple(5, 0, 0)] * 5,
-                offsets=[Offset3DTuple(1, 1, 1)] * 10,
-                diamond_locs3d=[Offset3DTuple(0, 0, 0)] * 10,
-                raw_diamond_3d=[Offset3DTuple(0, 0, 0)] * 10), "NoisyData"),
+    # The stage moving: its reported position spreads.
+    (_jittered(20, jitter=0.0, positions=[Offset3DTuple(0, 0, 0), Offset3DTuple(5, 0, 0)] * 10), "StageMoved"),
+    # Jitter the average cannot beat in so few frames: standard error 0.5 / sqrt(20) = 0.11 mm.
+    (_jittered(20), "NoisyData"),
+    # Far beyond jitter: mis-detection.
+    (_jittered(400, jitter=3.0), "NoisyData"),
+    # A steady 1 mm walk across the capture.
+    (_jittered(400, jitter=0.1, ramp=1.0), "Drift"),
+    # Markers in 100 of 400 frames.
+    (_jittered(100, frames=400), "LowDetection"),
 ])
 def test_bad_data_fails_with_its_event(app_model, samples, reason):
     events = []
@@ -192,3 +214,40 @@ def test_run_dcs_says_when_the_reload_fails(app_model, stale, dcs_path, instant_
     with pytest.raises(DcsFailure, match="could not be loaded: stereo_params.pickle is missing"):
         run_dcs(app_model, overwrite=True, post_event=lambda *args: None)
     assert dcs_path.exists()
+
+
+def test_steady_jitter_averaged_over_enough_frames_passes(app_model, stale):
+    # The rig's case: 0.5 mm per frame, which the old per-frame gate (0.2 mm) always refused.
+    measurement = evaluate_dcs(app_model, _jittered(400, frames=420), post_event=lambda *a: None)
+    stats = measurement.stats
+    assert max(stats["offset"]["stdev"]) == pytest.approx(0.5, abs=0.01)
+    assert max(stats["offset"]["standardError"]) < 0.03
+    assert stats["detectionRate"]["offset"] == pytest.approx(400 / 420, abs=0.001)
+    # The saved averages are the unrounded means.
+    assert measurement.measured_offset == pytest.approx(Offset3DTuple(4.0, -33.0, -8.0), abs=1e-9)
+
+
+def test_a_refusal_carries_the_numbers(app_model):
+    with pytest.raises(DcsFailure) as raised:
+        evaluate_dcs(app_model, _jittered(20), post_event=lambda *a: None)
+    stats = raised.value.stats
+    assert stats["offset"]["n"] == 20 and max(stats["offset"]["standardError"]) > 0.05
+    assert "known only to" in str(raised.value) and "--duration" in str(raised.value)
+
+
+def test_the_capture_counts_every_pose_frame(app_model, monkeypatch):
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    capture = DcsCapture(app_model, duration=60, timeout=60)
+    capture.start()
+    try:
+        capture._record(_pose())
+        capture._record(SimpleNamespace(get_parts_3d_offset=lambda a, b: None, locations_3d={}, raw_loc_3d={}))
+    finally:
+        samples = capture.stop()
+        capture.restore_status()
+    assert samples.frames == 2 and len(samples.offsets) == 1
+
+
+def test_run_dcs_reports_the_numbers(app_model, stale, dcs_path, instant_capture):
+    result = run_dcs(app_model, overwrite=True, post_event=lambda *args: None)
+    assert result["stats"]["offset"]["n"] == 10

@@ -10,10 +10,10 @@ offsets come), averages them, refuses noisy data, and saves the averaged configu
 beside the active 3D calibration, which is then reloaded so the DCS applies at once.
 """
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
-from itertools import chain
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -32,20 +32,40 @@ logger = get_verbose_logger(__name__)
 
 DEFAULT_DCS_DURATION = 3  # seconds of data captured
 DEFAULT_DCS_TIMEOUT = 30  # ends a capture that gets too few offsets
-DCS_NOISY_DISTANCE = 0.2  # a standard deviation at or above this (mm) is noisy data
 DCS_MIN_OFFSETS = 3
 DCS_MIN_DIAMOND_LOCATIONS = 10
+
+# The gate. Keypoint jitter is steady and unbiased: a still stage on christielab10 (1501
+# frames, 2026-12-02) gave 1-3.6 px in the 256 px model input, 0.2-0.7 mm per frame in 3D,
+# with no outliers, while the mean was good to about 0.03 mm. So what is saved, the average,
+# is judged by its standard error (per-frame stdev / sqrt(n)), not by the per-frame spread;
+# a longer --duration brings it down. The other checks catch what averaging cannot fix.
+#: Largest standard error (mm, per axis) of each saved average: the offset and the raw diamond.
+DCS_MAX_STANDARD_ERROR = 0.05
+#: Per-frame spread above this (mm, per axis) is mis-detection, not jitter.
+DCS_MAX_FRAME_STDEV = 2.0
+#: The stage must stand still: the reported motor position may not spread more than this (mm).
+DCS_MAX_STAGE_STDEV = 0.05
+#: A shift between the capture's first and second half (mm, per axis) larger than this, and
+#: than 3 times its own standard error, is drift (the stage, the board or a camera moving).
+DCS_MAX_DRIFT = 0.2
+#: The markers must be seen in at least this share of the capture's pose frames.
+DCS_MIN_DETECTION_RATE = 0.5
+#: Before 2026-12-02 every per-frame stdev had to stay under this; kept for the view's name.
+DCS_NOISY_DISTANCE = 0.2
 
 PostEvent = Callable[..., Any]
 
 
 class DcsFailure(Exception):
     """The run measured nothing usable, or could not save it. `reason` is the
-    calibrationDcsFailed event's reason, None when no event is posted for it."""
+    calibrationDcsFailed event's reason, None when no event is posted for it; `stats` are the
+    capture's numbers when it was measured (dcs_statistics)."""
 
-    def __init__(self, message: str, reason: Optional[str] = None):
+    def __init__(self, message: str, reason: Optional[str] = None, stats: Optional[Dict[str, Any]] = None):
         super().__init__(message)
         self.reason = reason
+        self.stats = stats
 
 
 @dataclass
@@ -54,6 +74,8 @@ class DcsSamples:
     offsets: List[Offset3DTuple] = field(default_factory=list)  # diamond-to-triangle, inference coordinates
     diamond_locs3d: List[Offset3DTuple] = field(default_factory=list)
     raw_diamond_3d: List[Offset3DTuple] = field(default_factory=list)
+    #: Pose frames seen during the capture, markers or not; 0 when not counted.
+    frames: int = 0
 
 
 @dataclass(frozen=True)
@@ -64,6 +86,8 @@ class DcsMeasurement:
     raw_diamond_coord: Offset3DTuple
     stage_scale: Offset3DTuple
     calibration_index: Any  # CalibrationIndex or None (legacy)
+    #: The capture's numbers (dcs_statistics).
+    stats: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +168,7 @@ class DcsCapture:
         if not self._recording:
             return
         samples = self.samples
+        samples.frames += 1
         if len(samples.offsets) > 2 and self._timer is not None:
             self._timer.cancel()
         new_offset = pose_response.get_parts_3d_offset(SceneElement.Diamond, SceneElement.Triangle)
@@ -184,34 +209,109 @@ class DcsCapture:
             self._app_model.status = self._prev_status
 
 
+def _axes(value) -> List[float]:
+    return [round(float(v), 4) for v in value]
+
+
+def _series(values: List[Offset3DTuple]) -> Dict[str, Any]:
+    """Mean, per-frame stdev, standard error of the mean and first-to-second-half drift of
+    `values`, per axis. The drift's own standard error says whether it is more than jitter."""
+    n = len(values)
+    mean, stdev = calculate_std_dev_manual(values)
+    result = {"n": n, "mean": _axes(mean), "stdev": _axes(stdev),
+              "standardError": _axes(Offset3DTuple(*(s / math.sqrt(n) for s in stdev)))}
+    if n >= 4:
+        first, second = values[:n // 2], values[n // 2:]
+        (m1, s1), (m2, s2) = calculate_std_dev_manual(first), calculate_std_dev_manual(second)
+        result["drift"] = _axes(Offset3DTuple(*(b - a for a, b in zip(m1, m2))))
+        result["driftStandardError"] = _axes(Offset3DTuple(*(
+            math.sqrt(a * a / len(first) + b * b / len(second)) for a, b in zip(s1, s2))))
+    return result
+
+
+def dcs_statistics(samples: DcsSamples) -> Dict[str, Any]:
+    """The capture's numbers, as the refusal or the result reports them (mm)."""
+    stats: Dict[str, Any] = {
+        "frames": samples.frames,
+        "position": _series(samples.positions),
+        "offset": _series(samples.offsets),
+        "rawDiamond": _series(samples.raw_diamond_3d),
+    }
+    if samples.frames:
+        stats["detectionRate"] = {
+            "offset": round(len(samples.offsets) / samples.frames, 3),
+            "rawDiamond": round(len(samples.raw_diamond_3d) / samples.frames, 3),
+        }
+    return stats
+
+
+def _stability_refusal(stats: Dict[str, Any]):
+    """(reason, message) for the first check `stats` fails, or (None, None).
+
+    The markers must be seen, the stage must stand still, no frame may be far off (a
+    mis-detection, not jitter), nothing may drift across the capture, and each saved average
+    must be known to DCS_MAX_STANDARD_ERROR."""
+    rates = stats.get("detectionRate") or {}
+    low = {name: rate for name, rate in rates.items() if rate < DCS_MIN_DETECTION_RATE}
+    if low:
+        return "LowDetection", (
+            f"the markers were seen in too few frames ({low}, at least {DCS_MIN_DETECTION_RATE} needed); "
+            "make sure the pellet is presented and the triangle is visible in both cameras")
+    moved = max(stats["position"]["stdev"])
+    if moved > DCS_MAX_STAGE_STDEV:
+        return "StageMoved", (
+            f"the stage moved during the capture (position stdev {moved:.3f} mm, at most "
+            f"{DCS_MAX_STAGE_STDEV} mm); wait for it to stop and retry")
+    saved = ("offset", "rawDiamond")
+    spread = max(max(stats[key]["stdev"]) for key in saved)
+    if spread > DCS_MAX_FRAME_STDEV:
+        return "NoisyData", (
+            f"the frames spread {spread:.3f} mm, more than jitter (at most {DCS_MAX_FRAME_STDEV} mm): "
+            "a marker is being mis-detected; check the views and retry")
+    for key in saved:
+        series = stats[key]
+        for drift, error in zip(series.get("drift", ()), series.get("driftStandardError", ())):
+            if abs(drift) > DCS_MAX_DRIFT and abs(drift) > 3 * error:
+                return "Drift", (
+                    f"the {key} drifted {drift:.3f} mm across the capture (at most {DCS_MAX_DRIFT} mm): "
+                    "the stage, the board or a camera moved; retry once it is still")
+    error = max(max(stats[key]["standardError"]) for key in saved)
+    if error > DCS_MAX_STANDARD_ERROR:
+        return "NoisyData", (
+            f"the averages are known only to {error:.3f} mm (at most {DCS_MAX_STANDARD_ERROR} mm); "
+            "retry with a longer capture (--duration)")
+    return None, None
+
+
 def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEvent] = None) -> DcsMeasurement:
     """Average the samples and check them. Raises DcsFailure (after posting calibrationDcsFailed)
     when there is too little data, it is noisy, there is no active calibration or its stage
     scale is unusable; posts calibrationDcsCompleted when they are good."""
     post_event = post_event or _default_post_event(app_model)
+    stats: Optional[Dict[str, Any]] = None
 
     def fail(reason: str, message: str):
         post_event(ApiEventKind.calibrationDcsFailed, dict(reason=reason))
+        # Warning, not info: the numbers are what the operator needs to see a refusal is right.
         logger.error("%s", message)
-        raise DcsFailure(message, reason)
+        if stats is not None:
+            logger.warning("coordinate-system capture: %s", stats)
+        raise DcsFailure(message, reason, stats)
 
-    if len(samples.offsets) < DCS_MIN_OFFSETS or len(samples.diamond_locs3d) < DCS_MIN_DIAMOND_LOCATIONS:
+    if (len(samples.offsets) < DCS_MIN_OFFSETS or len(samples.diamond_locs3d) < DCS_MIN_DIAMOND_LOCATIONS
+            or len(samples.raw_diamond_3d) < 2):
         fail("MissingData",
              "Coordinate-system calibration failed: insufficient data. Send the pellet so the "
              "triangle is visible in both cameras, then retry calibration.")
-    avg_pos, stdev_pos = calculate_std_dev_manual(samples.positions)
-    logger.info("motor-position: avg=%s stdev=%s", avg_pos, stdev_pos)
-    avg_offset, stdev_offset = calculate_std_dev_manual(samples.offsets)
-    logger.info("diamond-triangle-inference-offset: avg=%s stdev=%s", avg_offset, stdev_offset)
-    avg_dia_loc3, stdev_dia_loc3d = calculate_std_dev_manual(samples.diamond_locs3d)
-    logger.info("diamond-inference-position: avg=%s stdev=%s", avg_dia_loc3, stdev_dia_loc3d)
-    avg_rawdia_loc3, stdev_rawdia_loc3d = calculate_std_dev_manual(samples.raw_diamond_3d)
-    logger.info("raw-diamond-inference-position: avg=%s stdev=%s", avg_rawdia_loc3, stdev_rawdia_loc3d)
-    if any(val >= DCS_NOISY_DISTANCE
-           for val in chain(stdev_offset, stdev_pos, stdev_dia_loc3d, stdev_rawdia_loc3d)):
-        fail("NoisyData",
-             "Coordinate-system calibration failed: captured data was too noisy; retry the "
-             "calibration with a longer, stable capture.")
+    stats = dcs_statistics(samples)
+    logger.info("coordinate-system capture: %s", stats)
+    # Unrounded: the report's figures are rounded for reading.
+    avg_pos = calculate_std_dev_manual(samples.positions)[0]
+    avg_offset = calculate_std_dev_manual(samples.offsets)[0]
+    avg_rawdia_loc3 = calculate_std_dev_manual(samples.raw_diamond_3d)[0]
+    reason, message = _stability_refusal(stats)
+    if reason is not None:
+        fail(reason, f"Coordinate-system calibration failed: {message}")
     # The offsets are kept with the active calibration; without one (it went while DCS
     # ran) nothing is written: a stand-in folder would be a legacy calibration that is not there.
     refusal = app_model.dcs_refusal()
@@ -231,6 +331,7 @@ def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEve
         raw_diamond_coord=avg_rawdia_loc3,
         stage_scale=Offset3DTuple(*stage_scale),
         calibration_index=checked_index,
+        stats=stats,
     )
 
 
@@ -337,5 +438,6 @@ def run_dcs(app_model, *, duration: float = DEFAULT_DCS_DURATION, timeout: float
         "rawDiamondCoord": list(cfg.raw_diamond_coord),
         "stageScale": list(cfg.stage_scale),
         "samples": {"offsets": len(samples.offsets), "diamondLocations": len(samples.diamond_locs3d)},
+        "stats": measurement.stats,
         "dcsState": app_model.dcs_state.value,
     }
