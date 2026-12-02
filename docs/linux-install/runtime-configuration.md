@@ -398,6 +398,12 @@ operator Home or a reconnect.
 The maintenance tools (`src/reachaq/pellet_delivery`, `scripts/can_console.py`,
 `src/reachaq/hardware/validate_can_hardware.py`) do not send ESTOP.
 
+The pellet-delivery tool converts moves given in the coordinate system (DCS) only when
+the acquisition app would use that DCS against the active 3D calibration in reachAQ's
+configuration location (`docs/design/stage-scale.md`, Pellet-delivery tool). Otherwise it
+refuses them with the app's reason, for example after a new 3D calibration until DCS is
+redone; motor moves are still allowed. It checks again at every connect.
+
 ### Pellet firmware 2.4.0: STOP and board faults
 
 A board that advertises capability bit 9 (`stepper_motion_safety`, pellet

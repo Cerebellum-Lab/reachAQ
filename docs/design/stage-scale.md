@@ -103,8 +103,9 @@ only conversion outside it, and it moves onto the same per-axis factor.
 ## Guards
 
 - **Bound at load.** `DiamondTriangleOffsetConfig` refuses a `stage_scale` more than
-  `STAGE_SCALE_BOUND` from 1, so a hand-edited file cannot be loaded. The pellet-delivery
-  app and the 3D-calibration capture read the file without a staleness check.
+  `STAGE_SCALE_BOUND` from 1, so a hand-edited file cannot be loaded. The 3D-calibration
+  capture reads the file without a staleness check; the pellet-delivery tool takes the
+  acquisition app's decision (see Pellet-delivery tool).
 - **Legacy calibration.** A DCS without a calibration id is VALID under a legacy
   calibration only if it records scale 1, which is what a legacy calibration measures.
 - **Settings.** `stage_axis_scale` must be a list of three plain numbers within the bound.
@@ -141,10 +142,17 @@ only conversion outside it, and it moves onto the same per-axis factor.
   refused DCS moves, refused ordered-protocol trials in both live-3D states, also between
   the reload and its refresh), and animal DCS
   positions are kept. Calibrate Coordinate System needs a loaded DCS, so the operator fixes
-  the file or restores its backup and reloads the configuration. The pellet-delivery app
-  logs a file that does not load, takes it as no DCS, and refuses a move whose DCS value
-  has no conversion; it has no staleness check, so it still converts with a file that
-  loads but is not fully valid.
+  the file or restores its backup and reloads the configuration.
+- **Pellet-delivery tool** (Ben, 2026-12-01: gate it like the app). It loads the DCS file
+  on its own, so it takes the same decision: `dcs_state.library_dcs_gate` reads the active
+  calibration and `settings.yaml` from reachAQ's library (the configuration location in
+  reachAQ's preferences), without importing or activating anything, and applies
+  `dcs_usability`, the function `refresh_dcs_state` uses (calibration id and fit lineage,
+  frame, stage scale, unusable or not fully valid file). It checks at start and at every
+  connect. A DCS the app would not use converts nothing: its DCS readouts are NaN, and a
+  move given in DCS is refused with the app's reason (also when there is no DCS file or no
+  readable active calibration). Motor moves are unaffected. Live 3D is the acquisition
+  app's own hold and does not apply to the tool, which has no 3D.
 
 ## Not changed
 
