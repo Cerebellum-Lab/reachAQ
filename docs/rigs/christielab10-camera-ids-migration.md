@@ -57,20 +57,34 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    from calibration** gives camera4, left, right; put stimCam first by hand — and **Confirm order**).
 4. Start the app. No "Camera order" warning should appear; the camera panels read
    "camera1 · stimCam", "camera2 · camera4", "camera3 · left", "camera4 · right".
-5. **Switch live 3D on and redo the coordinate system.** christielab10 already has `live3d: true` in
-   `~/reachAQ/calibrations/settings.yaml` (Preferences → Behavior → Live 3D); run Tools → Calibrate
-   Coordinate System. The current `diamond_triangle_offset.yaml` (written by v4.1.0 on 2026-12-02)
-   records calibration id 64ad82d7 but no frame, and its raw 3D is in v4.1.0's left-right frame, so
-   under 64ad82d7 it is out of date: while live 3D is on, Record
-   stays blocked until the redo (with live 3D off a stale DCS does not block Record, except for an
-   ordered protocol, but the drift monitor and DCS moves stay unavailable). With the stage-scale
-   correction deployed, add `stage_axis_scale` to the same settings file and restart first
-   (`docs/rigs/christielab10.md`), so that the redo also records `stage_scale`. The redo writes `frame: motor` into the DCS
+5. **Live 3D off; the coordinate-system redo waits for a retrained pose model.** On 2026-12-02
+   the live pose model (`N_full_p36`) did not land on the newly installed diamond, star and
+   triangle markers in any camera: its detections sit beside them, tens of preset px off, while
+   64ad82d7 itself fits to 0.2 px. Any DCS measured with it, including the one v4.1.0 wrote that day,
+   measures the wrong points. So, with the app closed, back up
+   `~/reachAQ/calibrations/settings.yaml` and set `live3d: false` in it (Ben, 2026-12-02); Record
+   then runs on 2D pose. With live 3D off, the stale DCS does not block Record, except for an
+   ordered protocol, but the drift monitor and DCS moves stay unavailable.
+
+   Once a retrained model tracks the markers, switch live 3D on and run Tools → Calibrate Coordinate
+   System. The current `diamond_triangle_offset.yaml` (written by v4.1.0 on 2026-12-02) records
+   calibration id 64ad82d7 but no frame, and its raw 3D is in v4.1.0's left-right frame, so under
+   64ad82d7 it is out of date ("measured by an earlier version, in a different 3D frame"); while
+   live 3D is on, Record stays blocked until the redo. With the stage-scale correction deployed, add
+   `stage_axis_scale` to the same settings file and restart first (`docs/rigs/christielab10.md`), so
+   that the redo also records `stage_scale`. The redo writes `frame: motor` into the DCS
    configuration and the offsets file
    (`~/reachAQ/calibrations/.offsets/64ad82d7…/camera_offsets-<UTC>.pkl`), and records the
-   calibration id. The redo samples the stage's reported position and the live diamond; it does not
-   move the stage, so it can be done where the stage is parked (with the pellet board connected and
-   homed).
+   calibration id.
+   - **Stage motion:** the redo itself only samples the stage's reported position and the live
+     diamond, but connecting the pellet board (every app start with the controller enabled, and
+     every hardware refresh) homes the stage to (0, 0, 0). So starting the app is stage motion, and
+     a DCS at another position needs a move there (move, not set: set only stores the send
+     position).
+   - **Noise gate:** with the markers installed, the live per-frame spread of the diamond-triangle
+     offset is about 0.5 mm per axis, above the stock 0.2 mm limit, so every redo fails "too
+     noisy" until the gate tests the standard error of the mean instead (Ben's decision,
+     feat/remote-ctl) or Ben allows a one-run override.
 6. If a stimulation camera with a serial is attached to slot 3 later, its key changes from `slot3`
    to the serial: the app then warns that the order changed; confirm it again in Preferences.
 
