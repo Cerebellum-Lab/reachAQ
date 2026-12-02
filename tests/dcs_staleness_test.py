@@ -993,8 +993,10 @@ def test_a_held_off_dcs_animal_position_blocks_presentation(app_model, stale, mo
 def test_a_dcs_presentation_block_blocks_record_until_lifted(app_model, stale, monkeypatch):
     # With live 3D off a valid DCS records, so a block raised for an unsent DCS position must
     # be visible: otherwise every pellet of the session would be refused.
+    from reachaq.app.model.subsystem_status import SubsystemId, SubsystemState
+
     hardware = app_model.hardware
-    monkeypatch.setattr(type(hardware), "requires_connection", property(lambda self: True), raising=False)
+    app_model._set_subsystem_status(SubsystemId.CAN_PELLET, SubsystemState.READY, required_for_recording=True)
     animal = AnimalSubject(name="m4", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
     with mock.patch.object(app_model, "on_error"):
         app_model.selected_animal = animal
