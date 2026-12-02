@@ -60,6 +60,8 @@ DCS_NOISY_DISTANCE = 0.2
 #: put Diamond and Triangle in empty background, 30-50 px off at 0.98 confidence, with an SE of
 #: 0.023 mm. On 64ad82d7 (pose-precision work) real marker centroids reproject at 0.36-0.85 px
 #: over 3 views and 0.012-0.023 px over left/right; those phantoms at 14-78 px and 5.3-7.9 px.
+#: A saturated Triangle blooming into the pellet arm (4x exposure) reprojects at 2.91 px while
+#: biased 1.7-3.7 px, so the limit sits under it, with 2x margin over the worst real 0.85 px.
 #: Agreed with the marker-locator work: the median per-frame residual may not exceed this.
 DCS_MAX_REPROJECTION_PX = 2.0
 #: A frame whose residual is above this does not count as a detection of the markers.
