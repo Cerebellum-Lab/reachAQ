@@ -102,7 +102,7 @@ def test_a_long_job_waits_for_its_final_result(service, capsys, lock_path):
     code, (out,) = _ctl(capsys, "calib", "dcs", "--overwrite", "--duration", "4",
                         "--port", str(service.port), "--rig-lock", lock_path)
     assert code == ctl.EXIT_OK and out["data"] == {"path": "/cfg/diamond.yaml"}
-    assert service.calls == [("calib.dcs", {"duration": 4.0, "overwrite": True, "confirm": []})]
+    assert service.calls == [("calib.dcs", {"duration": 4.0, "overwrite": True, "dryRun": False, "confirm": []})]
 
 
 def test_a_long_job_that_does_not_finish_times_out(service, capsys, lock_path, monkeypatch):

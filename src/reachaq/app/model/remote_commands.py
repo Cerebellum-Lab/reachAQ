@@ -286,7 +286,8 @@ def _calib_dcs(app_model, data):
         if not 0 < duration <= 60:
             raise CommandRefused("duration must be more than 0 and at most 60 seconds")
         return run_dcs(app_model, duration=duration,
-                       save_path=data.get("path"), overwrite=bool(data.get("overwrite")))
+                       save_path=data.get("path"), overwrite=bool(data.get("overwrite")),
+                       dry_run=bool(data.get("dryRun")))
     except DcsFailure as err:
         raise CommandRefused(str(err), None if err.stats is None else {"stats": err.stats}) from err
 

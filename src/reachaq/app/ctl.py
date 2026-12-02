@@ -241,7 +241,7 @@ def build_request(args) -> (str, Dict[str, Any]):
         if action == "activate":
             return "calib.activate", {"id": args.id}
         if action == "dcs":
-            data.update(duration=args.duration, overwrite=args.overwrite)
+            data.update(duration=args.duration, overwrite=args.overwrite, dryRun=args.dry_run)
             if args.output:
                 data["path"] = args.output
             return "calib.dcs", data
@@ -383,6 +383,8 @@ def make_parser() -> argparse.ArgumentParser:
     calib["dcs"].add_argument("--duration", type=float, default=3.0, help="seconds captured")
     calib["dcs"].add_argument("--output", help="where to save (default: the configured DCS file)")
     calib["dcs"].add_argument("--overwrite", action="store_true", help="replace an existing file")
+    calib["dcs"].add_argument("--dry-run", action="store_true",
+                              help="capture and check only: save nothing, and print the numbers")
     calib["make3d"].add_argument("--cameras", help="comma-separated camera names (default: all usable)")
     calib["make3d"].add_argument("--move-list", choices=("handwritten", "scout"), default="handwritten")
     calib["make3d"].add_argument("--rescout", action="store_true", help="scout again, ignoring the saved list")

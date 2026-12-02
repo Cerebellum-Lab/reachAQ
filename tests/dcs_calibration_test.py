@@ -251,3 +251,14 @@ def test_the_capture_counts_every_pose_frame(app_model, monkeypatch):
 def test_run_dcs_reports_the_numbers(app_model, stale, dcs_path, instant_capture):
     result = run_dcs(app_model, overwrite=True, post_event=lambda *args: None)
     assert result["stats"]["offset"]["n"] == 10
+
+
+def test_a_dry_run_saves_nothing_and_posts_nothing(app_model, stale, dcs_path, instant_capture, monkeypatch):
+    before = dcs_path.read_bytes()
+    monkeypatch.setattr(dcs_calibration, "save_dcs", pytest.fail)
+    events = []
+    result = run_dcs(app_model, dry_run=True, post_event=lambda *a: events.append(a))
+    assert result["dryRun"] is True and result["stats"]["offset"]["n"] == 10
+    assert result["rawDiamondCoord"] == [2.0, -18.0, 0.25]
+    assert dcs_path.read_bytes() == before and events == []
+    assert [c.restored for c in instant_capture] == [True]

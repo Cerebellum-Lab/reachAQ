@@ -401,18 +401,23 @@ def save_dcs(app_model, measurement: DcsMeasurement, save_path: Path) -> DcsSave
 
 
 def run_dcs(app_model, *, duration: float = DEFAULT_DCS_DURATION, timeout: float = DEFAULT_DCS_TIMEOUT,
-            save_path: Optional[Path] = None, overwrite: bool = False,
+            save_path: Optional[Path] = None, overwrite: bool = False, dry_run: bool = False,
             post_event: Optional[PostEvent] = None) -> Dict[str, Any]:
     """The whole DCS run, blocking, for the local API: refuse, capture, evaluate, save.
 
     `save_path` defaults to the configured DCS file. An existing file is replaced only with
-    `overwrite` (the GUI asks). Returns what was saved; raises DcsFailure with the reason."""
+    `overwrite` (the GUI asks). Returns what was saved; raises DcsFailure with the reason.
+
+    With `dry_run` it captures and evaluates only: nothing is written, nothing reloads, no
+    calibrationDcs event is posted, and the result is the measurement and its numbers."""
     refusal = dcs_run_refusal(app_model)
     if refusal is not None:
         raise DcsFailure(refusal)
     path = Path(save_path).expanduser() if save_path is not None else default_dcs_path(app_model)
-    if path.exists() and not overwrite:
+    if path.exists() and not overwrite and not dry_run:
         raise DcsFailure(f"{path.as_posix()} exists; pass overwrite to replace it")
+    if dry_run:
+        post_event = lambda *args, **kwargs: None  # noqa: E731 - a dry run is no calibration
     done = threading.Event()
     capture = DcsCapture(app_model, duration=duration, timeout=timeout, on_done=done.set)
     capture.start()
@@ -421,9 +426,21 @@ def run_dcs(app_model, *, duration: float = DEFAULT_DCS_DURATION, timeout: float
         done.wait(timeout + duration + 5)
         samples = capture.stop()
         measurement = evaluate_dcs(app_model, samples, post_event=post_event)
-        saved = save_dcs(app_model, measurement, path)
+        saved = None if dry_run else save_dcs(app_model, measurement, path)
     finally:
         capture.restore_status()
+    if saved is None:
+        return {
+            "dryRun": True,
+            "calibrationId": None if measurement.calibration_index is None else measurement.calibration_index.id,
+            "usedPosition": list(measurement.used_position),
+            "measuredOffset": list(measurement.measured_offset),
+            "rawDiamondCoord": list(measurement.raw_diamond_coord),
+            "stageScale": list(measurement.stage_scale),
+            "samples": {"offsets": len(samples.offsets), "diamondLocations": len(samples.diamond_locs3d)},
+            "stats": measurement.stats,
+            "dcsState": app_model.dcs_state.value,
+        }
     if saved.load_error is not None:
         raise DcsFailure(
             f"Coordinate system saved to {saved.path.as_posix()}, but the 3D calibration could not be "

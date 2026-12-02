@@ -113,7 +113,7 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
 | `live3d on` / `live3d off` | - | As Preferences. |
 | `calib list` | - | The calibration library's entries. |
 | `calib activate ID` | - | Sets a library entry active (recorded as by `reachaq-ctl:<user>`). |
-| `calib dcs [--duration S] [--output PATH] [--overwrite]` | - | Calibrate Coordinate System, then save and apply it. See below. |
+| `calib dcs [--duration S] [--output PATH] [--overwrite] [--dry-run]` | - | Calibrate Coordinate System, then save and apply it. See below. `--dry-run` captures and checks only: it saves and posts nothing and prints the numbers. |
 | `calib make3d [--cameras a,b,c] [--move-list handwritten\|scout] [--rescout] [--accept-scout-advice] [--activate never\|if-pass\|always]` | motion | Make 3D calibration. See below. |
 | `stage stop` | none | ESTOP every axis now. |
 | `stage home` | motion | Hardware Control ▸ Home. After a STOP it releases the latch. |
