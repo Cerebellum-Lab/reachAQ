@@ -1,9 +1,9 @@
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QPushButton, QLabel, QSpinBox, \
-    QLayout, QVBoxLayout, QFileDialog, QFrame, QDoubleSpinBox, QComboBox, QSizePolicy
+    QLayout, QVBoxLayout, QFileDialog, QFrame, QDoubleSpinBox, QComboBox, QSizePolicy, QMessageBox
 
 import qtawesome as qta
 
@@ -192,30 +192,41 @@ class PelletControl(QWidget):
 
         return v_layout
 
-    def _to_motor(self, xyz: Offset3DTuple) -> Offset3DTuple:
-        return (
-            self._app_model.to_motor_coordinates(xyz)
-                if self._combo_coordinate_system.currentData() == CoordinateSystem.Diamond
-            else xyz
-        )
+    def _to_motor(self, xyz: Offset3DTuple) -> Optional[Offset3DTuple]:
+        """`xyz` in motor coordinates, or None, after telling the operator why, for a value given
+        in the coordinate system while it cannot convert (out of date, unusable, or none)."""
+        if self._combo_coordinate_system.currentData() != CoordinateSystem.Diamond:
+            return xyz
+        reason = self._app_model.dcs_unavailable_reason
+        if reason:
+            QMessageBox.warning(self, "Coordinate system", f"Not moved: {reason}. Motor moves are still allowed.")
+            return None
+        return self._app_model.to_motor_coordinates(xyz)
+
+    def _send_axis(self, command, axis: int):
+        values = [0.0, 0.0, 0.0]
+        values[axis] = (self._x_pos, self._y_pos, self._z_pos)[axis].value()
+        motor = self._to_motor(Offset3DTuple(*values))
+        if motor is not None:
+            command(motor[axis])
 
     def _set_x(self):
-        self._app_model.set_x(self._to_motor(Offset3DTuple(self._x_pos.value(), 0, 0)).x)
+        self._send_axis(self._app_model.set_x, 0)
 
     def _set_y(self):
-        self._app_model.set_y(self._to_motor(Offset3DTuple(0, self._y_pos.value(), 0)).y)
+        self._send_axis(self._app_model.set_y, 1)
 
     def _set_z(self):
-        self._app_model.set_z(self._to_motor(Offset3DTuple(0, 0, self._z_pos.value())).z)
+        self._send_axis(self._app_model.set_z, 2)
 
     def _move_x(self):
-        self._app_model.move_x(self._to_motor(Offset3DTuple(self._x_pos.value(), 0, 0)).x)
+        self._send_axis(self._app_model.move_x, 0)
 
     def _move_y(self):
-        self._app_model.move_y(self._to_motor(Offset3DTuple(0, self._y_pos.value(), 0)).y)
+        self._send_axis(self._app_model.move_y, 1)
 
     def _move_z(self):
-        self._app_model.move_z(self._to_motor(Offset3DTuple(0, 0, self._z_pos.value())).z)
+        self._send_axis(self._app_model.move_z, 2)
 
     def _refresh_pellet_xyz_control(self):
         cur_coordinate_system = self._combo_coordinate_system.currentData()

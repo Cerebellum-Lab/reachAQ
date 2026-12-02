@@ -28,6 +28,18 @@ def get_default_configuration_location() -> Path:
     return SystemConfiguration.DEFAULT_CONFIG_DIR.expanduser()
 
 
+def stored_configuration_location() -> Path:
+    """The configuration location reachAQ's preferences hold, read without changing the
+    application's names: for a separate tool (the pellet-delivery UI) that must use the same
+    calibration library and DCS decision as the acquisition app."""
+    if sys.platform.startswith("win"):
+        settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "reachAQ", "reachAQ")
+    else:
+        settings = QSettings("reachAQ", "reachAQ")
+    value = settings.value("system/configuration_location", get_default_configuration_location().as_posix(), str)
+    return Path(value).expanduser()
+
+
 def get_default_animals_location(default_config_location: Path) -> Path:
     return default_config_location.joinpath("animals")
 
