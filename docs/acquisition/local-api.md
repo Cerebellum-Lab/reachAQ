@@ -37,7 +37,7 @@ on stop:
 
 The directory is `$XDG_RUNTIME_DIR/reachaq/api`, or
 `<tmp>/reachaq-runtime-<uid>/reachaq/api` without one (beside the application
-lock), and `%LOCALAPPDATA%eachAQpi` on Windows. A record whose process has
+lock), and `%LOCALAPPDATA%\reachAQ\api` on Windows. A record whose process has
 ended, or whose pid now belongs to another process, is ignored and removed by the
 next reader. `reachaq.core.api.discovery.list_api_instances()` lists the live
 ones. The log line "Local API listening on ..." names the port and the record.

@@ -53,7 +53,10 @@ from reachaq.app.model.dcs_calibration import (DEFAULT_DCS_DURATION, DEFAULT_DCS
                                                DcsCapture, DcsFailure, DcsSamples, default_dcs_path,
                                                evaluate_dcs, save_dcs)
 from reachaq.app.model.dcs_state import DcsState
-from reachaq.app.model.operator_actions import hardware_refresh_refusal, refresh_hardware
+from reachaq.app.model.operator_actions import (REFRESH_IN_PROGRESS, add_refresh_listener,
+                                                hardware_refresh_refusal, nidaq_discovery,
+                                                refresh_hardware, refresh_in_progress,
+                                                remove_refresh_listener)
 from reachaq.app.model.helpers import get_config_location
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
@@ -194,6 +197,8 @@ class MainWindow(QMainWindow):
         self._stop_capture_thread = None
         self._hardware_refresh_thread = None
         self._nidaq_discovery_thread = None
+        # A refresh the local API starts disables Run and the hardware actions here too.
+        add_refresh_listener(self._on_any_hardware_refresh)
         self._status_log_handler = None
         self._rfid_setup_dialog = None
         self._normal_geometry_restored = False
@@ -397,7 +402,7 @@ class MainWindow(QMainWindow):
             recording_status=self._app_model.session_recording_status,
             acquisition_started=self._app_model.acquisition_started,
             capture_transition=capture_transition,
-            hardware_refreshing=self._hardware_refresh_thread is not None,
+            hardware_refreshing=self._hardware_refresh_thread is not None or refresh_in_progress(),
             nidaq_discovering=self._nidaq_discovery_thread is not None,
             # It gates only Calibrate Coordinate System, which must stay offered while stale.
             has_valid_dcs=self.has_loaded_valid_dcs,
@@ -585,6 +590,18 @@ class MainWindow(QMainWindow):
         thread = threading.Thread(target=refresh_worker, daemon=True, name="RefreshHardware")
         self._hardware_refresh_thread = thread
         thread.start()
+
+    def _on_any_hardware_refresh(self, running: bool) -> None:
+        """A refresh started or ended, the GUI's or the local API's (on the refreshing thread)."""
+        self._any_hardware_refresh_changed(running)
+
+    @invoke_method
+    def _any_hardware_refresh_changed(self, running: bool) -> None:
+        if self._hardware_refresh_thread is None:
+            # The local API's: the GUI's own refresh sets and clears these itself.
+            self.main_content.set_hardware_refreshing(running)
+            self._status_label.setText("Refreshing hardware (local API)..." if running else "")
+        self._refresh_ui_availability()
 
     @invoke_method
     def _on_hardware_refresh_finished(self, message: str, _is_error: bool):
@@ -1260,6 +1277,7 @@ class MainWindow(QMainWindow):
         self._start_capture_stop_on_gui_thread()
         stop_thread = self._stop_capture_thread
         self._timer_calibrate_diamond_triangle.cancel()
+        remove_refresh_listener(self._on_any_hardware_refresh)
         if stop_thread is not None:
             logger.debug("joining stop capture thread")
             stop_thread.join()
@@ -1338,6 +1356,9 @@ class MainWindow(QMainWindow):
         if self._nidaq_discovery_thread is not None and self._nidaq_discovery_thread.is_alive():
             self.statusBar().showMessage("NI-DAQ discovery is already in progress", 5000)
             return
+        if refresh_in_progress():
+            self.statusBar().showMessage(REFRESH_IN_PROGRESS, 5000)
+            return
 
         self.edit_daq_ports_action.setEnabled(False)
         self.refresh_hardware_action.setEnabled(False)
@@ -1346,7 +1367,9 @@ class MainWindow(QMainWindow):
 
         def discover_worker():
             try:
-                devices, discovery_error = discover_nidaq_devices()
+                # Held so that a local API refresh is refused meanwhile.
+                with nidaq_discovery():
+                    devices, discovery_error = discover_nidaq_devices()
             except Exception as exc:
                 logger.exception("NI-DAQ discovery failed")
                 devices = tuple()

@@ -268,3 +268,41 @@ def test_the_model_keeps_each_cameras_newest_frame(app_model):
     assert camera.latest_frame() is frame
     assert camera.latest_frame(max_age=-1) is None, "an old frame is not a current one"
     assert current_frames(app_model) == {camera.name: frame}
+
+
+
+class _Listener:
+    def __init__(self):
+        self.heard = []
+
+    def on_refresh(self, running):
+        self.heard.append(running)
+
+
+def test_a_refresh_is_heard_starting_and_ending_and_weakly():
+    import gc
+
+    listener = _Listener()
+    operator_actions.add_refresh_listener(listener.on_refresh)
+    try:
+        assert operator_actions.refresh_hardware(_refresh_app()) == "rebound"
+        assert listener.heard == [True, False]
+    finally:
+        operator_actions.remove_refresh_listener(listener.on_refresh)
+    operator_actions.refresh_hardware(_refresh_app())
+    assert listener.heard == [True, False], "removed"
+    gone = _Listener()
+    operator_actions.add_refresh_listener(gone.on_refresh)
+    del gone
+    gc.collect()
+    operator_actions.refresh_hardware(_refresh_app())  # a listener that is gone is skipped
+
+
+def test_a_refresh_waits_for_nidaq_discovery():
+    app = _refresh_app()
+    with operator_actions.nidaq_discovery():
+        assert operator_actions.hardware_refresh_refusal(app) == operator_actions.NIDAQ_DISCOVERY_IN_PROGRESS
+        with pytest.raises(RuntimeError, match="NI-DAQ discovery"):
+            operator_actions.refresh_hardware(app)
+    assert operator_actions.hardware_refresh_refusal(app) is None
+    assert not operator_actions.refresh_in_progress()

@@ -38,7 +38,7 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
 | 0 | ok |
 | 1 | refused or failed |
 | 2 | usage error, including a missing confirmation |
-| 3 | no running instance, or several |
+| 3 | no running instance, or several, or the app closed the connection during a long job |
 | 4 | rig lock busy, or `--lock-held` with nothing holding it |
 | 5 | no result within the timeout (the app may still be running the job; check `status`) |
 
@@ -75,9 +75,12 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
   - Read-only commands never take the lock: `instances`, `status`, `watch` and `calib list`.
   - Neither do the stops, `stage stop` and `record stop`. A `calib make3d` holds the lock for
     as long as the stage moves, and its ESTOP must still go through.
-  - The lock lasts as long as `reachaq-ctl` runs. On a timeout (exit 5) or Ctrl-C it is
-    released while the app may still be running the job. Check with `status`; `stage stop`
-    halts motion.
+  - The lock lasts as long as `reachaq-ctl` runs, so it waits for a long job (capture,
+    refresh, DCS, 3D calibration) until the job ends.
+    - The first Ctrl-C only says the job is still running; a second one leaves.
+    - `--timeout` gives up after that many seconds (exit 5).
+    - Either way out releases the lock while the app may still be running the job. Check
+      with `status`; `stage stop` halts motion.
 
   ```bash
   flock -n /tmp/reachaq-rig-exclusive.lock sh -c '
@@ -97,7 +100,7 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
 | `status` | - | Status, plus: active calibration, live 3D, DCS state and stale reason, stage position and SET position, ESTOP, axes needing home, pending commands, recording blockers. |
 | `watch [--kind NAME]... [--until NAME] [--count N] [--timeout S]` | - | The app's events as JSON lines. `--until` exits 0 on that event, or 5 if `--timeout` passes first. |
 | `capture start` / `capture stop` | start: motion | System Mode Running / Idle. Stop is refused while a session is not Ready. |
-| `hardware refresh` | motion | Refresh Hardware: retries the failed subsystems while running, rebinds everything while idle. One refresh at a time, whether the GUI or the API asked. |
+| `hardware refresh` | motion | Refresh Hardware: retries the failed subsystems while running, rebinds everything while idle. One refresh at a time, whether the GUI or the API asked. The GUI disables Run and its hardware actions while it runs. It is refused during Edit DAQ Ports' NI-DAQ discovery, and Edit DAQ Ports waits for it. |
 | `record start [--accept-setup-difference]` / `record stop` | start: motion (+ laser) | Record. When the recording cameras differ from the active calibration, or the reference-image check finds one moved, it is refused with the details unless `--accept-setup-difference` is given (the GUI asks "Record anyway?"). The check uses each camera's newest frame, so it works without the GUI. |
 | `live3d on` / `live3d off` | - | As Preferences. |
 | `calib list` | - | The calibration library's entries. |
@@ -109,9 +112,8 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
 | `stage set X Y Z [--dcs]` | motion | Sets the send position, as Hardware Control's Set buttons do. Values are in motor mm, 0 to 35. With `--dcs` they are DCS mm, which needs a valid, current coordinate system. |
 | `pellet load\|send\|retract\|release\|cover` | motion | The Compound Move buttons. |
 
-`--timeout S` overrides how long a command waits for its result. The defaults are 30 s;
-the DCS duration plus 120 s for `calib dcs`; 300 s for capture and refresh; and 3 h for
-`calib make3d`.
+`--timeout S` sets how long a command waits for its result. By default a command waits 30 s,
+and a long job (capture, refresh, `calib dcs`, `calib make3d`) waits until it ends.
 
 ### Calibrate Coordinate System
 

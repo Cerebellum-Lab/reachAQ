@@ -235,3 +235,61 @@ def test_watch_prints_events_until_the_one_asked_for(service, capsys):
                        "--port", str(service.port))
     assert code == ctl.EXIT_OK
     assert [line["name"] for line in lines] == ["systemStatus", "calibrationDcsCompleted"]
+
+
+def test_a_long_job_is_waited_for_past_the_default_timeout(service, capsys, lock_path, monkeypatch):
+    monkeypatch.setattr(ctl, "DEFAULT_TIMEOUT", 0.2)  # first answers come at once; the job takes longer
+
+    def slow(app_model, data):
+        import time
+        time.sleep(0.8)
+        return {"done": True}
+
+    monkeypatch.setitem(remote_commands.COMMANDS, "calib.dcs", RemoteCommand("calib.dcs", slow, frozenset(), True))
+    code, (out,) = _ctl(capsys, "calib", "dcs", "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_OK and out["data"] == {"done": True}
+
+
+def test_a_long_job_whose_app_goes_away_exits_3(service, capsys, lock_path, monkeypatch):
+    def stop_the_app(app_model, data):
+        threading.Thread(target=service.rpc.stop, daemon=True).start()
+        threading.Event().wait(5)
+        return {}
+
+    monkeypatch.setitem(remote_commands.COMMANDS, "calib.dcs",
+                        RemoteCommand("calib.dcs", stop_the_app, frozenset(), True))
+    code, (out,) = _ctl(capsys, "calib", "dcs", "--port", str(service.port), "--rig-lock", lock_path)
+    assert code == ctl.EXIT_NO_INSTANCE and "closed the connection" in out["error"]
+
+
+class _Client:
+    """wait_response raising in turn what `steps` gives (an exception or a response)."""
+
+    def __init__(self, *steps):
+        self.steps = list(steps)
+        self.connected = True
+
+    def wait_response(self, nonce, timeout):
+        step = self.steps.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+
+def test_the_first_ctrl_c_keeps_waiting_and_the_second_leaves(capsys):
+    import queue
+
+    client = _Client(KeyboardInterrupt(), queue.Empty(), {"result": "success"})
+    assert ctl._wait_final(client, "calib.make3d", "n", None) == {"result": "success"}
+    assert "still running in the app" in capsys.readouterr().err
+    client = _Client(KeyboardInterrupt(), KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        ctl._wait_final(client, "calib.make3d", "n", None)
+
+
+def test_an_answer_read_just_before_the_connection_closed_is_kept():
+    import queue
+
+    client = _Client(queue.Empty(), {"result": "success"})
+    client.connected = False
+    assert ctl._wait_final(client, "calib.dcs", "n", None) == {"result": "success"}

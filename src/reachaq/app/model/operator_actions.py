@@ -1,20 +1,63 @@
 """Operator actions shared by the GUI's buttons and the local API, so both act and refuse alike."""
 
 import threading
-from typing import Optional
+import weakref
+from contextlib import contextmanager
+from typing import Callable, Iterator, List, Optional
 from uuid import UUID
 
+from reachaq.core.logging import get_verbose_logger
 from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
+
+logger = get_verbose_logger(__name__)
 
 #: One hardware refresh at a time, whether the GUI or the local API asked for it.
 _refresh_lock = threading.Lock()
+#: Edit DAQ Ports' NI-DAQ discovery (the GUI's), which a refresh must not run beside.
+_nidaq_discovery_lock = threading.Lock()
+#: Called with True when a refresh starts and False when it ends, on the refreshing thread:
+#: the GUI follows a refresh the local API started. Held weakly, so a window that is gone
+#: is not called.
+_refresh_listeners: List[weakref.WeakMethod] = []
 
 REFRESH_IN_PROGRESS = "Hardware refresh already in progress"
+NIDAQ_DISCOVERY_IN_PROGRESS = "NI-DAQ discovery is already in progress"
 
 
 def refresh_in_progress() -> bool:
     """A hardware refresh is running (refresh_hardware), from the GUI or the local API."""
     return _refresh_lock.locked()
+
+
+def add_refresh_listener(listener: Callable[[bool], None]) -> None:
+    """`listener` is a bound method; it is held weakly."""
+    _refresh_listeners.append(weakref.WeakMethod(listener))
+
+
+def remove_refresh_listener(listener: Callable[[bool], None]) -> None:
+    _refresh_listeners[:] = [ref for ref in _refresh_listeners if ref() not in (None, listener)]
+
+
+def _notify_refresh(running: bool) -> None:
+    for ref in tuple(_refresh_listeners):
+        listener = ref()
+        if listener is None:
+            continue
+        try:
+            listener(running)
+        except Exception:
+            logger.exception("hardware refresh listener failed")
+
+
+@contextmanager
+def nidaq_discovery() -> Iterator[None]:
+    """Held while Edit DAQ Ports discovers NI-DAQ devices: a refresh is refused meanwhile."""
+    with _nidaq_discovery_lock:
+        yield
+
+
+def nidaq_discovery_in_progress() -> bool:
+    return _nidaq_discovery_lock.locked()
 
 
 def manual_command_refusal(app_model) -> Optional[str]:
@@ -50,6 +93,8 @@ def hardware_refresh_refusal(app_model) -> Optional[str]:
     all hardware, which needs System Mode Idle."""
     if _refresh_lock.locked():
         return REFRESH_IN_PROGRESS
+    if _nidaq_discovery_lock.locked():
+        return NIDAQ_DISCOVERY_IN_PROGRESS
     if app_model.acquisition_started:
         if app_model.session_recording_status is not SessionRecordingStatus.READY:
             return "Hardware retry is unavailable during recording or analysis"
@@ -62,12 +107,20 @@ def hardware_refresh_refusal(app_model) -> Optional[str]:
 def refresh_hardware(app_model) -> str:
     """Refresh Hardware: retry the failed subsystems while acquisition runs, else rebind all
     hardware. Returns the message the GUI shows. Call hardware_refresh_refusal first; a
-    refresh already running raises RuntimeError(REFRESH_IN_PROGRESS)."""
+    refresh already running raises RuntimeError(REFRESH_IN_PROGRESS), and one beside an
+    NI-DAQ discovery RuntimeError(NIDAQ_DISCOVERY_IN_PROGRESS). The listeners hear its start
+    and end."""
     if not _refresh_lock.acquire(blocking=False):
         raise RuntimeError(REFRESH_IN_PROGRESS)
     try:
-        if app_model.acquisition_started:
-            return app_model.retry_failed_subsystems()
-        return app_model.refresh_hardware_bindings()
+        if _nidaq_discovery_lock.locked():
+            raise RuntimeError(NIDAQ_DISCOVERY_IN_PROGRESS)
+        _notify_refresh(True)
+        try:
+            if app_model.acquisition_started:
+                return app_model.retry_failed_subsystems()
+            return app_model.refresh_hardware_bindings()
+        finally:
+            _notify_refresh(False)
     finally:
         _refresh_lock.release()

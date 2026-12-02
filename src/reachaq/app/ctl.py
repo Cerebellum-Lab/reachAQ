@@ -58,15 +58,14 @@ EXIT_TIMEOUT = 5
 RIG_LOCK_PATH = Path("/tmp/reachaq-rig-exclusive.lock")
 USER_DEFINED = "USER_DEFINED"
 
-#: How long to wait for a long job's final response unless --timeout says otherwise (seconds).
-LONG_TIMEOUTS = {
-    "capture.start": 300.0,
-    "capture.stop": 300.0,
-    "hardware.refresh": 300.0,
-    "calib.dcs": 90.0,
-    "calib.make3d": 3 * 3600.0,
-}
+#: The commands that answer "pending" and send their result when the job ends. reachaq-ctl
+#: waits for that result however long it takes (unless --timeout is given), so the rig lock
+#: is held for as long as the job runs.
+LONG_JOBS = frozenset({"capture.start", "capture.stop", "hardware.refresh", "calib.dcs", "calib.make3d"})
+#: How long to wait for an answer to anything else, and for a long job's first answer.
 DEFAULT_TIMEOUT = 30.0
+#: How often a long wait checks that the app is still connected.
+POLL_S = 1.0
 
 #: The confirmations each command needs (the app checks them too; record may add "laser").
 CONFIRMATIONS = {
@@ -160,21 +159,57 @@ def _outcome(command: str, response: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-def request(client, command: str, data: Dict[str, Any], *, timeout: float, api_command: str = USER_DEFINED):
-    """Send `command`, wait for its final response, and return the payload to print."""
+def _timed_out(command: str, timeout: float) -> CtlError:
+    return CtlError(f"{command}: no answer within {timeout:.0f} s; the app may still be running it "
+                    "and the rig lock is released (reachaq-ctl status / watch; stage stop to halt motion)",
+                    EXIT_TIMEOUT)
+
+
+def _wait_final(client, command: str, nonce: str, timeout: Optional[float]) -> Dict[str, Any]:
+    """A long job's final response. Without `timeout` it waits for as long as the job runs,
+    checking that the app is still connected; the first Ctrl-C only says the job goes on
+    (leaving would release the rig lock under it), the second leaves."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    interrupted = False
+    while True:
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise _timed_out(command, timeout)
+        try:
+            return client.wait_response(nonce, timeout=POLL_S if remaining is None else min(POLL_S, remaining))
+        except queue.Empty:
+            pass
+        except KeyboardInterrupt:
+            if interrupted:
+                raise
+            interrupted = True
+            sys.stderr.write(f"reachaq-ctl: {command} is still running in the app; waiting for it so the rig "
+                             "lock stays held. Ctrl-C again to leave anyway (stage stop halts motion).\n")
+            continue
+        if not client.connected:
+            try:  # an answer read just before the connection closed
+                return client.wait_response(nonce, timeout=0)
+            except queue.Empty:
+                pass
+            raise CtlError(f"{command}: the app closed the connection before the job ended; its outcome is "
+                           "unknown (reachaq-ctl status)", EXIT_NO_INSTANCE)
+
+
+def request(client, command: str, data: Dict[str, Any], *, timeout: Optional[float],
+            api_command: str = USER_DEFINED):
+    """Send `command`, wait for its final response, and return the payload to print. A long
+    job is waited for however long it takes unless `timeout` is given."""
     import uuid
 
     nonce = uuid.uuid4().hex
     custom = command if api_command == USER_DEFINED else None
+    first_timeout = DEFAULT_TIMEOUT if timeout is None else min(timeout, DEFAULT_TIMEOUT)
     try:
-        first = client.request(api_command, data, nonce=nonce, custom_command=custom,
-                               timeout=min(timeout, DEFAULT_TIMEOUT))
-        if first.get("result") == "pending_with_notification":
-            first = client.wait_response(nonce, timeout=timeout)
+        first = client.request(api_command, data, nonce=nonce, custom_command=custom, timeout=first_timeout)
     except queue.Empty:
-        raise CtlError(f"{command}: no answer within {timeout:.0f} s; the app may still be running it "
-                       "and the rig lock is released (reachaq-ctl status / watch; stage stop to halt motion)",
-                       EXIT_TIMEOUT) from None
+        raise _timed_out(command, first_timeout) from None
+    if first.get("result") == "pending_with_notification":
+        first = _wait_final(client, command, nonce, timeout)
     return _outcome(command, first)
 
 
@@ -270,10 +305,7 @@ def run(args) -> int:
         raise CtlError(f"{command} needs confirmation: {' '.join('--confirm-' + m for m in missing)}",
                        EXIT_USAGE)
     data["confirm"] = _confirmations(args)
-    timeout = args.timeout if args.timeout is not None else LONG_TIMEOUTS.get(command, DEFAULT_TIMEOUT)
-    if command == "calib.dcs" and args.timeout is None:
-        # The capture, its 30 s timeout for too few offsets, and the save and reload.
-        timeout = args.duration + 30.0 + LONG_TIMEOUTS["calib.dcs"]
+    timeout = args.timeout
 
     def call():
         with connect(args) as client:
@@ -299,7 +331,7 @@ def _common() -> argparse.ArgumentParser:
     group.add_argument("--instance", choices=("any", "rig", "simulated"), default="any",
                        help="which running instance, when a --simulate one runs beside the rig's")
     group.add_argument("--timeout", type=float, default=None,
-                       help="seconds to wait for the result (default: per command)")
+                       help="seconds to wait for the result (default: 30, and a long job until it ends)")
     group.add_argument("--connect-timeout", type=float, default=5.0, help=argparse.SUPPRESS)
     group.add_argument("--confirm-motion", action="store_true", help="allow the pellet stage to move")
     group.add_argument("--confirm-laser", action="store_true", help="allow the laser or a stimulus to fire")
