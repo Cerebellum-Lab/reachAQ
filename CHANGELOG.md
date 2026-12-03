@@ -6,6 +6,8 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-02
+
 ### Changed
 
 - **Cameras are named camera1..N**, left to right as seen from behind the camera
