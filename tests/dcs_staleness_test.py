@@ -43,6 +43,7 @@ from reload_calib_multires_test import (
 )
 from reachaq.app.model.app_model import AppModel
 from reachaq.app.model.calibration_install import install_calibration
+from reachaq.app.model.dcs_calibration import DcsSamples
 from reachaq.app.model.dcs_state import DcsState, dcs_state
 from reachaq.app.view import main_window as main_window_module
 from reachaq.app.view.main_window import MainWindow
@@ -386,14 +387,42 @@ def _run_dcs_calibration(app_model, user_pref, monkeypatch, dcs_path, raw_diamon
     )
     # Saved to a new file: the overwrite confirmation and file dialog are not what this tests.
     dcs_path.unlink(missing_ok=True)
-    MainWindow._handle_diamond_triangle_calib_run(
-        window,
+    MainWindow._handle_diamond_triangle_calib_run(window, DcsSamples(
         positions=[Offset3DTuple(7.0, 4.5, 6.5)] * 10,
         offsets=[Offset3DTuple(4.0, -33.0, -8.0)] * 10,
         diamond_locs3d=[Offset3DTuple(0.1, 0.2, 0.3)] * 10,
         raw_diamond_3d=[raw_diamond] * 10,
-    )
+    ))
     assert len(shown) == 1, "the run completed and saved"
+
+
+def test_the_gui_refuses_a_capture_the_pellet_was_not_presented_for(
+        app_model, stale, dcs_path, user_pref, monkeypatch):
+    """The GUI hands evaluate_dcs the capture's own samples, so NotPresented reaches it: a GUI
+    run without a Send saves nothing."""
+    from reachaq.core.event.api_event_kind import ApiEventKind
+    shown, events = [], []
+    monkeypatch.setattr(main_window_module, "QMessageBox", SimpleNamespace(
+        information=lambda *args, **kwargs: shown.append(args[1:3]),
+        warning=lambda *args, **kwargs: shown.append(args[1:3]),
+        StandardButton=QMessageBox.StandardButton,
+    ))
+    window = SimpleNamespace(
+        _app_model=app_model,
+        _preferences=user_pref,
+        _timer_calibrate_diamond_triangle=mock.Mock(),
+        _post_api_event=lambda kind, *args: events.append((kind, args)),
+    )
+    dcs_path.unlink(missing_ok=True)
+    MainWindow._handle_diamond_triangle_calib_run(window, DcsSamples(
+        positions=[Offset3DTuple(7.0, 4.5, 6.5)] * 10,
+        offsets=[Offset3DTuple(4.0, -33.0, -8.0)] * 10,
+        diamond_locs3d=[Offset3DTuple(0.1, 0.2, 0.3)] * 10,
+        raw_diamond_3d=[Offset3DTuple(3.0, -19.0, 0.5)] * 10,
+        presented=False,
+    ))
+    assert not dcs_path.exists() and shown == []
+    assert events == [(ApiEventKind.calibrationDcsFailed, (dict(reason="NotPresented"),))]
 
 
 def test_the_dcs_calibration_records_the_active_calibration_and_clears_stale(
@@ -435,13 +464,12 @@ def test_a_dcs_run_whose_calibration_reload_fails_tells_the_operator_to_restart(
     )
     dcs_path.unlink(missing_ok=True)
 
-    MainWindow._handle_diamond_triangle_calib_run(
-        window,
+    MainWindow._handle_diamond_triangle_calib_run(window, DcsSamples(
         positions=[Offset3DTuple(7.0, 4.5, 6.5)] * 10,
         offsets=[Offset3DTuple(4.0, -33.0, -8.0)] * 10,
         diamond_locs3d=[Offset3DTuple(0.1, 0.2, 0.3)] * 10,
         raw_diamond_3d=[Offset3DTuple(3.0, -19.0, 0.5)] * 10,
-    )
+    ))
 
     assert dcs_path.exists(), "the measured coordinate system is saved for the restart"
     assert len(boxes) == 1
@@ -511,13 +539,12 @@ def test_a_dcs_run_without_an_active_calibration_writes_nothing(app_model, dcs_p
     assert window._diamond_triangle_calib_run is None, "the run never started"
     action.setChecked.assert_called_once_with(False)
 
-    MainWindow._handle_diamond_triangle_calib_run(
-        window,
+    MainWindow._handle_diamond_triangle_calib_run(window, DcsSamples(
         positions=[Offset3DTuple(7.0, 4.5, 6.5)] * 10,
         offsets=[Offset3DTuple(4.0, -33.0, -8.0)] * 10,
         diamond_locs3d=[Offset3DTuple(0.1, 0.2, 0.3)] * 10,
         raw_diamond_3d=[Offset3DTuple(3.0, -19.0, 0.5)] * 10,
-    )
+    ))
 
     reason = app_model.dcs_refusal()
     assert warnings == [("Calibrate Coordinate System", reason)] * 2
