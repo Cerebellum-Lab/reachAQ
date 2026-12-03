@@ -165,6 +165,11 @@ frames (`src/reachaq/inference/marker_locator.py`, `marker_triangulation.py`):
 2. For each marker, the candidates of every live camera are triangulated together and
    reprojected. A combination passes when it reprojects within 3 px (1 px for two cameras).
    Of those, the brightest is the marker: the markers are the brightest objects in view.
+   A combination must also have the marker's physical size (blob area at its depth): Diamond
+   8-16 mm², Triangle 2.5-6.5 mm² (measured 11.2-12.6 and 3.8-5.4 on christielab10). The
+   presented pellet, about 9-10 mm², is not the Triangle's size, and a round object is not
+   the Diamond's shape: a square fits a 4-gon and a triangle a 3-gon at about 1.0 of its area,
+   a disc at 1.23 and 1.53 or more.
 3. Every live camera must agree. With one view unusable the marker is absent for that frame,
    because two views alone can agree on the wrong blobs.
 
@@ -219,6 +224,8 @@ per-frame spread is not the test: the gate before 2026-12-02, every per-frame st
 
 | Reason | Refused when |
 |---|---|
+| `CameraUnavailable` | the markers cannot be measured: fewer than two enabled, calibrated cameras, or a live camera handed over no frames (the reason names it) |
+| `CaptureFailed` | measuring the markers failed during the capture (the reason says how; the app log has the traceback) |
 | `MissingData` | fewer than 3 offsets or 10 diamond locations |
 | `NotPresented` | the pellet machine was not presenting (after Send) when the capture started or ended. Deliveries go through Send, so DCS is measured in that state. The board reports the commanded position, not a measured one, so it cannot show where the stage really is: on christielab10 (2026-12-02) z sat more than 7 mm apart after different homes while reporting the same position |
 | `LowDetection` | the markers were seen in less than half of the capture's pose frames |

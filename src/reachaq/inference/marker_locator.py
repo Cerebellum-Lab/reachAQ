@@ -39,6 +39,21 @@ HALF_LEVEL = 0.5
 #: Seeds peaking below this share of the frame's brightest seed are texture, not markers. The
 #: dimmest marker on christielab10 peaked at 0.34 of the brightest (the left Star).
 MIN_RELATIVE_PEAK = 0.15
+#: Enclosing-polygon fits (marker_classes). Real Diamond 1.035-1.164 (camera4 under perspective);
+#: a disc of 60 px or more 1.227-1.371. A disc below MIN_DIAMOND_AREA px fits a 4-gon nearly as well
+#: as a square does; the real Diamond is 188-316 px.
+MAX_DIAMOND_QUAD_FIT = 1.20
+MIN_DIAMOND_AREA = 60
+#: Real Triangle 1.15-1.60 (the small oblique one in camera2, 69-74 px), discs 1.53 and up. A fit up
+#: to MAX_TRIANGLE_TRI_FIT is a triangle; up to MAX_OBLIQUE_TRIANGLE_TRI_FIT only when elongated too
+#: (minimum-area rectangle aspect): a disc's aspect is 1.00-1.06 at every size, the oblique Triangle's
+#: 1.7-1.9. A frontal equilateral triangle can quantize to aspect 1.0, hence the two cases.
+MAX_TRIANGLE_TRI_FIT = 1.45
+MAX_OBLIQUE_TRIANGLE_TRI_FIT = 1.75
+MIN_TRIANGLE_ASPECT = 1.10
+#: A blob this small is too pixelated for the 3-gon fit to tell a disc (a 19 px disc fits at 1.44) from a
+#: triangle; the real Triangle is 57-250 px.
+MIN_TRIANGLE_AREA = 35
 #: Two seeds whose blobs' centroids are closer than this (px) found the same blob.
 DUPLICATE_DISTANCE = 1.5
 #: Blob area range (px at 256); markers measured 59-314 px on christielab10.
@@ -60,6 +75,10 @@ class MarkerBlob:
     aspect: float  # long / short side of that rectangle
     touches_edge: bool
     saturated: float  # share of the blob's pixels at the frame's maximum value
+    #: Area of the smallest convex 4-gon (3-gon) enclosing the blob's hull, over the hull's area.
+    #: About 1.0 for a square (triangle) at any perspective; 1.23-1.37 (1.53-2.7) for a disc.
+    quad_fit: float = float("inf")
+    tri_fit: float = float("inf")
 
     @property
     def classes(self) -> FrozenSet[str]:
@@ -68,6 +87,13 @@ class MarkerBlob:
 
 def marker_classes(blob: MarkerBlob) -> FrozenSet[str]:
     """The markers `blob` could be. Deliberately loose: identity is settled across views.
+
+    A round bright object (a screw head, a specular spot, the presented pellet) must be none of
+    them: a disc's triangle fill (pi / 3 sqrt 3 = 0.605) sits right at the fill cut. A 4-gon
+    encloses the real Diamond within 1.035-1.164 of its hull area, a disc of the same size at 1.23
+    or more. A 3-gon encloses the real Triangle within 1.15-1.60 and a disc at 1.53 or more: above
+    1.45 a Triangle must also be elongated, as a disc never is (aspect 1.00-1.06).
+    marker_triangulation checks each marker's physical size in 3D besides.
 
     Measured on christielab10 at 175 and 700 us (2026-12-02):
     Diamond solidity 0.91-0.98, rectangle fill 0.73-0.94, triangle fill 0.54-0.56, aspect
@@ -79,9 +105,13 @@ def marker_classes(blob: MarkerBlob) -> FrozenSet[str]:
     if blob.touches_edge or not MIN_AREA <= blob.area <= MAX_AREA:
         return frozenset()
     found = set()
-    if blob.solidity >= 0.85 and blob.rectangle_fill >= 0.7 and blob.aspect <= 1.8:
+    if (blob.solidity >= 0.85 and blob.rectangle_fill >= 0.7 and blob.aspect <= 1.8
+            and blob.area >= MIN_DIAMOND_AREA and blob.quad_fit <= MAX_DIAMOND_QUAD_FIT):
         found.add(DIAMOND)
-    if blob.solidity >= 0.72 and blob.triangle_fill >= 0.6 and blob.aspect <= 2.6:
+    triangular = (blob.tri_fit <= MAX_TRIANGLE_TRI_FIT
+                  or (blob.tri_fit <= MAX_OBLIQUE_TRIANGLE_TRI_FIT and blob.aspect >= MIN_TRIANGLE_ASPECT))
+    if (blob.solidity >= 0.72 and blob.triangle_fill >= 0.6 and blob.aspect <= 2.6
+            and blob.area >= MIN_TRIANGLE_AREA and triangular):
         found.add(TRIANGLE)
     if 0.4 <= blob.solidity <= 0.78 and blob.triangle_fill <= 0.48:
         found.add(STAR)
@@ -112,6 +142,8 @@ def _measure(blob: np.ndarray, roi: np.ndarray, image: np.ndarray, peak: float, 
     hull_area = cv2.contourArea(cv2.convexHull(contour))
     triangle_area, _ = cv2.minEnclosingTriangle(contour.astype(np.float32))
     (_, _), (side_a, side_b), _ = cv2.minAreaRect(contour)
+    hull = cv2.convexHull(contour)
+    quad_fit, tri_fit = (_enclosing_fit(hull, sides, hull_area) for sides in (4, 3))
     # The centroid weights every pixel of the cut blob by its height above the background;
     # the one-pixel dilation keeps the blob's soft edge, which carries sub-pixel position.
     mask = cv2.dilate(blob, np.ones((3, 3), np.uint8)).astype(bool)
@@ -135,7 +167,20 @@ def _measure(blob: np.ndarray, roi: np.ndarray, image: np.ndarray, peak: float, 
         touches_edge=bool(blob_rows.min() <= 1 or blob_cols.min() <= 1
                           or blob_rows.max() >= height - 2 or blob_cols.max() >= width - 2),
         saturated=float((pixels >= full_scale).mean()) if pixels.size and full_scale >= 255 else 0.0,
+        quad_fit=quad_fit,
+        tri_fit=tri_fit,
     )
+
+
+def _enclosing_fit(hull: np.ndarray, sides: int, hull_area: float) -> float:
+    """Area of the smallest convex `sides`-gon enclosing `hull`, over the hull's own area."""
+    if hull_area <= 0 or len(hull) < sides:
+        return float("inf")
+    try:
+        polygon = cv2.approxPolyN(hull, sides, epsilon_percentage=-1.0, ensure_convex=True)
+    except cv2.error:
+        return float("inf")
+    return float(cv2.contourArea(polygon) / hull_area)
 
 
 def find_blobs(frame: np.ndarray) -> List[MarkerBlob]:

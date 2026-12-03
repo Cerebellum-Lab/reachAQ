@@ -20,7 +20,7 @@ from typing import Dict, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from reachaq.inference.marker_locator import DIAMOND, TRIANGLE, MarkerBlob, find_blobs
+from reachaq.inference.marker_locator import DIAMOND, STAR, TRIANGLE, MarkerBlob, find_blobs
 from reachaq.inference.triangulation import LiveCamera, triangulate_dlt, undistort_normalised
 
 #: A combination of three or more views whose residual is above this (px) is not a marker.
@@ -29,6 +29,12 @@ MAX_ASSOCIATION_RESIDUAL_PX = 3.0
 #: The same for two views, which DLT fits far more easily: a real pair reprojects to within
 #: 0.01-0.03 px (christielab10 left-right), so a pair needs to agree much more closely.
 MAX_PAIR_RESIDUAL_PX = 1.0
+#: Each marker's physical area (mm^2, physical_area_mm2): a combination outside its range is not that
+#: marker, whatever its 2D shape. Measured on christielab10 (2026-12-02, live exposure, fixture and
+#: all 27 grid positions): Diamond 11.2-12.6, Triangle 3.75-5.4, Star 2.0-6.7. A 45 mg pellet
+#: (about 3.5 mm across) is 9-10 mm^2, outside the Triangle's range; it is inside the Diamond's,
+#: which its round shape keeps out (marker_locator.MAX_DIAMOND_QUAD_FIT).
+MARKER_AREA_MM2 = {DIAMOND: (8.0, 16.0), TRIANGLE: (2.5, 6.5), STAR: (1.5, 9.0)}
 #: Candidates per view considered for one marker, brightest first.
 MAX_CANDIDATES_PER_VIEW = 6
 
@@ -40,6 +46,9 @@ class MarkerFix:
     views: Tuple[str, ...]
     pixels: Tuple[Tuple[float, float], ...]
     residual_px: float
+    #: The marker's physical area (mm^2): each view's blob area scaled by (depth / focal)^2,
+    #: the median over the views. Independent of the 2D shape cuts (marker_size_refusal).
+    area_mm2: float = float("nan")
 
 
 def reproject(point: np.ndarray, camera: LiveCamera) -> np.ndarray:
@@ -72,9 +81,20 @@ def triangulate_views(pixels: Sequence[Tuple[float, float]],
     return _solve([_normalised(pixel, camera) for pixel, camera in zip(pixels, cameras)], pixels, cameras)
 
 
+def physical_area_mm2(point: np.ndarray, blobs: Sequence[MarkerBlob], cameras: Sequence[LiveCamera]) -> float:
+    """The median over views of each blob's area in mm^2 at the depth of `point`."""
+    areas = []
+    for blob, camera in zip(blobs, cameras):
+        depth = float((np.asarray(camera.projection[:, :3], float) @ point + camera.projection[:, 3])[2])
+        focal = float(np.sqrt(camera.matrix[0, 0] * camera.matrix[1, 1]))
+        if depth > 0 and focal > 0:
+            areas.append(blob.area * (depth / focal) ** 2)
+    return float(np.median(areas)) if areas else float("nan")
+
+
 def _best_fix(candidates: Mapping[str, Sequence[MarkerBlob]], cameras: Mapping[str, LiveCamera],
               max_residual_px: float, used: Mapping[str, set], normalised: Dict[int, np.ndarray],
-              min_views: int) -> Optional[MarkerFix]:
+              min_views: int, area_range: Tuple[float, float] = (0.0, float("inf"))) -> Optional[MarkerFix]:
     """The combination the most views agree on (residual within `max_residual_px`), and among
     those the brightest: the lowest sum of each blob's brightness rank in its view. The
     residual only breaks ties. It cannot rank on its own: on christielab10 a bright edge of
@@ -93,6 +113,9 @@ def _best_fix(candidates: Mapping[str, Sequence[MarkerBlob]], cameras: Mapping[s
                 point, residual = _solve([normalised[id(blob)] for _, blob in choice], pixels, views)
                 if residual > (max_residual_px if size > 2 else min(max_residual_px, MAX_PAIR_RESIDUAL_PX)):
                     continue
+                area = physical_area_mm2(point, [blob for _, blob in choice], views)
+                if not area_range[0] <= area <= area_range[1]:
+                    continue  # the views agree on something, but not something this marker's size
                 key = (sum(rank for rank, _ in choice), residual)
                 if best is None or key < best[0]:
                     best = (key, MarkerFix(point, subset, pixels, residual), [blob for _, blob in choice])
@@ -100,7 +123,8 @@ def _best_fix(candidates: Mapping[str, Sequence[MarkerBlob]], cameras: Mapping[s
             _, fix, blobs = best
             for name, blob in zip(fix.views, blobs):
                 used.setdefault(name, set()).add(id(blob))
-            return fix
+            return MarkerFix(fix.point, fix.views, fix.pixels, fix.residual_px,
+                             physical_area_mm2(fix.point, blobs, [cameras[name] for name in fix.views]))
     return None
 
 
@@ -130,7 +154,8 @@ def locate_markers(frames: Mapping[str, np.ndarray], cameras: Sequence[LiveCamer
                 if id(blob) not in normalised:
                     normalised[id(blob)] = _normalised((blob.x, blob.y), by_name[name])
         fix = _best_fix(candidates, by_name, max_residual_px, used, normalised,
-                        len(by_name) if min_views is None else min_views)
+                        len(by_name) if min_views is None else min_views,
+                        MARKER_AREA_MM2.get(marker, (0.0, float("inf"))))
         if fix is not None:
             fixes[marker] = fix
     return fixes

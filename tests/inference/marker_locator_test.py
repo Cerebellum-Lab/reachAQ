@@ -93,3 +93,21 @@ def test_each_blob_is_reported_once_brightest_first():
     blobs = find_blobs(frame)
     assert len(blobs) == 2
     assert blobs[0].classes == {TRIANGLE} and blobs[1].classes == {DIAMOND}
+
+
+def disc(center, radius, value=230, size=256, seed=0):
+    """A rendered bright disc: a screw head, a specular spot or the pellet, seen end on."""
+    big = np.zeros((size * _SUPERSAMPLE, size * _SUPERSAMPLE), np.float32)
+    cv2.circle(big, (int(round((center[0] + 0.5) * _SUPERSAMPLE - 0.5)), int(round((center[1] + 0.5) * _SUPERSAMPLE - 0.5))),
+               int(round(radius * _SUPERSAMPLE)), float(value), -1)
+    image = big.reshape(size, _SUPERSAMPLE, size, _SUPERSAMPLE).mean(axis=(1, 3)) + 10.0
+    image += np.random.default_rng(seed).normal(0.0, 1.0, image.shape)
+    return np.clip(image, 0, 255).round().astype(np.uint8)
+
+
+@pytest.mark.parametrize("radius", [2.5, 3, 4, 5, 6, 8, 10, 12])
+def test_a_bright_disc_is_neither_a_diamond_nor_a_triangle(radius):
+    """A disc's triangle fill (pi / 3 sqrt 3 = 0.605) sits at the fill cut; the enclosing-polygon
+    fits keep it out of both classes at every size."""
+    blob = blob_at(disc((120.3, 130.6), radius), (120.3, 130.6))
+    assert not blob.classes & {DIAMOND, TRIANGLE}

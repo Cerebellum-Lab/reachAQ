@@ -17,7 +17,7 @@ from reachaq.inference.marker_locator import DIAMOND, TRIANGLE
 from reachaq.inference.marker_triangulation import locate_markers, reproject, triangulate_views
 from reachaq.inference.triangulation import LiveCamera
 
-from marker_locator_test import render
+from marker_locator_test import disc, render
 
 DATA = Path(__file__).parent / "data" / "markers_christielab10_20261202"
 NAMES = ("left", "right", "camera4")
@@ -26,6 +26,24 @@ DIAMOND_REFERENCE = np.array([-15.605, 16.389, 25.056])
 TRIANGLE_REFERENCE = np.array([5.428, -12.480, 31.523])
 # The same two in independently written ROI centroid code: 36.268 mm.
 DIAMOND_TRIANGLE_MM = 36.299
+
+
+# Physical areas (mm^2) the synthetic markers are rendered at: christielab10's measured sizes.
+DIAMOND_MM2, TRIANGLE_MM2, PELLET_MM2 = 11.8, 4.3, 9.6
+
+
+def radius_px(kind, point, camera):
+    """The rendered half-diagonal (Diamond), circumradius (Triangle) or radius (pellet disc), in
+    px, that gives the marker its physical size at its depth in `camera`."""
+    depth = float((camera.projection[:, :3] @ point + camera.projection[:, 3])[2])
+    focal = float(np.sqrt(camera.matrix[0, 0] * camera.matrix[1, 1]))
+    if kind == DIAMOND:
+        mm = np.sqrt(DIAMOND_MM2 / 2)
+    elif kind == TRIANGLE:
+        mm = np.sqrt(4 * TRIANGLE_MM2 / (3 * np.sqrt(3)))
+    else:
+        mm = np.sqrt(PELLET_MM2 / np.pi)
+    return mm * focal / depth
 
 
 @pytest.fixture(scope="module")
@@ -42,7 +60,7 @@ def rendered_views(cameras, markers, *, extra=None, skip=(), seed=0):
     """One frame per camera with each (kind, 3D point, brightness) marker drawn at its projection."""
     frames = {}
     for index, camera in enumerate(cameras):
-        shapes = [(kind, tuple(reproject(point, camera)), 10, value)
+        shapes = [(kind, tuple(reproject(point, camera)), radius_px(kind, point, camera), value)
                   for kind, point, value in markers if (camera.name, kind) not in skip]
         shapes += (extra or {}).get(camera.name, [])
         frames[camera.name], _ = render(shapes, seed=seed + index)
@@ -124,3 +142,48 @@ def test_christielab10_at_four_times_the_exposure_refuses_the_bloomed_triangle(c
     fixes = locate_markers(real_frames("700us_000"), cameras)
     assert TRIANGLE not in fixes
     assert np.linalg.norm(fixes[DIAMOND].point - DIAMOND_REFERENCE) < 0.15
+
+
+def _with_pellet(cameras, pellet, triangle_value=200):
+    frames = {}
+    for index, camera in enumerate(cameras):
+        image, _ = render([(TRIANGLE, tuple(reproject(TRIANGLE_REFERENCE, camera)),
+                            radius_px(TRIANGLE, TRIANGLE_REFERENCE, camera), triangle_value)], seed=index)
+        x, y = reproject(pellet, camera)
+        round_one = disc((x, y), radius_px("pellet", pellet, camera), value=250, seed=index)
+        frames[camera.name] = np.maximum(image, round_one)
+    return frames
+
+
+def test_a_pellet_beside_the_triangle_is_not_taken_for_it(cameras):
+    """The presented pellet: brighter than the Triangle, round, a few mm away and seen by every
+    camera at one 3D point, so the residual cannot tell them apart. Its shape and size can."""
+    pellet = TRIANGLE_REFERENCE + [0.0, 8.0, 0.0]  # clear of the Triangle in every view (22-41 px)
+    fix = locate_markers(_with_pellet(cameras, pellet), cameras, markers=(TRIANGLE,))[TRIANGLE]
+    assert np.linalg.norm(fix.point - TRIANGLE_REFERENCE) < 0.05
+    assert 2.5 <= fix.area_mm2 <= 6.5
+
+
+def test_a_pellet_touching_the_triangle_leaves_it_absent_not_misplaced(cameras):
+    """Where the pellet's blob merges with the Triangle's in a view, that view has no Triangle;
+    the marker is absent (and DCS refuses for too few detections) rather than measured wrong."""
+    pellet = TRIANGLE_REFERENCE + [0.0, 0.0, 2.5]
+    fixes = locate_markers(_with_pellet(cameras, pellet), cameras, markers=(TRIANGLE,))
+    if TRIANGLE in fixes:
+        assert np.linalg.norm(fixes[TRIANGLE].point - TRIANGLE_REFERENCE) < 0.05
+
+
+def test_a_round_object_alone_is_found_as_no_marker(cameras):
+    """With only a bright round object in view, consistent in 3D, nothing is reported."""
+    frames = {}
+    for index, camera in enumerate(cameras):
+        x, y = reproject(DIAMOND_REFERENCE, camera)
+        frames[camera.name] = disc((x, y), radius_px(DIAMOND, DIAMOND_REFERENCE, camera) * 1.1, value=250, seed=index)
+    assert locate_markers(frames, cameras) == {}
+
+
+@pytest.mark.parametrize("tag", ["175us_000"])
+def test_christielab10_markers_have_their_physical_size(cameras, tag):
+    fixes = locate_markers(real_frames(tag), cameras)
+    assert 11.0 <= fixes[DIAMOND].area_mm2 <= 12.5
+    assert 3.5 <= fixes[TRIANGLE].area_mm2 <= 4.5
