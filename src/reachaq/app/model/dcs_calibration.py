@@ -64,6 +64,9 @@ DCS_NOISY_DISTANCE = 0.2
 #: biased 1.7-3.7 px, so the limit sits under it, with 2x margin over the worst real 0.85 px.
 #: Agreed with the marker-locator work: the median per-frame residual may not exceed this.
 DCS_MAX_REPROJECTION_PX = 2.0
+#: Sensitivity (measured on 64ad82d7): with 3 views the DLT spreads one camera's error over all
+#: of them, so it shows at about 0.3x (5 px off gives 1.55 px, 10 px about 3 px). The 2 px
+#: median refuses a one-camera error from about 6.5 px; the 5 px frame limit is about 16 px.
 #: A frame whose residual is above this does not count as a detection of the markers.
 DCS_MAX_FRAME_REPROJECTION_PX = 5.0
 #: A camera's median needs the marker in at least this many of its frames to count as a view.
