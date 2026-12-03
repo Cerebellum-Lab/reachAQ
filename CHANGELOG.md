@@ -6,6 +6,8 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-03
+
 ### Added
 
 - **`reachaq-ctl`** runs the operator's features on the running app from a shell, without
