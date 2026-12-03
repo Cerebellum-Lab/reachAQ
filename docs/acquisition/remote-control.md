@@ -177,6 +177,35 @@ rather than measured wrong; the diamond shifts by 0.08 mm. Run DCS at the live e
 The pose model plays no part in this DCS. The live 3D drift monitor still uses it, so until
 the live model finds the markers, its diamond-to-triangle offsets will not match this DCS.
 
+**Keep the drift actions off until the live model is retrained on the rig's markers.** The
+drift monitor moves the stage only through home-on-excessive-drift, and both drift actions
+have their own switch in the system configuration's behavior section:
+
+| Key | Default | Set it to | What it does when on |
+|---|---|---|---|
+| `homeOnExcessiveDriftDistance.enabled` (Preferences toggle) | false | false | homes the stage when the measured drift passes `excessiveDistanceThreshold` |
+| `pelletDelivery.autoCorrectMotorsDrift` | false | false | live motor drift correction (no GUI toggle; disabled in code) |
+
+With both off and live 3D on, an untrained model only adds log noise. While the stage is at
+the delivery position, `motor drift` errors are logged every 2 s, and so are diamond-coordinate
+errors. Nothing moves.
+
+#### Rollout on christielab10 (2026-12-02)
+
+Do these in order, so that nothing runs on a bad drift signal:
+
+1. Deploy v4.2.0 with `live3d: false`.
+2. Merge feat/remote-ctl, then feat/dcs-marker-locator. Release and deploy.
+3. Check that the drift actions are off: both keys above are `false` in
+   `~/reachAQ/system_configuration.yaml`.
+4. Switch live 3D on.
+5. Run Calibrate Coordinate System with the marker locator, only on Ben's direct go for stage
+   motion. Connecting homes the stage.
+6. Record.
+
+Switch the drift actions back on only once a model retrained on the v18 views tracks the
+Diamond and the Triangle in every camera.
+
 #### The DCS checks
 
 With live pose, keypoint jitter is steady and unbiased. On christielab10 (2026-12-02, 1501 frames with the
