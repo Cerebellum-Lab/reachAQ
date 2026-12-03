@@ -139,7 +139,7 @@ and a long job (capture, refresh, `calib dcs`, `calib make3d`) waits until it en
 It needs:
 
 - acquisition running;
-- live inference on (DCS measures from live pose; start the host with `--live-inference` if the configuration has it off);
+- live inference on, for the live-pose path only (a legacy or format-2 calibration; start the host with `--live-inference` if the configuration has it off). With a format-3 calibration the markers are measured in the camera frames and live inference is not needed;
 - live 3D on;
 - an active 3D calibration;
 - a valid DCS configuration loaded (a stale one is fine; this is how one is redone);

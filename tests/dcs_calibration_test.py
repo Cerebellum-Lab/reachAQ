@@ -458,10 +458,20 @@ def test_the_limits_agreed_with_the_marker_locator():
 
 
 def test_a_run_is_refused_without_live_inference(app_model, stale, monkeypatch):
+    """The live-pose path (no marker source): without live inference it can only time out."""
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: None)
     monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
     monkeypatch.setattr(type(app_model), "acquisition_started", property(lambda self: True))
     monkeypatch.setattr(type(app_model.inference), "is_enabled", property(lambda self: False))
     assert "needs live inference on" in dcs_run_refusal(app_model)
+
+
+def test_a_marker_source_run_is_not_refused_without_live_inference(app_model, stale, monkeypatch):
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    monkeypatch.setattr(type(app_model), "acquisition_started", property(lambda self: True))
+    monkeypatch.setattr(type(app_model.inference), "is_enabled", property(lambda self: False))
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: _marker_source(_real_frames()))
+    assert dcs_run_refusal(app_model) is None
 
 
 def test_missing_data_says_what_was_missing(app_model):

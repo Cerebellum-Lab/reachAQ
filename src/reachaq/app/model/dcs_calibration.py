@@ -161,8 +161,9 @@ def dcs_run_refusal(app_model) -> Optional[str]:
         return f"Calibrate Coordinate System is not possible while a session is {app_model.session_recording_status.value}"
     if app_model.status is not AppModelStatus.RUNNING or not app_model.acquisition_started:
         return "Calibrate Coordinate System needs acquisition running (capture start)"
-    if not getattr(app_model.inference, "is_enabled", True):
-        # It measures from live pose: without it the capture can only time out with no data.
+    if not getattr(app_model.inference, "is_enabled", True) and dcs_marker_source(app_model) is None:
+        # Without a marker source it measures from live pose, so without live inference the
+        # capture can only time out with no data. The marker locator reads the frames itself.
         return ("Calibrate Coordinate System needs live inference on; it is off in the configuration "
                 "(start the host with --live-inference, or switch it on in Preferences)")
     cfg = app_model.behavior.algorithm.loaded_diamond_triangle_config
