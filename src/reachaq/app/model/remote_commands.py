@@ -335,8 +335,17 @@ def _pellet_transition(app_model, trigger: str, **kwargs) -> Dict[str, Any]:
     event = pellet.machine.events[trigger]
     outcome: Dict[str, Any] = {}
     done = threading.Event()
+    # A call the behavior thread reaches only after the caller gave up must not run: the caller
+    # was told it did not, and a retry would otherwise move the stage twice.
+    state_lock = threading.Lock()
+    state = {"cancelled": False, "started": False}
 
     def run():
+        with state_lock:
+            if state["cancelled"]:
+                logger.warning("pellet %s: dropped, the caller gave up waiting for it", trigger)
+                return
+            state["started"] = True
         try:
             outcome["ok"] = bool(event.trigger(pellet, **kwargs))
         except Exception as err:  # reported to the caller, not raised on the behavior thread
@@ -346,8 +355,15 @@ def _pellet_transition(app_model, trigger: str, **kwargs) -> Dict[str, Any]:
 
     BehaviorAlgorithm.put_func_call(run, wait=False)
     if not done.wait(PELLET_TRANSITION_TIMEOUT_S):
-        raise CommandRefused(f"pellet {trigger}: the behavior thread did not run it within "
-                             f"{PELLET_TRANSITION_TIMEOUT_S:.0f} s; check status before retrying")
+        with state_lock:
+            started = state["started"]
+            if not started:
+                state["cancelled"] = True
+        if not started:
+            raise CommandRefused(f"pellet {trigger}: the behavior thread did not run it within "
+                                 f"{PELLET_TRANSITION_TIMEOUT_S:.0f} s; it was cancelled and will not run")
+        # Started just before the deadline: it is running, so its outcome is worth the wait.
+        done.wait()
     if "error" in outcome:
         raise CommandRefused(f"pellet {trigger} refused: {outcome['error']}{_refusal_detail(app_model)}")
     if not outcome["ok"]:

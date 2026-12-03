@@ -431,3 +431,40 @@ def test_the_legacy_start_with_the_confirmation_starts(app_model, monkeypatch):
     rsp = app_model._handle_rpc_service_command(request)
     assert rsp.result is ApiCommandRequestResult.PENDING_WITH_NOTIFICATION
     assert done.wait(5) and started == [1]
+
+
+
+def test_a_pellet_transition_that_timed_out_never_runs_later(monkeypatch):
+    # The behavior thread is held past the timeout; when it frees, the queued call must not move
+    # the stage, or a retry would make two.
+    event = _Event(True)
+    app = _machine_app(monkeypatch, event, run=False)
+    from reachaq.behavior import BehaviorAlgorithm
+    queued = []
+    monkeypatch.setattr(BehaviorAlgorithm, "put_func_call",
+                        classmethod(lambda cls, func, *a, **k: queued.append(func)))
+    with pytest.raises(remote_commands.CommandRefused, match="cancelled and will not run"):
+        remote_commands._pellet_transition(app, "send_pellet", force=True)
+    queued[0]()  # the behavior thread gets to it now
+    assert event.calls == []
+
+
+def test_a_pellet_transition_already_running_at_the_deadline_is_waited_for(monkeypatch):
+    import threading as _threading
+
+    started, release = _threading.Event(), _threading.Event()
+
+    class _Slow(_Event):
+        def trigger(self, model, **kwargs):
+            started.set()
+            release.wait(5)
+            return super().trigger(model, **kwargs)
+
+    event = _Slow(True)
+    app = _machine_app(monkeypatch, event, run=False)
+    from reachaq.behavior import BehaviorAlgorithm
+    monkeypatch.setattr(BehaviorAlgorithm, "put_func_call",
+                        classmethod(lambda cls, func, *a, **k: _threading.Thread(target=func, daemon=True).start()))
+    _threading.Timer(0.4, release.set).start()  # finishes after the 0.2 s deadline
+    assert remote_commands._pellet_transition(app, "send_pellet", force=True)["sent"] is True
+    assert started.is_set() and event.calls == [{"force": True}]
