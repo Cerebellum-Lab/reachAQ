@@ -53,8 +53,8 @@ from reachaq.app.model.dcs_calibration import (DEFAULT_DCS_DURATION, DEFAULT_DCS
                                                DcsCapture, DcsFailure, DcsSamples, default_dcs_path,
                                                evaluate_dcs, save_dcs)
 from reachaq.app.model.dcs_state import DcsState
-from reachaq.app.model.operator_actions import (REFRESH_IN_PROGRESS, add_refresh_listener,
-                                                hardware_refresh_refusal, nidaq_discovery,
+from reachaq.app.model.operator_actions import (add_refresh_listener, begin_nidaq_discovery,
+                                                end_nidaq_discovery, hardware_refresh_refusal,
                                                 refresh_hardware, refresh_in_progress,
                                                 remove_refresh_listener)
 from reachaq.app.model.helpers import get_config_location
@@ -1361,8 +1361,11 @@ class MainWindow(QMainWindow):
         if self._nidaq_discovery_thread is not None and self._nidaq_discovery_thread.is_alive():
             self.statusBar().showMessage("NI-DAQ discovery is already in progress", 5000)
             return
-        if refresh_in_progress():
-            self.statusBar().showMessage(REFRESH_IN_PROGRESS, 5000)
+        # Taken here, on the GUI thread, so a local API refresh cannot start between this check
+        # and the discovery; the discovery thread gives it back.
+        refusal = begin_nidaq_discovery()
+        if refusal is not None:
+            self.statusBar().showMessage(refusal, 5000)
             return
 
         self.edit_daq_ports_action.setEnabled(False)
@@ -1372,13 +1375,13 @@ class MainWindow(QMainWindow):
 
         def discover_worker():
             try:
-                # Held so that a local API refresh is refused meanwhile.
-                with nidaq_discovery():
-                    devices, discovery_error = discover_nidaq_devices()
+                devices, discovery_error = discover_nidaq_devices()
             except Exception as exc:
                 logger.exception("NI-DAQ discovery failed")
                 devices = tuple()
                 discovery_error = str(exc) or exc.__class__.__name__
+            finally:
+                end_nidaq_discovery()
             self.nidaq_discovery_finished.emit(devices, discovery_error)
 
         thread = threading.Thread(target=discover_worker, daemon=True, name="DiscoverNidaq")

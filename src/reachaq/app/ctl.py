@@ -58,11 +58,9 @@ EXIT_TIMEOUT = 5
 RIG_LOCK_PATH = Path("/tmp/reachaq-rig-exclusive.lock")
 USER_DEFINED = "USER_DEFINED"
 
-#: The commands that answer "pending" and send their result when the job ends. reachaq-ctl
-#: waits for that result however long it takes (unless --timeout is given), so the rig lock
-#: is held for as long as the job runs.
-LONG_JOBS = frozenset({"capture.start", "capture.stop", "hardware.refresh", "calib.dcs", "calib.make3d"})
-#: How long to wait for an answer to anything else, and for a long job's first answer.
+#: How long to wait for an answer, and for a long job's first one. A long job (the app answers
+#: "pending" and sends its result when the job ends) is then waited for however long it takes,
+#: unless --timeout is given, so the rig lock is held for as long as the job runs.
 DEFAULT_TIMEOUT = 30.0
 #: How often a long wait checks that the app is still connected.
 POLL_S = 1.0

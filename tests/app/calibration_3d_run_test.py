@@ -306,3 +306,16 @@ def test_a_refresh_waits_for_nidaq_discovery():
             operator_actions.refresh_hardware(app)
     assert operator_actions.hardware_refresh_refusal(app) is None
     assert not operator_actions.refresh_in_progress()
+
+
+
+def test_a_discovery_and_a_refresh_never_both_go_ahead():
+    assert operator_actions.begin_nidaq_discovery() is None
+    try:
+        assert operator_actions.begin_nidaq_discovery() == operator_actions.NIDAQ_DISCOVERY_IN_PROGRESS
+        assert operator_actions.hardware_refresh_refusal(_refresh_app()) == operator_actions.NIDAQ_DISCOVERY_IN_PROGRESS
+    finally:
+        operator_actions.end_nidaq_discovery()
+    with operator_actions._refresh_lock:
+        assert operator_actions.begin_nidaq_discovery() == operator_actions.REFRESH_IN_PROGRESS
+    assert not operator_actions.nidaq_discovery_in_progress(), "a refused discovery holds nothing"

@@ -49,11 +49,34 @@ def _notify_refresh(running: bool) -> None:
             logger.exception("hardware refresh listener failed")
 
 
+def begin_nidaq_discovery() -> Optional[str]:
+    """Take the hold Edit DAQ Ports keeps while it discovers NI-DAQ devices (a refresh is refused
+    meanwhile), or say why not: a discovery or a refresh already running. Taken on the GUI
+    thread before the discovery thread starts, so a local API refresh cannot slip in between;
+    end_nidaq_discovery gives it back. Each side takes its own lock before checking the
+    other's, so a refresh and a discovery never both go ahead."""
+    if not _nidaq_discovery_lock.acquire(blocking=False):
+        return NIDAQ_DISCOVERY_IN_PROGRESS
+    if _refresh_lock.locked():
+        _nidaq_discovery_lock.release()
+        return REFRESH_IN_PROGRESS
+    return None
+
+
+def end_nidaq_discovery() -> None:
+    _nidaq_discovery_lock.release()
+
+
 @contextmanager
 def nidaq_discovery() -> Iterator[None]:
-    """Held while Edit DAQ Ports discovers NI-DAQ devices: a refresh is refused meanwhile."""
-    with _nidaq_discovery_lock:
+    """begin_nidaq_discovery and end_nidaq_discovery around a block; RuntimeError when refused."""
+    refusal = begin_nidaq_discovery()
+    if refusal is not None:
+        raise RuntimeError(refusal)
+    try:
         yield
+    finally:
+        end_nidaq_discovery()
 
 
 def nidaq_discovery_in_progress() -> bool:
