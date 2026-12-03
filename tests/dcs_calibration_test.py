@@ -4,6 +4,7 @@ The GUI's own path through it is covered by dcs_staleness_test (MainWindow's han
 these cover the capture, the checks and run_dcs, the local API's whole job.
 """
 
+import dataclasses
 import threading
 import time
 from pathlib import Path
@@ -576,6 +577,46 @@ def test_each_new_frame_set_is_measured_once(app_model, monkeypatch):
     source.frame_sources[0].latest_frame = fresh_left
     samples = _capture_markers(app_model, monkeypatch, source)
     assert samples.frames == 2 and len(samples.offsets) == 2
+
+
+def test_a_disabled_camera_is_left_out_of_the_marker_source():
+    source = _marker_source({})
+    model = SimpleNamespace(
+        _pose_algorithm=SimpleNamespace(live_cameras=source.cameras, frame_transform=np.eye(3), cam_offsets=None),
+        cameras=[SimpleNamespace(name=c.name, is_enabled=c.name != "camera4") for c in source.cameras])
+    chosen = dcs_calibration.dcs_marker_source(model)
+    assert [c.name for c in chosen.cameras] == ["left", "right"] and chosen.problem is None
+    model.cameras[1].is_enabled = False
+    chosen = dcs_calibration.dcs_marker_source(model)
+    assert [c.name for c in chosen.cameras] == ["left"]
+    assert "two enabled, calibrated cameras" in chosen.problem and "camera4" in chosen.problem
+
+
+def test_too_few_enabled_cameras_end_the_capture_with_the_reason(app_model, monkeypatch):
+    source = dataclasses.replace(_marker_source(_real_frames()), problem="the markers need two enabled cameras")
+    samples = _capture_markers(app_model, monkeypatch, source, duration=60)
+    assert samples.failure == ("CameraUnavailable", "the markers need two enabled cameras")
+    with pytest.raises(DcsFailure) as raised:
+        evaluate_dcs(app_model, samples, post_event=lambda *a: None)
+    assert raised.value.reason == "CameraUnavailable"
+
+
+def test_a_camera_that_never_hands_over_a_frame_is_named(app_model, monkeypatch):
+    frames = _real_frames()
+    frames["camera4"] = None
+    samples = _capture_markers(app_model, monkeypatch, _marker_source(frames))
+    assert samples.failure[0] == "CameraUnavailable" and "camera4" in samples.failure[1]
+
+
+def test_a_failure_while_measuring_ends_the_capture(app_model, monkeypatch):
+    source = _marker_source(_real_frames())
+
+    def broken():
+        raise RuntimeError("camera gone")
+
+    source.frame_sources[0].latest_frame = broken
+    samples = _capture_markers(app_model, monkeypatch, source, duration=60)
+    assert samples.failure[0] == "CaptureFailed" and "camera gone" in samples.failure[1]
 
 
 def test_a_camera_without_a_frame_measures_nothing(app_model, monkeypatch):

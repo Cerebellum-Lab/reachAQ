@@ -125,6 +125,9 @@ class DcsSamples:
     #: Whether the pellet was presented by a Send (pellet machine monitoring) when the capture
     #: started and when it stopped; None when not recorded (samples made outside DcsCapture).
     presented: Optional[bool] = None
+    #: (reason, message) when the capture itself could not measure: a live camera disabled or
+    #: handing over no frames (CameraUnavailable), or the measuring failed (CaptureFailed).
+    failure: Optional[Tuple[str, str]] = None
 
 
 @dataclass(frozen=True)
@@ -197,25 +200,35 @@ class MarkerSource:
     cameras: Tuple[LiveCamera, ...]
     frame_transform: np.ndarray
     cam_offsets: np.ndarray
+    #: Why the markers cannot be measured with these cameras (fewer than two enabled), or None.
+    problem: Optional[str] = None
 
 
 def dcs_marker_source(app_model) -> Optional[MarkerSource]:
     """The MarkerSource for the installed live 3D, or None when there is no per-camera live 3D
-    (a legacy or format-2 calibration, or fewer than two live cameras with frames). The
-    cameras are live_dcs_cameras', the ones the view-agreement gate reprojects into."""
+    (a legacy or format-2 calibration). The cameras are live_dcs_cameras', the ones the
+    view-agreement gate reprojects into, less any that is disabled: a disabled camera hands
+    over no frames, and every frame set needs all of them. With fewer than two left the source
+    says why (`problem`), and the capture refuses with that rather than timing out."""
     algorithm = getattr(app_model, "_pose_algorithm", None)
     live = live_dcs_cameras(app_model)
     if algorithm is None or not live or algorithm.frame_transform is None:
         return None
     by_name = {camera.name: camera for camera in app_model.cameras}
-    cameras = tuple(camera for camera in live if camera.name in by_name)
+    cameras = tuple(camera for camera in live
+                    if camera.name in by_name and getattr(by_name[camera.name], "is_enabled", True))
+    left_out = [camera.name for camera in live if camera not in cameras]
+    problem = None
     if len(cameras) < 2:
-        return None
+        problem = (f"the markers need two enabled, calibrated cameras; only "
+                   f"{', '.join(c.name for c in cameras) or 'none'} {'is' if len(cameras) == 1 else 'are'} "
+                   f"available ({', '.join(left_out)} disabled or not in the configuration)")
     return MarkerSource(
         frame_sources=tuple(by_name[camera.name] for camera in cameras),
         cameras=cameras,
         frame_transform=np.asarray(algorithm.frame_transform, float),
         cam_offsets=offsets_vector(algorithm.cam_offsets),
+        problem=problem,
     )
 
 
@@ -265,6 +278,8 @@ class DcsCapture:
             logger.info("coordinate-system capture: markers measured in the frames of %s",
                         ", ".join(camera.name for camera in self._markers.cameras))
             self._stop_polling.clear()
+            if self._markers.problem is not None:
+                self.samples.failure = ("CameraUnavailable", self._markers.problem)
             self._poller = threading.Thread(target=self._poll_markers, name="DcsMarkers", daemon=True)
             self._poller.start()
         else:
@@ -302,31 +317,46 @@ class DcsCapture:
             self._finish()
 
     def _poll_markers(self) -> None:
-        """Measure the markers in each new set of frames until the capture stops."""
+        """Measure the markers in each new set of frames until the capture stops. Whatever
+        happens, the capture ends: a failure is recorded (DcsSamples.failure) and on_done runs,
+        so the GUI is never left capturing."""
+        try:
+            self._poll_markers_until_done()
+        except Exception as err:  # noqa: BLE001 - reported as the capture's failure
+            logger.exception("coordinate-system capture: measuring the markers failed")
+            if self.samples.failure is None:
+                self.samples.failure = ("CaptureFailed", f"measuring the markers failed: {err!r}")
+        finally:
+            if self._recording:
+                self._recording = False
+                self._finish()
+
+    def _poll_markers_until_done(self) -> None:
         source = self._markers
+        if source.problem is not None:
+            return
         period = 1.0 / DCS_MARKER_POLL_HZ
         last: Optional[Tuple[Any, ...]] = None
+        delivered = set()
         while self._recording and not self._stop_polling.is_set():
             frames = tuple(camera.latest_frame() for camera in source.frame_sources)
+            delivered.update(camera.name for camera, frame in zip(source.cameras, frames) if frame is not None)
             # Only a complete, new set: with a camera missing, two views could agree on the
             # wrong blobs (marker_triangulation.locate_markers).
             fresh = last is None or any(frame is not seen for frame, seen in zip(frames, last))
             if all(frame is not None for frame in frames) and fresh:
                 last = frames
-                try:
-                    fixes = locate_markers({camera.name: frame for camera, frame in zip(source.cameras, frames)},
-                                           source.cameras)
-                except Exception:  # noqa: BLE001 - one bad frame must not end the capture silently
-                    logger.exception("coordinate-system capture: locating the markers failed")
-                    fixes = {}
-                self._record_markers(fixes)
+                self._record_markers(locate_markers(
+                    {camera.name: frame for camera, frame in zip(source.cameras, frames)}, source.cameras))
             # The duration is checked here, not per recorded set: a camera that stops handing
             # over new frames must not hold the capture open until the timeout.
             if self._recording and time.perf_counter() - self._start_perf_c > self._duration:
-                self._recording = False
-                self._finish()
-                return
+                break
             self._stop_polling.wait(period)
+        silent = [camera.name for camera in source.cameras if camera.name not in delivered]
+        if silent and self.samples.frames == 0:
+            self.samples.failure = ("CameraUnavailable",
+                                    f"no frames from {', '.join(silent)} during the capture; check the cameras")
 
     def _record_markers(self, fixes: Mapping[str, MarkerFix]) -> None:
         """One frame set's marker fixes as DCS samples: the raw Diamond (motor frame), the
@@ -629,6 +659,8 @@ def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEve
             logger.warning("coordinate-system capture: %s", stats)
         raise DcsFailure(message, reason, stats)
 
+    if samples.failure is not None:
+        fail(samples.failure[0], f"Coordinate-system calibration failed: {samples.failure[1]}")
     if (len(samples.offsets) < DCS_MIN_OFFSETS or len(samples.diamond_locs3d) < DCS_MIN_DIAMOND_LOCATIONS
             or len(samples.raw_diamond_3d) < 2):
         # Not enough to compute the statistics; the counts say what was missing.
