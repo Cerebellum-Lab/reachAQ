@@ -444,3 +444,19 @@ def test_the_sources_own_per_frame_residuals_are_gated(residuals, refused):
 def test_the_limits_agreed_with_the_marker_locator():
     assert dcs_calibration.DCS_MAX_REPROJECTION_PX == 2.0
     assert dcs_calibration.DCS_MAX_FRAME_REPROJECTION_PX == 5.0
+
+
+
+def test_a_run_is_refused_without_live_inference(app_model, stale, monkeypatch):
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    monkeypatch.setattr(type(app_model), "acquisition_started", property(lambda self: True))
+    monkeypatch.setattr(type(app_model.inference), "is_enabled", property(lambda self: False))
+    assert "needs live inference on" in dcs_run_refusal(app_model)
+
+
+def test_missing_data_says_what_was_missing(app_model):
+    samples = DcsSamples(offsets=[Offset3DTuple(1, 2, 3)], frames=90)
+    with pytest.raises(DcsFailure, match=r"1 offsets, 0 diamond locations in 90 pose frames") as raised:
+        evaluate_dcs(app_model, samples, post_event=lambda *a: None)
+    assert raised.value.reason == "MissingData"
+    assert raised.value.stats["counts"]["offsets"] == 1 and raised.value.stats["frames"] == 90

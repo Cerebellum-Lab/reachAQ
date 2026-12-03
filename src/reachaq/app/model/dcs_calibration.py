@@ -139,6 +139,10 @@ def dcs_run_refusal(app_model) -> Optional[str]:
         return f"Calibrate Coordinate System is not possible while a session is {app_model.session_recording_status.value}"
     if app_model.status is not AppModelStatus.RUNNING or not app_model.acquisition_started:
         return "Calibrate Coordinate System needs acquisition running (capture start)"
+    if not getattr(app_model.inference, "is_enabled", True):
+        # It measures from live pose: without it the capture can only time out with no data.
+        return ("Calibrate Coordinate System needs live inference on; it is off in the configuration "
+                "(start the host with --live-inference, or switch it on in Preferences)")
     cfg = app_model.behavior.algorithm.loaded_diamond_triangle_config
     if cfg is None or not cfg.fully_valid:
         return "Calibrate Coordinate System needs a valid DCS configuration loaded"
@@ -476,9 +480,15 @@ def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEve
 
     if (len(samples.offsets) < DCS_MIN_OFFSETS or len(samples.diamond_locs3d) < DCS_MIN_DIAMOND_LOCATIONS
             or len(samples.raw_diamond_3d) < 2):
+        # Not enough to compute the statistics; the counts say what was missing.
+        stats = {"frames": samples.frames, "counts": {
+            "offsets": len(samples.offsets), "diamondLocations": len(samples.diamond_locs3d),
+            "rawDiamond": len(samples.raw_diamond_3d), "framesWith2dPoints": sum(1 for f in samples.points_2d if f)}}
         fail("MissingData",
-             "Coordinate-system calibration failed: insufficient data. Send the pellet so the "
-             "triangle is visible in both cameras, then retry calibration.")
+             "Coordinate-system calibration failed: insufficient data "
+             f"({stats['counts']['offsets']} offsets, {stats['counts']['diamondLocations']} diamond locations "
+             f"in {samples.frames} pose frames). Send the pellet so the triangle is visible in both cameras, "
+             "then retry calibration.")
     stats = dcs_statistics(samples, live_dcs_cameras(app_model) if cameras is None else cameras)
     logger.info("coordinate-system capture: %s", stats)
     # Unrounded: the report's figures are rounded for reading.

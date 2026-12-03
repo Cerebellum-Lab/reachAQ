@@ -137,6 +137,7 @@ and a long job (capture, refresh, `calib dcs`, `calib make3d`) waits until it en
 It needs:
 
 - acquisition running;
+- live inference on (DCS measures from live pose; start the host with `--live-inference` if the configuration has it off);
 - live 3D on;
 - an active 3D calibration;
 - a valid DCS configuration loaded (a stale one is fine; this is how one is redone);
