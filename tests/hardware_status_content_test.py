@@ -154,6 +154,8 @@ def test_status_panel_columns_and_scan_results(qapp):
             "rfid",
             "gpu",
             "laser",
+            "calibration",
+            "history",
         )
         assert all(not panel.is_expanded for panel in content._category_panels.values())
         assert all(label.isHidden() for label in content._info_labels.values())
@@ -613,3 +615,104 @@ def test_pellet_status_driver_fault_alone_turns_the_header_to_error(qapp):
         assert "#fdebec" in panel.header.styleSheet(), "a driver fault alone is an error"
     finally:
         content.deleteLater()
+
+
+def _six_camera_stub():
+    from reachaq.app.model.hardware_tracking import HardwareEventKind, HardwareEventLog
+
+    app_model = _AppModelStub()
+    app_model.cameras = tuple(
+        _ObservableStub(
+            name=f"camera{index}",
+            nickname="stimCam" if index == 1 else "",
+            camera_id=CameraId.reach_camera_ids()[index - 1],
+            is_enabled=True,
+            is_primary=index == 2,
+            effective_capture_binning=2 if index == 1 else None,
+            capture_shape=(540, 720) if index == 1 else (1080, 1440),
+            active_config=SimpleNamespace(
+                scheme="spinnaker",
+                host=f"2415250{index}",
+                params={"stim_mode": "stimulation", "fps": 900} if index == 1 else {},
+            ),
+            camera_source=CaptureCameraAttrs(f"Spinnaker 2415250{index}", f"spinnaker://2415250{index}"),
+            capture_process_status=CaptureProcessStatus.RUNNING,
+        )
+        for index in range(1, 7)
+    )
+    log = HardwareEventLog(wall_clock=lambda: 1764600000.0, perf_clock=lambda: 1.0)
+    log.record("camera5", HardwareEventKind.CONNECT, "ready")
+    log.record("can", HardwareEventKind.DISCONNECT, "recovering: bus off")
+    app_model.hardware_events = log.events()
+    app_model.active_calibration_index = SimpleNamespace(
+        id="758099ae", created=None, format=3, verdict="accepted", motor_scale=1.0,
+        cameras=[{"name": "camera2", "serial": "24152502", "calibrated": True}],
+    )
+    app_model.dcs_state = SimpleNamespace(value="valid")
+    app_model.uncalibrated_reasons = {"camera6": "not in the active calibration"}
+    return app_model
+
+
+def test_status_panel_lists_every_camera_history_and_calibration(qapp):
+    content = HardwareStatusContent(_six_camera_stub())
+    try:
+        camera_info = content._category_panels["cameras"].details_text
+        for index in range(1, 7):
+            assert f"camera{index}" in camera_info and f"SN 2415250{index}" in camera_info
+        assert "camera1 (stimCam)" in camera_info and "stim mode 900 fps" in camera_info
+        assert "bin2 720x540" in camera_info
+        assert "SN 24152502 · primary" in camera_info
+        history = content._category_panels["history"]
+        assert history.enabled_label.text() == "2 event(s)"
+        lines = history.details_text.splitlines()
+        assert lines[0].startswith("time")
+        assert "can" in lines[1] and "disconnect: recovering: bus off" in lines[1]  # newest first
+        assert "#fff4d6" in history.header.styleSheet()  # last event a disconnect: warning
+        calibration = content._category_panels["calibration"].details_text
+        assert "758099ae" in calibration and "camera6" in calibration and "2D only" in calibration
+        gpu = content._category_panels["gpu"].details_text
+        assert "GPU read" in gpu and "not refreshed yet" in gpu and "pose model" in gpu
+    finally:
+        content.deleteLater()
+
+
+def test_position_updates_are_coalesced(qapp, monkeypatch):
+    content = HardwareStatusContent(_AppModelStub())
+    try:
+        calls = []
+        monkeypatch.setattr(content, "_refresh_status", lambda: calls.append("all"))
+        monkeypatch.setattr(content, "_refresh_pellet_status", lambda: calls.append("pellet"))
+        monkeypatch.setattr(content, "_refresh_history", lambda: calls.append("history"))
+        for _ in range(20):
+            content._on_hardware_model_property_changed("pos_xyz", None, None)
+        qapp.processEvents()
+        assert calls == [] and content._coalesce_timer.isActive()
+        content._coalesce_timer.timeout.emit()
+        assert calls == ["pellet"]  # only the pellet section, once
+    finally:
+        content.deleteLater()
+
+
+def test_offscreen_render_at_the_rig_font(qapp, tmp_path):
+    """Rendered at the rig's Ubuntu 11 pt (offscreen defaults to DejaVu 9 pt): the expanded
+    sections fit their scroll areas and the header labels are not clipped."""
+    from PySide6.QtGui import QFont, QFontMetrics
+
+    previous_font = qapp.font()
+    qapp.setFont(QFont("Ubuntu", 11))
+    content = HardwareStatusContent(_six_camera_stub())
+    try:
+        content.resize(520, 1100)
+        for key in ("cameras", "pellet", "calibration", "history"):
+            content._category_panels[key].toggle_button.click()
+        content.show()
+        qapp.processEvents()
+        for panel in content._category_panels.values():
+            metrics = QFontMetrics(panel.toggle_button.font())
+            assert panel.toggle_button.width() >= metrics.horizontalAdvance(panel.toggle_button.text())
+        image = content.grab()
+        out = os.environ.get("HARDWARE_PANEL_SNAPSHOT") or str(tmp_path / "hardware_status.png")
+        assert image.save(out)
+    finally:
+        content.deleteLater()
+        qapp.setFont(previous_font)

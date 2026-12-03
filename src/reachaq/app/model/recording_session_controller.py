@@ -9,6 +9,9 @@ from typing import Optional, Tuple
 from reachaq.app.model.app_model_status import SessionRecordingStatus
 from reachaq.app.model.session_boundary import SessionBoundary
 
+#: The connection-history events one session keeps (hardware.events in its metadata).
+MAX_HARDWARE_EVENTS = 1000
+
 
 @dataclass(frozen=True)
 class SessionGeneration:
@@ -41,6 +44,9 @@ class RecordingSessionController:
     estops: Tuple[dict, ...] = ()
     #: Pellet 2.4.0 STEPPER_FAULTs during the session (HardwareModel.PELLET_STEPPER_FAULT_PROPERTY).
     stepper_faults: Tuple[dict, ...] = ()
+    #: Hardware connection-history events since Record (HardwareEvent.to_record), the newest
+    #: MAX_HARDWARE_EVENTS kept.
+    hardware_events: Tuple[dict, ...] = ()
     storage_telemetry: dict = field(default_factory=dict)
     capture_telemetry: Optional[dict] = None
     _generation: int = field(default=0, init=False, repr=False)
@@ -157,6 +163,7 @@ class RecordingSessionController:
         self.end_actions = ()
         self.estops = ()
         self.stepper_faults = ()
+        self.hardware_events = ()
         self.storage_telemetry = {}
         self.capture_telemetry = None
 
@@ -185,6 +192,10 @@ class RecordingSessionController:
     def add_stepper_fault(self, record: dict) -> None:
         with self._lock:
             self.stepper_faults = (*self.stepper_faults, dict(record))
+
+    def add_hardware_event(self, record: dict) -> None:
+        with self._lock:
+            self.hardware_events = (*self.hardware_events, dict(record))[-MAX_HARDWARE_EVENTS:]
 
     def set_stream_result(self, result: dict) -> None:
         with self._lock:
@@ -270,6 +281,7 @@ class RecordingSessionController:
         self.end_actions = ()
         self.estops = ()
         self.stepper_faults = ()
+        self.hardware_events = ()
         self.storage_telemetry = {}
         self.capture_telemetry = None
         self.analysis_finished = True

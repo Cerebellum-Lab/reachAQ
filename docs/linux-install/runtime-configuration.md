@@ -311,7 +311,8 @@ frame with no acknowledgement. ReachAQ sends it (since v3.2.3):
   app, a crash of the CAN reader or of the command loop. Motion is possibly in
   flight from the moment a move, home or sequence is accepted until it is
   acknowledged or refused, also while it is queued or between its frames. An
-  idle stage is never stopped by a disconnect;
+  idle stage is never stopped by a disconnect. A System Mode Stop keeps the
+  connection, so it does not stop a move; the move stays under its deadline;
 - when the operator presses **STOP** in Hardware Control. STOP is enabled
   whenever the board is connected, also while a command runs.
 
@@ -397,6 +398,12 @@ operator Home or a reconnect.
 The maintenance tools (`src/reachaq/pellet_delivery`, `scripts/can_console.py`,
 `src/reachaq/hardware/validate_can_hardware.py`) do not send ESTOP.
 
+The pellet-delivery tool converts moves given in the coordinate system (DCS) only when
+the acquisition app would use that DCS against the active 3D calibration in reachAQ's
+configuration location (`docs/design/stage-scale.md`, Pellet-delivery tool). Otherwise it
+refuses them with the app's reason, for example after a new 3D calibration until DCS is
+redone; motor moves are still allowed. It checks again before every such move.
+
 ### Pellet firmware 2.4.0: STOP and board faults
 
 A board that advertises capability bit 9 (`stepper_motion_safety`, pellet
@@ -422,6 +429,18 @@ STOP without a word. Until the board answers the capabilities request reachAQ
 then sends, every stop is ESTOP, which every firmware honours. A host on the
 pyjerrycan backend, which cannot send STOP, refuses to connect to a board with
 bit 9.
+
+**Boot chain.** At connect, after the compatibility check and before any
+motion, reachAQ asks a bit 9 board for its `BOOT_CHAIN` report (bootloader
+subcommand 7; it moves nothing) and waits up to 0.5 s. The result is
+`HardwareModel.pellet_boot_chain`: whether page 0 holds stage 0, whether stage 0
+would start a valid MCUboot, the boot descriptor's sequence and the first 4
+bytes of the MCUboot SHA-256 (both only when valid), the running image's build
+number (2.4.0+1 is the migration image, +0 the release) and whether a
+boot-region read failed. The board reports no MCUboot version or key id. Older
+firmware is not asked; a 2.4.0 board without the stage-0 layout NACKs the
+request. Either way, or with no answer, the field is None and the connect goes
+on. It is cleared on disconnect.
 
 **Deadlines (decided, 2026-11-25).** reachAQ's acknowledgement deadlines (above,
 `1.1 × t + 0.4 s`, the home `1.1 × 36.55 mm / home_vel + 0.4 s`) stay shorter

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Callable, Optional, Tuple
 
@@ -16,6 +17,10 @@ logger = get_verbose_logger(__name__)
 
 #: How old the last import may be before a lookup is reported as stale.
 CACHE_STALE_AFTER_SECONDS = 48 * 60 * 60
+
+#: While the reader keeps failing the same way (a configured reader that is not
+#: plugged in retries every 10 s), the log repeats it at most this often.
+STATUS_REPEAT_LOG_SECONDS = 10 * 60
 
 
 def lookup_rfid(
@@ -76,6 +81,8 @@ class RfidMetadataController:
         dispatch: Optional[Callable[[Callable[[], None]], None]] = None,
         reader_factory=RfidReaderService,
         cache_stale_after_seconds: float = CACHE_STALE_AFTER_SECONDS,
+        status_repeat_log_seconds: float = STATUS_REPEAT_LOG_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
         **reader_options,
     ):
         self.app_model = app_model
@@ -87,6 +94,13 @@ class RfidMetadataController:
         self.last_resolution = None
         self.reader_status = None
         self.cache_stale_after_seconds = float(cache_stale_after_seconds)
+        self._status_repeat_log_seconds = float(status_repeat_log_seconds)
+        self._clock = clock
+        # The last status passed on, when it was last logged, and the repeats
+        # since: an absent reader would otherwise log on every retry.
+        self._status_key = None
+        self._status_logged_at = None
+        self._status_repeats = 0
         self.reader = reader_factory(
             on_tag=self._on_tag,
             on_status=self._on_status,
@@ -94,8 +108,42 @@ class RfidMetadataController:
         )
 
     def _on_status(self, status) -> None:
-        self.reader_status = status
+        """Pass a reader status on, once per change.
+
+        Each retry publishes a bare "reconnecting" and then one with the
+        error. A bare one while already reconnecting is dropped, so the status
+        the operator sees keeps the error. A status equal to the last one is
+        not passed on again and is logged at most every
+        status_repeat_log_seconds, with the number of repeats; any change of
+        state or reason is passed on and logged at once.
+        """
         state = getattr(getattr(status, "state", None), "value", "unknown")
+        reason = getattr(status, "reason", "") or ""
+        previous_state = None if self._status_key is None else self._status_key[0]
+        if state == "reconnecting" and not reason and previous_state == "reconnecting":
+            return
+        key = (state, reason)
+        now = self._clock()
+        if key == self._status_key:
+            self._status_repeats += 1
+            if now - self._status_logged_at < self._status_repeat_log_seconds:
+                return
+            logger.warning(
+                "RFID reader status unchanged: state=%s device=%s reason=%s "
+                "(%d repeats in the last %.0f s)",
+                state,
+                getattr(status, "device", self.reader.device),
+                reason or "none",
+                self._status_repeats,
+                now - self._status_logged_at,
+            )
+            self._status_logged_at = now
+            self._status_repeats = 0
+            return
+        self._status_key = key
+        self._status_logged_at = now
+        self._status_repeats = 0
+        self.reader_status = status
         status_logger = (
             logger.error
             if state == "failed"

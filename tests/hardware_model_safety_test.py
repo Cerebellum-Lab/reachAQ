@@ -471,7 +471,8 @@ def test_the_roll_back_is_silent_so_the_selected_animal_keeps_its_position(hardw
         _selected_animal=animal, _hardware=hardware_model, _attached_plan=None,
         _protocol_positioning_active=False, _dcs_held_off=False,
         _behavior=SimpleNamespace(algorithm=SimpleNamespace(diamond_triangle_config=None)),
-        _save_animal_metadata=mock.Mock(),
+        _save_animal_metadata=mock.Mock(), _track_hardware_property=mock.Mock(),
+        _dcs_state_lock=threading.RLock(),
         property_changed=mock.Mock(), recording_blockers=(), Props=AppModel.Props,
     )
     hardware_model.property_changed += (

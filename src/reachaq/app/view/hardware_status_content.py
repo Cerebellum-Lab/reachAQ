@@ -1,8 +1,7 @@
 import html
 from typing import Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlparse
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QFrame,
@@ -15,11 +14,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from reachaq.core import CameraId
 from reachaq.core.capture import CaptureProcessStatus
 from reachaq.pyside import CardWidget
 from reachaq.pyside.content_widget import ContentWidget, invoke_method
+from reachaq.app.model import hardware_inventory as inventory
+from reachaq.app.model.hardware_model import HardwareModel
 from reachaq.app.model.subsystem_status import SubsystemId, SubsystemState
+
+#: High-rate events (stage positions at the status-frame rate, history bursts) rebuild the
+#: panel at most once per this many ms (docs/design/hardware-section.md).
+_COALESCE_MS = 250
+#: Connection-history lines the panel shows; the model keeps more.
+_HISTORY_ROWS = 50
 
 
 class _CollapsibleHardwareCategory(QWidget):
@@ -181,10 +187,19 @@ class HardwareStatusContent(ContentWidget):
             ("can", "CAN Adapter"),
             ("pellet", "Pellet Controller"),
             ("rfid", "RFID Reader"),
-            ("gpu", "GPU"),
+            ("gpu", "GPU / Pose Model"),
             ("laser", "Laser"),
+            ("calibration", "3D Calibration"),
+            ("history", "Connection History"),
         ):
             self._add_status_row(key, title)
+        self._coalesce_timer = QTimer(self)
+        self._coalesce_timer.setSingleShot(True)
+        self._coalesce_timer.setInterval(_COALESCE_MS)
+        self._coalesce_timer.timeout.connect(self._flush_pending_sections)
+        # The sections a coalesced redraw rebuilds (a position redraws the pellet section
+        # only, a history event the history only); not every section 4 times a second.
+        self._pending_sections: set = set()
 
         content = QWidget()
         content.setContentsMargins(0, 0, 0, 0)
@@ -228,13 +243,27 @@ class HardwareStatusContent(ContentWidget):
         self._refresh_rfid_status()
         self._refresh_gpu_status()
         self._refresh_laser_status()
+        self._refresh_calibration_status()
+        self._refresh_history()
+
+    def _schedule_refresh(self, section: str) -> None:
+        """Rebuild `section` ("pellet" or "history") once at the end of the coalescing window,
+        however many events arrive."""
+        self._pending_sections.add(section)
+        if not self._coalesce_timer.isActive():
+            self._coalesce_timer.start()
+
+    def _flush_pending_sections(self) -> None:
+        sections, self._pending_sections = self._pending_sections, set()
+        if "pellet" in sections:
+            self._refresh_pellet_status()
+        if "history" in sections:
+            self._refresh_history()
 
     def _refresh_camera_status(self) -> None:
-        cameras = [
-            camera
-            for camera in self._app_model.cameras
-            if camera.camera_id in (CameraId.Left, CameraId.Right, CameraId.Camera3)
-        ]
+        # Every configured camera, in camera order: nothing here is keyed on a camera's
+        # name or slot, so two to six cameras show the same way.
+        cameras = list(self._app_model.cameras)
         enabled_count = sum(1 for camera in cameras if camera.is_enabled)
         self._set_enabled("cameras", enabled_count > 0)
         scan_info, scan_state = self._scan_info("cameras")
@@ -373,6 +402,24 @@ class HardwareStatusContent(ContentWidget):
             ("home the pellet axes to clear it; if it returns right after a home, "
              "reboot the pellet board and check the 12 V supply") if faults else "none reported",
         ))
+        if is_enabled:
+            rows.extend(inventory.pellet_rows(
+                hardware,
+                can_state=inventory.read_attr(self._app_model, "hardware_can_state", None),
+                stage_scale=inventory.stage_scale_row(self._app_model),
+            ))
+            if inventory.read_attr(hardware, "pellet_estop", None) and panel_state in {"ok", "warning", "idle"}:
+                panel_state = "error"
+                self._set_enabled("pellet", is_enabled, panel_state)
+            chain = inventory.read_attr(hardware, "pellet_boot_chain")
+            # Connected but its HOME not yet acknowledged, or a boot-region read failed (the
+            # boot chain shown is incomplete): a warning until it clears.
+            if panel_state == "ok" and (
+                inventory.read_attr(hardware, "pellet_ready") is False
+                or bool(inventory.read_attr(chain, "read_error"))
+            ):
+                panel_state = "warning"
+                self._set_enabled("pellet", is_enabled, panel_state)
         self._set_info(
             "pellet",
             self._format_device_rows(rows, self._scan_notes(scan_info)),
@@ -384,6 +431,15 @@ class HardwareStatusContent(ContentWidget):
         found = scan_state == "ok"
         self._set_enabled("gpu", found, scan_state)
         rows = self._gpu_scan_rows(scan_info, scan_state)
+        # nvidia-smi stalls inference, so the GPU is only read by a refresh, never polled.
+        rows.append((
+            "GPU read",
+            inventory.refresh_age_text(
+                inventory.read_attr(self._app_model, "hardware_refreshed_wall_time", None)),
+            "refresh only",
+        ))
+        rows.extend(inventory.pose_rows(self._app_model))
+        rows.append(self._subsystem_status_row(SubsystemId.LIVE_INFERENCE, "live inference"))
         self._set_info(
             "gpu",
             self._format_device_rows(rows, self._scan_notes(scan_info)),
@@ -455,9 +511,32 @@ class HardwareStatusContent(ContentWidget):
             scan_state,
         )
 
+    def _refresh_calibration_status(self) -> None:
+        try:
+            rows, state = inventory.calibration_rows(self._app_model)
+        except Exception as exc:
+            rows, state = [("calibration", "unreadable", str(exc) or exc.__class__.__name__)], "error"
+        self._set_enabled("calibration", state != "idle", state)
+        self._set_info("calibration", self._format_device_rows(rows), state)
+
+    def _refresh_history(self) -> None:
+        events = tuple(inventory.read_attr(self._app_model, "hardware_events", ()) or ())
+        rows = inventory.history_rows(events, limit=_HISTORY_ROWS)
+        if not rows:
+            rows = [("-", "-", "no connection changes yet")]
+        latest = events[-1].kind.value if events else ""
+        state = "warning" if latest in {"fault", "disconnect"} else "ok" if events else "idle"
+        self._category_panels["history"].set_enabled(f"{len(events)} event(s)", state)
+        self._set_info(
+            "history",
+            self._format_device_rows(rows, headers=("time", "device", "event")),
+            state,
+        )
+
     def _camera_status_row(self, camera, scan_info: str, scan_state: str) -> Tuple[str, str, str]:
+        name = inventory.camera_display_name(camera)
         if not camera.is_enabled:
-            return camera.name, self._camera_binding(camera), "disabled"
+            return name, self._camera_binding(camera), "disabled"
         status = camera.capture_process_status
         if status == CaptureProcessStatus.RUNNING:
             state = "running"
@@ -469,7 +548,7 @@ class HardwareStatusContent(ContentWidget):
             state = "missing"
         else:
             state = "idle"
-        return camera.name, self._camera_binding(camera), state
+        return name, self._camera_binding(camera), state
 
     def _subsystem_status_row(self, subsystem_id, label: str) -> Tuple[str, str, str]:
         key = subsystem_id.value if isinstance(subsystem_id, SubsystemId) else str(subsystem_id)
@@ -504,14 +583,10 @@ class HardwareStatusContent(ContentWidget):
 
     @staticmethod
     def _camera_binding(camera) -> str:
-        source = camera.camera_source
-        if source is None:
+        """Serial, sync role, capture preset and stim mode (hardware_inventory.camera_details)."""
+        if inventory.read_attr(camera, "camera_source") is None:
             return "not bound"
-        url = getattr(source, "url", "") or ""
-        parsed = urlparse(url)
-        if parsed.scheme == "spinnaker" and parsed.hostname:
-            return parsed.hostname
-        return getattr(source, "name", "") or url or "not bound"
+        return inventory.camera_details(camera)
 
     @classmethod
     def _nidaq_scan_rows(
@@ -593,6 +668,7 @@ class HardwareStatusContent(ContentWidget):
     def _format_device_rows(
         rows: Iterable[Tuple[str, str, str]],
         notes: Iterable[str] = tuple(),
+        headers: Tuple[str, str, str] = ("device", "binding / model", "status"),
     ) -> str:
         normalized_rows = tuple(
             (
@@ -604,10 +680,11 @@ class HardwareStatusContent(ContentWidget):
         )
         device_width = max((len(row[0]) for row in normalized_rows), default=0)
         binding_width = max((len(row[1]) for row in normalized_rows), default=0)
-        device_width = max(device_width, len("device"))
-        binding_width = max(binding_width, len("binding / model"))
+        device_header, binding_header, status_header = headers
+        device_width = max(device_width, len(device_header))
+        binding_width = max(binding_width, len(binding_header))
         lines = [
-            f"{'device':<{device_width}} | {'binding / model':<{binding_width}} | status"
+            f"{device_header:<{device_width}} | {binding_header:<{binding_width}} | {status_header}"
         ]
         lines.extend(
             f"{device:<{device_width}} | {binding:<{binding_width}} | {state}"
@@ -707,8 +784,13 @@ class HardwareStatusContent(ContentWidget):
             "subsystem_statuses",
             "rfid_reader_status",
             "rfid_scan_result",
+            "camera_calibration",
         }:
             self._refresh_status()
+        elif property_name == "hardware_events":
+            # A burst of connection changes redraws once. The change itself arrives with the
+            # property that caused it, which redraws its own section.
+            self._schedule_refresh("history")
 
     @invoke_method
     def _on_hardware_model_property_changed(self, property_name: str, _value, _):
@@ -721,8 +803,16 @@ class HardwareStatusContent(ContentWidget):
             "can_enabled",
             "pellet_controller_enabled",
             "nidaq_enabled",
+            "can_connection_state",
+            "pellet_estop",
+            "firmware_compatibility",
+            HardwareModel.PELLET_BOOT_CHAIN_PROPERTY,
+            HardwareModel.PELLET_READY_PROPERTY,
         }:
             self._refresh_status()
+        elif property_name == "pos_xyz":
+            # Positions arrive with every pellet status frame: at most 4 redraws a second.
+            self._schedule_refresh("pellet")
 
     @invoke_method
     def _on_configuration_loaded(self, _configuration):

@@ -45,7 +45,11 @@ class CameraId(IntEnum):
 @dataclass
 class CameraConfiguration:
     id: CameraId = CameraId.Left
+    # The camera's id, camera1..N left to right (camera_order.apply_camera_ids): every file,
+    # metadata key and piece of logic uses it. The slot `id` above is a configuration slot only.
     name: str = "(unnamed)"
+    # Free text shown beside the id; never used for anything else.
+    nickname: str = ""
     is_enabled: bool = False
     is_record_enabled: bool = False
     record_mode: int = 0

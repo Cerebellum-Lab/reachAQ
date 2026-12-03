@@ -1,0 +1,36 @@
+pellet:
+  load:
+    min_pos: 0
+    max_pos: 120
+    min_pwm: 800
+    max_pwm: 2300
+    max_vel: 500.0
+    max_acc: 5000.0
+  barrier:
+    min_pos: 0
+    max_pos: 120
+    min_pwm: 900
+    max_pwm: 2100
+    max_vel: 500.0
+    max_acc: 5000.0
+  x:
+    flip_limit_orientation: 0
+    microsteps: 8
+    steps_per_revolution: 24.0
+    max_vel: 120
+    max_acc: 600
+    home_vel: 30
+  y:
+    flip_limit_orientation: 0
+    microsteps: 8
+    steps_per_revolution: 24.0
+    max_vel: 120
+    max_acc: 600
+    home_vel: 30
+  z:
+    flip_limit_orientation: 1
+    microsteps: 8
+    steps_per_revolution: 24.0
+    max_vel: 120
+    max_acc: 600
+    home_vel: 30

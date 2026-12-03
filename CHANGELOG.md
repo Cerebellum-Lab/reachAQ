@@ -6,6 +6,155 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-12-02
+
+### Changed
+
+- **Cameras are named camera1..N**, left to right as seen from behind the camera
+  mount, from a serial-keyed `cameraOrder` in the system configuration (version
+  60; version 59 still loads). Files, timing columns, metadata keys and all logic
+  use the id; the old label becomes a display-only `nickname` ("camera2 ·
+  camera4"). Preferences → Cameras confirms the order (and can suggest it from
+  the active 3D calibration); an unconfirmed or changed order warns and never
+  blocks Record. Session metadata is schema 4. ReachX v1.1.0 does not find
+  sessions recorded after this change. See docs/rigs/christielab10-camera-ids-migration.md.
+- Installer: a host outside the supported platform list is a warning naming
+  what is outside it, and the install goes on; `REACHAQ_INSTALL_UNSUPPORTED` is
+  gone. A platform check that cannot run still stops the install. Ubuntu 24.04
+  joins 22.04 on the list, marked not yet validated: Spinnaker 3.2 has no 24.04
+  package, so a 24.04 host needs a newer Spinnaker (see
+  docs/linux-install/supported-platforms.md).
+- Installer: cameras another process is using (Spinnaker loaded, or a running
+  reachAQ app) are not enumerated; the camera check is a WARN naming the PIDs.
+- Installer: the one-CUDA-runtime check also fails on CUDA, cuDNN or TensorRT
+  libraries that conda packages put in the environment's `lib`, and the NVIDIA
+  guide says why PyTorch's CUDA 12.8 is the one runtime. A missing Spinnaker
+  download names the exact file the installer takes from it.
+
+### Added
+
+- Installer release mode: the installer of a GitHub release
+  (`reachaq-installer-X.Y.Z.tar.gz`) downloads that release's wheels through
+  the GitHub API with `REACHAQ_UPDATER_GITHUB_TOKEN`, verifies every file
+  against the release's `SHA256SUMS` before installing anything, and installs
+  them without a checkout; `tools/release/build_release.py` builds the
+  release's files from a tag. The checkout install is unchanged and stays the
+  one for lab rigs. See docs/linux-install/release-install.md.
+- The pellet firmware compatibility list moved from
+  `config/pellet-firmware-compatibility.yaml` to
+  `src/reachaq/app/model/pellet-firmware-compatibility.yaml`, so a wheel
+  install has it; edit it there. The simulation seeds its home from package
+  data, and the NI wiring test runs as `python -m reachaq.hardware.verify_nidaq_wiring`.
+- Live 3D over any 2 to 6 calibrated cameras of a format-3 calibration, whatever
+  they are called and at any geometry, bound to the live queue by name. New
+  per-rig settings in `calibrations/settings.yaml`: `live3dCameras` (an optional
+  limit, 2-6; by default every calibrated live camera, with a warning above 3) and
+  `liveSeen` (`all`, `any`, `majority` or `camera:<name>`; default `all`, the
+  previous pellet and mouse behaviour; star, diamond and triangle follow it too), and `min3dCameras`
+  (cameras a 3D point needs, 2-6, default 2; `--min-cameras` for offline
+  analysis).
+- Format-3 3D is in the calibration's motor frame, with no camera special. DCS
+  configurations and offsets carry `frame: motor`; under a format-3 calibration an
+  unmarked DCS is out of date and must be redone.
+- Reach detection, and so the pellet shift, from every calibrated camera a
+  session recorded, with a format-3 calibration: no cameras named left and right
+  needed.
+- `reachaq-export-reachx`: two cameras of any format-3 calibration as a ReachX
+  calibration folder, exact in reachAQ's oriented frame.
+
+- The pellet board's boot chain is read at connect on a board with capability
+  bit 9 (pellet 2.4.0 `BOOT_CHAIN`, no motion) and exposed read-only as
+  `HardwareModel.pellet_boot_chain` (stage 0 present, MCUboot valid, descriptor
+  sequence, MCUboot SHA-256 prefix, running build number, read error). It is
+  None for older firmware, a board without the stage-0 layout, or no answer.
+- Manual pellet commands in Hardware Control (Set, Home, Load, Send, Retract,
+  Release, Cover) work in Idle as well as in Running mode.
+
+### Fixed
+
+- A coordinate system measured against the active 3D calibration by an earlier
+  version (no motor-frame marker) now says so when it is out of date, instead of
+  claiming it was measured against a different calibration.
+- The pellet-delivery tool no longer converts moves with an old or out-of-date
+  coordinate system after a new 3D calibration. It takes the acquisition app's decision
+  (same calibration and fit, frame and stage scale, a usable, fully valid file) at start,
+  at every connect and before every move given in the coordinate system. Until DCS is redone, a move given in the coordinate system is
+  refused with the app's reason; motor moves are still allowed.
+- Live 3D with a legacy or format-2 calibration no longer triangulates the wrong
+  cameras when the live queue's first two are not left and right; it is refused
+  with a warning.
+- **The installer no longer changes packages outside its own environment.**
+  Python in the conda environment also saw the operator's user site
+  (`~/.local`), so on a host where anything had been installed with
+  `pip install --user`, the installer's pip counted those packages as present
+  and uninstalled them from `~/.local` when it replaced them. That broke
+  whatever else used them (on a test host, the GPU libraries of a user-site
+  PyTorch). Both installers now set `PYTHONNOUSERSITE=1`. A host the installer
+  already ran on may be missing `~/.local` packages: `pip list --user`, and
+  reinstall what the other software needs.
+- The desktop launcher step of the installer stops at a failed command and
+  names it; before, a failed copy was passed over and the step reported PASS.
+  A failed read of a pose extra or of the environment's `LD_LIBRARY_PATH` now
+  stops the install with that reason too.
+- Moves given in true mm now move the stage by that distance. This covers DCS moves,
+  the animal's pellet position, lane offsets, the intersession shift and drift
+  monitoring. Each one divides by the stage scale that the 3D calibration measured,
+  which DCS records as `stage_scale` when it is measured. Before, the stage moved
+  `motor_scale` times the distance: 1.5 % short on christielab10. A DCS file without
+  `stage_scale` is out of date under a calibration that measures a scale, which blocks
+  Record until DCS is redone, and the notice says so. A calibration whose scale is
+  more than 10 % from 1 is refused for DCS and blocks Record until another 3D
+  calibration is made or activated. With no usable DCS the intersession shift is
+  refused. Code before this cannot read a DCS that holds `stage_scale`, so a rollback
+  restores the pre-redo DCS. New calibrations record the per-axis `stage_axis_scale`
+  from a per-view fit. A per-axis scale measured on the rig, `stage_axis_scale: [x, y, z]`
+  in `calibrations/settings.yaml`, replaces the calibration's. christielab10's stage is
+  1.5 % short on x and z but true on y, so its single calibration scale would over-drive y.
+  An unreadable `calibrations/settings.yaml` now holds the DCS out of date, which blocks
+  Record, instead of silently falling back to the calibration's scale. The app also
+  refuses to write settings over such a file. A DCS file whose `stage_scale` is more
+  than 10 % from 1 cannot be loaded, and under a legacy calibration a DCS recording a
+  scale other than 1 is out of date. `stage_axis_scale` must be three plain numbers.
+  Animal pellet positions saved in DCS are not migrated. After the DCS redo, each
+  one lands about 1.5 % of its distance from the DCS reference away from where it
+  used to: about 0.15 mm at 10 mm on christielab10.
+- An ordered protocol no longer sends its DCS pellet targets to the motor unconverted
+  while the coordinate system is held off (out of date, or live 3D off). Record is
+  blocked for an ordered protocol in that state, and a trial is refused.
+- With no coordinate system file, an ordered protocol sends motor positions only. A trial
+  that uses a left or right lane, automatic positioning, a manual pellet shift, a
+  training-plan pellet offset or an animal position given in the coordinate system is
+  refused, and Record is blocked naming the trial and the part. Before, those values went
+  to the motor unconverted (a y or z lane offset the wrong way). An animal position given
+  in the coordinate system is kept and not sent (presentation, and so Record, is blocked
+  until X, Y and Z are set or the animal is selected again with a usable coordinate
+  system), instead of being reset to 0 and saved, and one in motor coordinates is used
+  as it is instead of being reset to 0.
+- A coordinate system file that cannot be used (a `stage_scale` out of bounds or null,
+  a bad value, an old version, a value that is not finite) no longer stops the
+  configuration from loading, and is not taken as no file: the coordinate system is held
+  off as out of date, with the file and the error in the notice and, while live 3D is on,
+  the Record blocker (ordered protocols are blocked either way), until the file is fixed or its backup restored and the configuration reloaded. Animal
+  positions given in it are kept. A reloaded coordinate system reaches the stage only
+  once it is known to fit the active 3D calibration.
+- The 3D calibration capture defaults to 35 fps at 3000 µs exposure. These are the
+  settings christielab10's calibration 758099ae was captured with. camera4 refuses the
+  old 40 fps at full sensor (its maximum is 38.6 fps), so a capture that included it
+  stopped at camera start.
+- The pellet board no longer disconnects when System Mode stops, so it stays
+  connected in Idle (as it already was after start-up) instead of reading as
+  disconnected until the next start or Refresh Hardware. A move running at that
+  Stop finishes under its deadline instead of being stopped (use STOP to halt
+  it). Closing reachAQ now disconnects the board also when it is closed from
+  Idle. Refresh Hardware reconnects (re-reading the motion configuration and
+  homing); a System Mode start re-reads `motor_config.yaml` /
+  `move_config.yaml` only when they changed, and then homes under them.
+- No move, home or pellet sequence reaches the board until its connection has
+  written the motion configuration and homed (`HardwareModel.pellet_ready`):
+  Hardware Control, the pellet machine and the API were able to interleave with
+  the connect HOME. A move or sequence with no motor configuration loaded is
+  refused instead of unchecked.
+
 ## [4.1.0] - 2026-11-25
 
 ### Added

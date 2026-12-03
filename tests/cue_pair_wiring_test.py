@@ -493,3 +493,27 @@ def test_a_locked_row_keeps_the_executors_staleness_limit():
 
     # 1.4 s old evidence is inside the configured 2 s limit.
     assert ("tone2", "tone_2") in harness.tones
+
+
+def test_a_cancelled_timer_whose_callback_already_ran_cannot_act_on_the_next_trial():
+    # A timer cancelled after it fired still runs its callback once the lock
+    # is free. It judged the next trial's cue at its own time, and its WAIT
+    # re-armed over the next trial's live timer, which then ran orphaned.
+    harness = _Harness(pellet_presence_provider=lambda: (False, harness.now))
+    _prepare(harness, _recipe(lock_timing=False))
+    stale = harness.timer
+    stale_callback = stale._callback
+    harness.executor.complete("done")
+
+    second = _prepare(harness, _recipe(lock_timing=False))
+    live = harness.timer
+    assert live is not stale
+    timers_before = len(harness.timers)
+    details_before = _details(second)
+
+    harness.now = 100.1
+    stale_callback(100.1, 0.0)
+
+    assert len(harness.timers) == timers_before, "the stale callback re-armed"
+    assert harness.timer is live and not live.cancelled
+    assert _details(second) == details_before

@@ -52,6 +52,7 @@ from .device_interface import (
     Version,
     BoardTimeSync,
     BoardCapabilities,
+    PelletBootChainReport,
     SyncBarcodeReport,
     SyncClapObservation,
     DigitalPulseStatus,
@@ -740,6 +741,9 @@ class CanDevice(Device):
             ),
             BoardCapabilities: lambda message: self._api.send_message(
                 SystemStatusMessageKind.BOARD_CAPABILITIES, message,
+            ),
+            PelletBootChainReport: lambda message: self._api.send_message(
+                SystemStatusMessageKind.PELLET_BOOT_CHAIN, message,
             ),
             DigitalPulseStatus: lambda message: self._api.send_message(
                 SystemStatusMessageKind.DIGITAL_PULSE_STATUS, message,

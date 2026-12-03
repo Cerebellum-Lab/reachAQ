@@ -7,7 +7,7 @@
 # aliases, serials, capabilities, and valid routes are not universal defaults.
 
 !SystemConfiguration
-version: 59
+version: 60
 cameras:
 - !CameraConfiguration
   id: 0

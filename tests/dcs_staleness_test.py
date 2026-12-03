@@ -9,6 +9,7 @@ A legacy calibration has no id, so a DCS without one fits it, as before; a DCS t
 an id was measured in a format-2 calibration's frame, so it is stale under a legacy one.
 """
 
+import dataclasses
 import importlib
 import json
 import pickle
@@ -66,6 +67,8 @@ def _config(calibration_id=None, **overrides) -> DiamondTriangleOffsetConfig:
         raw_diamond_coord=Offset3DTuple(3.6, -19.3, 0.7),
         version=DiamondTriangleOffsetConfig.current_config_version,
         calibration_id=calibration_id,
+        # Measured in the motor frame, as a format-3 calibration's DCS is.
+        frame="motor" if calibration_id is not None else None,
     )
     values.update(overrides)
     return DiamondTriangleOffsetConfig(**values)
@@ -86,6 +89,9 @@ def _index(calibration_id=_ID) -> CalibrationIndex:
     (_config(calibration_id=_ID), _index(), DcsState.VALID),
     (_config(calibration_id="f" * 32), _index(), DcsState.STALE),
     (_config(), _index(), DcsState.STALE),
+    # A format-3 calibration's 3D is in the motor frame: a DCS measured in a pair frame is stale.
+    (_config(calibration_id=_ID, frame=None), _index(), DcsState.STALE),
+    (_config(calibration_id=_ID, frame=None), dataclasses.replace(_index(), format=2), DcsState.VALID),
     # No usable DCS at all is missing, never stale, whatever is active.
     (None, None, DcsState.MISSING),
     (None, _index(), DcsState.MISSING),
@@ -235,6 +241,44 @@ def test_the_record_button_is_told_when_dcs_goes_stale(app_model, dcs_path, user
     assert published and STALE_BLOCKER in published[-1]
 
 
+def test_an_ordered_protocol_cannot_record_or_send_while_the_dcs_is_held_off(app_model, stale, monkeypatch):
+    # Its trial targets are DCS values; with the DCS held off (stale, or live 3D off) they
+    # would be sent as motor positions, so Record is blocked and a trial compile refuses.
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    assert ORDERED_PROTOCOL_DCS_BLOCKER not in app_model.recording_blockers
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    assert ORDERED_PROTOCOL_DCS_BLOCKER in app_model.recording_blockers
+    app_model.live_3d_enabled = False
+    assert STALE_BLOCKER not in app_model.recording_blockers
+    assert ORDERED_PROTOCOL_DCS_BLOCKER in app_model.recording_blockers
+    with pytest.raises(RuntimeError, match="unavailable"):
+        app_model._compile_protocol_trial(None, 1)
+
+
+def test_an_ordered_protocol_records_with_a_valid_dcs(app_model, stale, dcs_path, monkeypatch):
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    _config(calibration_id=app_model.active_calibration_index.id).to_file(dcs_path)
+    assert app_model.load_configuration() is True
+    assert app_model.dcs_state is DcsState.VALID
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    assert ORDERED_PROTOCOL_DCS_BLOCKER not in app_model.recording_blockers
+
+
+def test_an_ordered_protocol_without_any_dcs_is_unchanged_with_live_3d_off(app_model, monkeypatch):
+    # No DCS file at all: DCS-valued offsets are motor values, as before; only a DCS that
+    # exists but is held off is refused.
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    assert app_model.dcs_state is DcsState.MISSING
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    app_model.live_3d_enabled = False
+    assert ORDERED_PROTOCOL_DCS_BLOCKER not in app_model.recording_blockers
+    with pytest.raises(RuntimeError, match="selected protocol and subject"):
+        app_model._compile_protocol_trial(None, 1)
+
+
 def test_stale_hides_config_from_consumers(app_model, stale):
     folder, on_error = stale
     algo = app_model.behavior.algorithm
@@ -253,7 +297,8 @@ def test_stale_hides_config_from_consumers(app_model, stale):
         app_model.refresh_dcs_state()
         app_model.reload_calib(folder)
         assert app_model.load_configuration() is True
-    again.assert_not_called()
+    # Only the unconfirmed camera order speaks on a configuration load.
+    assert [call.args[0] for call in again.call_args_list] in ([], ["Camera order"])
     assert app_model.dcs_state is DcsState.STALE
 
 
@@ -365,6 +410,47 @@ def test_the_dcs_calibration_records_the_active_calibration_and_clears_stale(
     assert STALE_BLOCKER not in app_model.recording_blockers
     cfg = app_model.behavior.algorithm.diamond_triangle_config
     assert cfg is not None and cfg.calibration_id == index.id and cfg.raw_diamond_coord == raw_diamond
+
+
+def test_a_dcs_run_whose_calibration_reload_fails_tells_the_operator_to_restart(
+        app_model, stale, dcs_path, user_pref, monkeypatch):
+    # The reload ran from a Qt slot: its exception reached only sys.excepthook, and the
+    # operator saw the success box and nothing else. The install flow's message is shown.
+    def reload_fails(_folder):
+        raise OSError("stereo_params.pickle is missing")
+
+    monkeypatch.setattr(app_model, "reload_calib", reload_fails)
+    information, boxes = [], []
+    monkeypatch.setattr(main_window_module, "QMessageBox", SimpleNamespace(
+        information=lambda *args, **kwargs: information.append(args[1:3]),
+        StandardButton=QMessageBox.StandardButton,
+        Icon=QMessageBox.Icon,
+    ))
+    window = SimpleNamespace(
+        _app_model=app_model,
+        _preferences=user_pref,
+        _timer_calibrate_diamond_triangle=mock.Mock(),
+        _post_api_event=lambda kind, *args: None,
+        _show_msg_box=lambda title, text, icon: boxes.append((title, text, icon)),
+    )
+    dcs_path.unlink(missing_ok=True)
+
+    MainWindow._handle_diamond_triangle_calib_run(
+        window,
+        positions=[Offset3DTuple(7.0, 4.5, 6.5)] * 10,
+        offsets=[Offset3DTuple(4.0, -33.0, -8.0)] * 10,
+        diamond_locs3d=[Offset3DTuple(0.1, 0.2, 0.3)] * 10,
+        raw_diamond_3d=[Offset3DTuple(3.0, -19.0, 0.5)] * 10,
+    )
+
+    assert dcs_path.exists(), "the measured coordinate system is saved for the restart"
+    assert len(boxes) == 1
+    title, text, icon = boxes[0]
+    assert icon == QMessageBox.Icon.Warning
+    assert "could not be loaded: stereo_params.pickle is missing" in text
+    assert "Restart the app" in text
+    # Not applied over a calibration that did not load.
+    assert app_model.dcs_state is DcsState.STALE
 
 
 def test_the_dcs_calibration_writes_into_the_active_calibration_folder(
@@ -556,8 +642,8 @@ def _reference_copy(app_model, source: Path, tmp_path: Path, *, other_fit: bool 
     return new_id
 
 
-O1 = {"x_off": 3.0, "y_off": -19.0, "z_off": 0.5}
-O2 = {"x_off": 4.0, "y_off": -18.0, "z_off": 1.5}
+O1 = {"x_off": 3.0, "y_off": -19.0, "z_off": 0.5, "frame": "motor"}
+O2 = {"x_off": 4.0, "y_off": -18.0, "z_off": 1.5, "frame": "motor"}
 
 
 def _parent_and_copy(app_model, tmp_path):
@@ -641,7 +727,7 @@ def test_a_recalibration_with_another_fit_still_makes_the_dcs_stale(app_model, t
     parent = _active_entry(app_model, tmp_path)
     _configure_with_serials(app_model, SERIALS)
     root = parent.parent
-    app_model.write_camera_offsets(parent, {"x_off": 3.0, "y_off": -19.0, "z_off": 0.5})
+    app_model.write_camera_offsets(parent, {"x_off": 3.0, "y_off": -19.0, "z_off": 0.5, "frame": "motor"})
     app_model.reload_calib(None)
     app_model.behavior.algorithm.diamond_triangle_config = _config(parent.name)
     assert app_model.refresh_dcs_state() is DcsState.VALID
@@ -662,3 +748,263 @@ def test_dcs_state_takes_any_id_of_the_same_fit():
     assert dcs_state(_config("parent"), _index("copy"), ("copy", "parent")) is DcsState.VALID
     assert dcs_state(_config("other"), _index("copy"), ("copy", "parent")) is DcsState.STALE
     assert dcs_state(_config(None), _index("copy"), ("copy",)) is DcsState.STALE
+
+
+def test_the_frame_marker_round_trips_and_is_left_out_when_unset(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    _config(calibration_id=_ID).to_file(path)
+    assert DiamondTriangleOffsetConfig.from_file(path).frame == "motor"
+    _config().to_file(path)
+    assert "frame" not in path.read_text() and DiamondTriangleOffsetConfig.from_file(path).frame is None
+
+
+# Hold-off races and unusable DCS files.
+
+def _valid(app_model, dcs_path):
+    """The stale fixture's DCS redone against the active calibration: VALID."""
+    _config(calibration_id=app_model.active_calibration_index.id).to_file(dcs_path)
+    with mock.patch.object(app_model, "on_error"):
+        assert app_model.load_configuration() is True
+    assert app_model.dcs_state is DcsState.VALID
+
+
+def test_a_dcs_held_off_after_the_state_check_still_refuses_the_trial(app_model, stale, dcs_path):
+    # A hold set between the state check and the configuration read (a concurrent
+    # refresh_dcs_state) leaves the state VALID but the configuration None: the compile
+    # must not convert by the identity.
+    from reachaq.app.model.dcs_state import ORDERED_PROTOCOL_DCS_BLOCKER
+
+    _valid(app_model, dcs_path)
+    app_model.behavior.algorithm.set_dcs_suppressed(True)
+    assert app_model.dcs_state is DcsState.VALID and app_model.live_3d_enabled
+    with pytest.raises(RuntimeError, match="unavailable") as refused:
+        app_model._compile_protocol_trial(None, 1)
+    assert str(refused.value) == ORDERED_PROTOCOL_DCS_BLOCKER
+
+
+def test_a_reloaded_stale_dcs_reaches_no_consumer_before_the_refresh(app_model, stale, dcs_path):
+    _valid(app_model, dcs_path)
+    algo = app_model.behavior.algorithm
+    _config(calibration_id="f" * 32).to_file(dcs_path)  # another calibration's: stale
+    handed = []
+    with mock.patch.object(app_model.hardware, "set_diamond_triangle_config",
+                           side_effect=lambda cfg, **_: handed.append(cfg)):
+        algo.reload_diamond_triangle_config()
+        assert algo.diamond_triangle_config is None, "held until refresh_dcs_state decides"
+        assert algo.loaded_diamond_triangle_config == _config(calibration_id="f" * 32)
+        with mock.patch.object(app_model, "on_error"):
+            app_model.refresh_dcs_state()
+    assert app_model.dcs_state is DcsState.STALE
+    assert all(cfg is None for cfg in handed), handed
+
+
+def test_a_reloaded_valid_dcs_is_given_back_by_the_refresh(app_model, stale, dcs_path):
+    _valid(app_model, dcs_path)
+    algo = app_model.behavior.algorithm
+    algo.reload_diamond_triangle_config()
+    assert algo.diamond_triangle_config is None
+    app_model.refresh_dcs_state()
+    assert algo.diamond_triangle_config == algo.loaded_diamond_triangle_config is not None
+
+
+def test_the_stage_scale_settings_never_pass_through_empty(app_model, monkeypatch):
+    # An unreadable file's marker must not be replaced by {} while the file is re-checked:
+    # a refresh_dcs_state then would fall back to the calibration's scale.
+    from reachaq.app.model import app_model as app_model_module
+    from reachaq.app.model.dcs_state import SETTINGS_UNREADABLE
+    from reachaq.inference.multires_calibration.library import settings_path
+
+    path = settings_path(app_model.calibration_library_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("stage_axis_scale: [0.98, 1.0\n")
+    app_model.reload_calib(app_model.active_calibration_dir)
+    assert SETTINGS_UNREADABLE in app_model.stage_scale_settings
+    seen = []
+    real = app_model_module._unreadable_settings
+
+    def probe(p):
+        seen.append(dict(app_model._stage_scale_settings))
+        return real(p)
+
+    monkeypatch.setattr(app_model_module, "_unreadable_settings", probe)
+    app_model.reload_calib(app_model.active_calibration_dir)
+    assert seen and all(SETTINGS_UNREADABLE in s for s in seen), seen
+    assert SETTINGS_UNREADABLE in app_model.stage_scale_settings
+
+
+@pytest.mark.parametrize("scale", [[0.2, 0.2, 0.2], None])
+def test_an_unusable_dcs_file_is_held_off_with_its_reason_instead_of_raising(
+        app_model, stale, dcs_path, scale):
+    from reachaq.app.model.dcs_state import DCS_FILE_UNUSABLE
+
+    _valid(app_model, dcs_path)
+    data = yaml.safe_load(dcs_path.read_text())
+    data["stage_scale"] = scale
+    dcs_path.write_text(yaml.safe_dump(data))
+    with mock.patch.object(app_model, "on_error") as on_error:
+        assert app_model.load_configuration() is True
+    assert app_model.dcs_state is DcsState.STALE
+    reason = app_model.dcs_stale_reason
+    assert reason.startswith(DCS_FILE_UNUSABLE) and "stage_scale" in reason
+    assert reason in app_model.recording_blockers
+    assert _titled(on_error, "Coordinate system") == [f"{reason} before running sessions."]
+    with pytest.raises(RuntimeError) as refused:
+        app_model.hardware.set_dcs_x(1.0)
+    assert reason in str(refused.value)
+
+
+def test_an_unusable_dcs_file_keeps_the_animals_dcs_position(app_model, stale, dcs_path, user_pref):
+    _valid(app_model, dcs_path)
+    dcs_path.write_text(dcs_path.read_text().replace("version: 2", "version: 2\nstage_scale: [0.2, 0.2, 0.2]"))
+    with mock.patch.object(app_model, "on_error"):
+        assert app_model.load_configuration() is True
+    animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
+
+
+def test_redoing_dcs_clears_an_unusable_file(app_model, stale, dcs_path):
+    algo = app_model.behavior.algorithm
+    dcs_path.write_text("used_position: [1, 2, 3]\nstage_scale: null\n")
+    with mock.patch.object(app_model, "on_error"):
+        assert app_model.load_configuration() is True
+    assert algo.dcs_load_error
+    algo.diamond_triangle_config = _config(calibration_id=app_model.active_calibration_index.id)
+    assert algo.dcs_load_error is None
+    app_model.refresh_dcs_state()
+    assert app_model.dcs_state is DcsState.VALID
+
+
+def test_load_config_or_error_gives_the_reason(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    path.write_text("used_position: [1, 2, 3]\nmeasured_offset: [1, 2, 3]\nstage_scale: [0.2, 0.2, 0.2]\n")
+    cfg, reason = DiamondTriangleOffsetConfig.load_config_or_error(path)
+    assert cfg is None and "stage_scale" in reason and path.as_posix() in reason
+    assert DiamondTriangleOffsetConfig.load_config_or_error(tmp_path / "absent.yaml") == (None, None)
+
+def test_a_reload_whose_file_cannot_be_used_refuses_trials_before_the_refresh(app_model, stale, dcs_path):
+    # Between the reload and its refresh the state is still VALID and nothing is loaded.
+    _valid(app_model, dcs_path)
+    dcs_path.write_text("- not a mapping\n")
+    app_model.behavior.algorithm.reload_diamond_triangle_config()
+    assert app_model.dcs_state is DcsState.VALID and app_model.behavior.algorithm.dcs_load_error
+    with pytest.raises(RuntimeError, match="unavailable"):
+        app_model._compile_protocol_trial(None, 1)
+
+
+def test_an_unreadable_dcs_file_is_an_error_not_an_exception(tmp_path):
+    path = tmp_path / "dcs.yaml"
+    path.write_text("used_position: [1, 2, 3]\n")
+    with mock.patch.object(DiamondTriangleOffsetConfig, "from_file", side_effect=PermissionError("denied")):
+        cfg, reason = DiamondTriangleOffsetConfig.load_config_or_error(path)
+    assert cfg is None and "denied" in reason
+
+
+# A DCS file that loads but is not fully valid is held off, not taken as no DCS (Ben, 2026-12-01).
+
+@pytest.mark.parametrize("change, expected", [
+    ({"version": 1}, "version 1, expected 2"),
+    ({"used_position": [float("nan"), 0, 0]}, "used_position not finite"),
+])
+def test_a_dcs_file_that_is_not_fully_valid_is_held_off_with_its_reason(
+        app_model, stale, dcs_path, user_pref, monkeypatch, change, expected):
+    from reachaq.app.model.dcs_state import DCS_FILE_UNUSABLE, ORDERED_PROTOCOL_DCS_BLOCKER
+
+    _valid(app_model, dcs_path)
+    data = yaml.safe_load(dcs_path.read_text())
+    data.update(change)
+    dcs_path.write_text(yaml.safe_dump(data))
+    with mock.patch.object(app_model, "on_error") as on_error:
+        assert app_model.load_configuration() is True
+    assert app_model.dcs_state is DcsState.STALE
+    reason = app_model.dcs_stale_reason
+    assert reason == f"{DCS_FILE_UNUSABLE} ({expected})"
+    assert _titled(on_error, "Coordinate system") == [f"{reason} before running sessions."]
+    assert reason in app_model.recording_blockers
+    assert app_model.behavior.algorithm.diamond_triangle_config is None
+    with pytest.raises(RuntimeError) as refused:
+        app_model.hardware.set_dcs_y(1.0)
+    assert reason in str(refused.value)
+    # Ordered protocols are blocked, and their trials refuse.
+    monkeypatch.setattr(app_model, "_selected_ordered_protocol", object())
+    assert ORDERED_PROTOCOL_DCS_BLOCKER in app_model.recording_blockers
+    with pytest.raises(RuntimeError, match="unavailable"):
+        app_model._compile_protocol_trial(None, 1)
+    # The animal's DCS position is kept, not zeroed or saved.
+    animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    saved = Path(user_pref.animal_location) / f"{animal.id}.json"
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
+    assert not saved.exists()
+
+
+# No DCS file at all: a DCS animal position is kept and not sent (Ben, 2026-12-01).
+
+def test_with_no_dcs_file_a_dcs_animal_position_is_kept_and_not_sent(app_model, user_pref, monkeypatch):
+    assert app_model.dcs_state is DcsState.MISSING
+    blocked = []
+    monkeypatch.setattr(app_model.hardware, "block_presentation", blocked.append)
+    animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    saved = Path(user_pref.animal_location) / f"{animal.id}.json"
+    with mock.patch.object(app_model, "on_error") as on_error, \
+            mock.patch.object(app_model.hardware, "refuse_xyz_outside_travel") as travel:
+        app_model.selected_animal = animal
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
+    assert not saved.exists()
+    # Not sent, and presentation is blocked so the previous animal's position is not used.
+    travel.assert_not_called()
+    assert len(blocked) == 1 and "no coordinate system file" in blocked[0]
+    assert any("kept but not sent" in call.args[1] for call in on_error.call_args_list)
+
+
+def test_with_no_dcs_file_a_manual_move_keeps_the_animals_dcs_position(app_model, user_pref, monkeypatch):
+    animal = AnimalSubject(name="m1", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    _manual_move(app_model, monkeypatch, (10.0, 20.0, 30.0))
+    assert app_model.hardware.last_set_position == Offset3DTuple(10.0, 20.0, 30.0)
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (1.0, 2.0, 3.0, True)
+
+
+def test_with_no_dcs_file_a_motor_animal_position_is_used_as_it_is(app_model, user_pref, monkeypatch):
+    # Motor positions need no DCS: the position is kept (not reset to 0) and not blocked.
+    assert app_model.dcs_state is DcsState.MISSING
+    blocked = []
+    monkeypatch.setattr(app_model.hardware, "block_presentation", blocked.append)
+    animal = AnimalSubject(name="m2", pellet_x=4.0, pellet_y=5.0, pellet_z=6.0, is_pellet_dcs=False)
+    with mock.patch.object(app_model, "on_error") as on_error:
+        app_model.selected_animal = animal
+    assert (animal.pellet_x, animal.pellet_y, animal.pellet_z, animal.is_pellet_dcs) == (4.0, 5.0, 6.0, False)
+    assert blocked == []
+    assert not [call for call in on_error.call_args_list if "reset to 0" in call.args[1]]
+
+
+def test_a_held_off_dcs_animal_position_blocks_presentation(app_model, stale, monkeypatch):
+    blocked = []
+    monkeypatch.setattr(app_model.hardware, "block_presentation", blocked.append)
+    animal = AnimalSubject(name="m3", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    assert len(blocked) == 1 and "unavailable" in blocked[0]
+
+
+def test_a_dcs_presentation_block_blocks_record_until_lifted(app_model, stale, monkeypatch):
+    # With live 3D off a valid DCS records, so a block raised for an unsent DCS position must
+    # be visible: otherwise every pellet of the session would be refused.
+    from reachaq.app.model.subsystem_status import SubsystemId, SubsystemState
+
+    hardware = app_model.hardware
+    # A rig whose pellet board is required for recording.
+    monkeypatch.setattr(type(hardware), "requires_connection", property(lambda self: True))
+    app_model._set_subsystem_status(SubsystemId.CAN_PELLET, SubsystemState.READY, required_for_recording=True)
+    animal = AnimalSubject(name="m4", pellet_x=1.0, pellet_y=2.0, pellet_z=3.0, is_pellet_dcs=True)
+    with mock.patch.object(app_model, "on_error"):
+        app_model.selected_animal = animal
+    assert hardware.presentation_blocked
+    lines = [line for line in app_model.recording_blockers if line.startswith("Pellet presentation is blocked")]
+    assert len(lines) == 1 and "m4's pellet position" in lines[0]
+    # Lifted (X, Y and Z SET and acknowledged): the blocker goes with it.
+    monkeypatch.setattr(type(hardware), "presentation_blocked", property(lambda self: False))
+    assert not [line for line in app_model.recording_blockers if line.startswith("Pellet presentation is blocked")]

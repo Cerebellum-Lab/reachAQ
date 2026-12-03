@@ -1,7 +1,7 @@
 # Pellet firmware compatibility and rollout
 
 reachAQ accepts only pellet firmware versions listed in
-`config/pellet-firmware-compatibility.yaml`. At startup it asks the board for
+`src/reachaq/app/model/pellet-firmware-compatibility.yaml`. At startup it asks the board for
 its version and capabilities before homing or configuring it. An unlisted
 version, or a listed one missing a required capability, blocks pellet
 movement, pellet-dependent protocols, and Record when the pellet board is

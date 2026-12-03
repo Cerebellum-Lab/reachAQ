@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 
 from reachaq.core import (
+    CameraId,
     EventManager,
     NidaqSignalChannelConfiguration,
     NidaqSignalStreamConfiguration,
@@ -348,12 +349,25 @@ def test_ordered_protocol_trial_compiles_absolute_target(app_model, tmp_path):
         token=token,
     )
     app_model._protocol_session_seed = 7
+    _use_dcs(app_model)
 
     recipe = app_model._compile_protocol_trial(token, 1)
 
     assert recipe.logical_trial_id == 1
     assert recipe.resolved_dcs_target == (1.5, 2.0, 3.0)
     assert recipe.requested_row["enabled"] is True
+
+
+def _use_dcs(app_model):
+    """A DCS for the compile tests: with none, a manual shift or a plan offset (DCS values) is
+    refused. Unit scale, no offsets: DCS targets convert by the axis flips only."""
+    from reachaq.core import Offset3DTuple
+    from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
+
+    zero = Offset3DTuple(0.0, 0.0, 0.0)
+    app_model.behavior.algorithm.diamond_triangle_config = DiamondTriangleOffsetConfig(
+        used_position=zero, measured_offset=zero, diamond_coord=zero, raw_diamond_coord=zero,
+        version=DiamondTriangleOffsetConfig.current_config_version)
 
 
 def test_protocol_automatic_shift_updates_future_absolute_target(app_model, tmp_path):
@@ -1639,7 +1653,7 @@ def test_final_metadata_uses_canonical_boundary_not_stale_project_timestamp(
 
     serialized_json = output.with_suffix(".json").read_text()
     saved = json.loads(serialized_json)
-    assert saved["metadataSchemaVersion"] == 3
+    assert saved["metadataSchemaVersion"] == 4
     assert saved["scope"] == "session"
     assert saved["recording"]["firstPelletDeliveryOffsetSeconds"] is None
     assert saved["recording"]["firstPelletPresentationOffsetSeconds"] is None
@@ -2532,8 +2546,12 @@ def test_live_inference_is_started_with_the_live_queue_cameras_in_queue_order(ap
     and differs from the queue's right, left.
     """
     assert app_model.load_configuration() is True
-    cameras = {camera.name: camera for camera in app_model.reach_cameras}
-    left, right, stim = cameras["left"], cameras["right"], cameras["stimCam"]
+    # Cameras are named by their ids (here, with no confirmed order, in slot order); the slots
+    # say which is which.
+    cameras = {camera.camera_id: camera for camera in app_model.reach_cameras}
+    left, right, stim = cameras[CameraId.Left], cameras[CameraId.Right], cameras[CameraId.Camera3]
+    assert (left.name, right.name, stim.name) == ("camera1", "camera2", "camera3")
+    assert (left.nickname, right.nickname, stim.nickname) == ("left", "right", "stimCam")
     for camera in (left, right, stim):
         camera.is_enabled = True
         camera.is_recording_enabled = True
@@ -2541,7 +2559,7 @@ def test_live_inference_is_started_with_the_live_queue_cameras_in_queue_order(ap
     right._configured_is_primary = True
     app_model._ensure_reach_primary_camera()
     app_model.project = app_model.make_project_info()
-    assert app_model.project.camera_names == ("left", "right", "stimCam")
+    assert app_model.project.camera_names == ("camera1", "camera2", "camera3")
 
     started = []
 
@@ -2563,4 +2581,4 @@ def test_live_inference_is_started_with_the_live_queue_cameras_in_queue_order(ap
     finally:
         app_model._inference = previous_inference
 
-    assert started == [("right", "left")]
+    assert started == [("camera2", "camera1")]

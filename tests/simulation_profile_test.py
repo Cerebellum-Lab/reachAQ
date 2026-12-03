@@ -286,7 +286,9 @@ def test_calibration_is_loaded_from_the_home(home, tmp_path, monkeypatch):
                         lambda: SimpleNamespace(setLevel=lambda _level: None))
     with pytest.raises(_Stop):
         headless._exec_main(args, calib_dir=run.calib_dir)
-    assert built == [{"calib_dir": run.calib_dir}]
+    # The configuration file goes along so the first project opens in its output root.
+    assert built == [{"calib_dir": run.calib_dir, "config_file": built[0]["config_file"]}]
+    assert built[0]["config_file"] is not None
     assert Path(built[0]["calib_dir"]).resolve().is_relative_to(run.home)
 
     # --sim-reset puts back a calibration that was changed.
@@ -318,6 +320,7 @@ def _recording_app_model(built):
 def test_main_window_builds_app_model_with_the_home_calibration(simulate, home, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QApplication
 
+    from reachaq.app.model.helpers import get_config_location
     from reachaq.app.view import main_window
 
     app = QApplication.instance() or QApplication([])
@@ -334,11 +337,13 @@ def test_main_window_builds_app_model_with_the_home_calibration(simulate, home, 
                                calib_dir=getattr(args, "sim_calib_dir", None))
     if simulate:
         assert args.sim_calib_dir == run.calib_dir
-        assert built == [((preferences,), {"calib_dir": run.calib_dir})]
+        assert built == [((preferences,), {"calib_dir": run.calib_dir,
+                                           "config_file": get_config_location(preferences, args.configuration)})]
     else:
         # A rig run: the same bare call as before.
         assert getattr(args, "sim_calib_dir", None) is None
-        assert built == [((preferences,), {})]
+        # A rig run: no calibration, and the file the load reads.
+        assert built == [((preferences,), {"config_file": get_config_location(preferences, args.configuration)})]
 
 
 def test_run_acquisition_hands_the_sim_calibration_to_the_window(home, tmp_path, monkeypatch):

@@ -1,0 +1,34 @@
+actions:
+  move_retract:
+    - type: y_rel
+      value: -25
+  load_pellet:
+    - type: y
+      value: 0
+    - type: barrier_arm
+      value: 110
+    - type: x
+      value: 25
+    - type: load_arm
+      value: 5
+    - type: z
+      value: 22
+    - type: load_arm
+      value: 114,25
+    - type: z
+      value: 10
+    - type: tone
+      value: 5000,0.3
+    - type: barrier_arm
+      value: 80
+  send_pellet:
+    - type: predefined
+      value: send
+  cover_pellet:
+    - type: barrier_arm
+      value: 80
+  release_pellet:
+    - type: barrier_arm
+      value: 95
+    - type: tone
+      value: 6000,0.3

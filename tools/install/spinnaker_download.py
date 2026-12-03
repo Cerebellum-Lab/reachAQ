@@ -173,13 +173,16 @@ def extract_python(candidate: Candidate, dest: Path) -> Path:
     return wheels[0]
 
 
-def _missing(spec: dict, what: str, directory: Path, found: Sequence[Candidate]) -> str:
+def _missing(spec: dict, what: str, directory: Path, found: Sequence[Candidate],
+             needed: str) -> str:
     versions = " or ".join(spec["spinnaker"]["versions"])
     lines = [
         f"No usable {what} in {directory}.",
         f"Download Spinnaker {versions} for Linux from {DOWNLOAD_PAGE}",
         f"(a free Teledyne account is needed) and save the Spinnaker-<version>-Linux.zip in {directory},",
         "or point REACHAQ_SPINNAKER_DOWNLOADS at the folder that holds it, then rerun the installer.",
+        f"The file used from it: {needed}",
+        "Step by step: docs/linux-install/flir-spinnaker.md",
     ]
     if found:
         lines.append("Found, but not usable here: " + ", ".join(
@@ -234,8 +237,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             found = list(find_candidates(args.dir, sdk_pattern(args.arch, args.ubuntu)))
             chosen = choose_sdk(spec, found)
             if chosen is None:
+                needed = " or ".join(f"spinnaker-{series_text}.*-{args.arch}-pkg-{args.ubuntu}.tar.gz"
+                                     for series_text in spec["spinnaker"]["versions"])
                 print(_missing(spec, f"Spinnaker SDK for Ubuntu {args.ubuntu} {args.arch}",
-                               args.dir, found), file=sys.stderr)
+                               args.dir, found, needed), file=sys.stderr)
                 return 1
             print(f"Using the Spinnaker {chosen.text} SDK from {chosen.where}", file=sys.stderr)
             print(extract_sdk(chosen, args.dest))
@@ -243,8 +248,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         found = list(find_candidates(args.dir, python_pattern(args.python, args.machine)))
         chosen = choose_python(found, sdk_version)
         if chosen is None:
+            series_text = ".".join(map(str, series(sdk_version)))
+            needed = (f"spinnaker_python-{series_text}.*-{args.python}-{args.python}"
+                      f"-linux_{args.machine}.tar.gz (or the .whl inside it)")
             print(_missing(spec, f"Spinnaker Python binding for SDK {args.sdk_version} "
-                                 f"({args.python}, {args.machine})", args.dir, found),
+                                 f"({args.python}, {args.machine})", args.dir, found, needed),
                   file=sys.stderr)
             return 1
         print(f"Using the Spinnaker {chosen.text} Python binding from {chosen.where}",

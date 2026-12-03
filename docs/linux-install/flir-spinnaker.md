@@ -46,13 +46,14 @@ Its Spinnaker steps:
 | Install Spinnaker SDK | Unless a supported SDK is already installed, unpacks the SDK packages from the download and installs them with `apt-get`. The FLIR packages show the **FLIR Spinnaker SDK licence agreement** in the terminal; reading and accepting it is the operator's decision, and declining stops the install. The `libspinnaker` package also reports the install to FLIR (Google Analytics); that is FLIR's packaging, not reachAQ's. |
 | Configure FLIR camera access | Adds the operator to `flirimaging` and `plugdev`, writes `/etc/udev/rules.d/40-flir-spinnaker.rules` and reloads udev, and enables `reachaq-usbfs-memory.service`, which sets the USB-FS buffer to 1000 MB at boot (the kernel's 16 MB starves USB3 cameras). This is what FLIR's interactive `install_spinnaker.sh` offers, without its prompts; its GenTL and example `PATH` settings are not needed and are left out. |
 | Install Spinnaker Python binding | Installs PySpin from the download into the `reachaq` environment, preferring the build of the installed SDK, else the newest of the same major.minor. A binding of the SDK's major.minor that is already installed is kept, so reruns need no download. |
-| Verify Spinnaker cameras | Imports PySpin, prints the SDK version it loaded and the serials of the attached cameras. |
+| Verify Spinnaker cameras | Imports PySpin, prints the SDK version it loaded and the serials of the attached cameras. If another process is using the cameras (it has the Spinnaker library loaded, or it is a running reachAQ app), the cameras are not enumerated under it: the step is a WARN naming those PIDs, and nothing is stopped. Rerun the installer when they have finished. |
 
 If it stops at one of these steps, the output above the report says what is
 missing. The usual causes:
 
-- no download where it looked: it names the folder searched and what to
-  download;
+- no download where it looked: it names the folder searched, what to
+  download and from where, and the exact file it takes from the download
+  (for example `spinnaker-3.2.*-amd64-pkg-22.04.tar.gz`);
 - an installed SDK that is not on the supported list: remove it with the
   `remove_spinnaker.sh` from that release's own download, then rerun;
 - the licence was declined, or the installer was not run in a terminal, so the

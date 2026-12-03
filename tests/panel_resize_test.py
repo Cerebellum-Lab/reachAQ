@@ -134,7 +134,13 @@ def test_all_visible_main_panel_boundaries_are_splitters(qapp, app_model, monkey
         qapp.processEvents()
         assert content._camera_rows_splitter.count() == 1
         assert content._camera_row_splitters[0].count() == 3
+        # Named by their ids, in slot order with no confirmed order; nicknames keep the old labels.
         assert tuple(camera.name for camera, _panel in content._reach_camera_contents) == (
+            "camera1",
+            "camera2",
+            "camera3",
+        )
+        assert tuple(camera.nickname for camera, _panel in content._reach_camera_contents) == (
             "left",
             "right",
             "stimCam",
@@ -150,9 +156,9 @@ def test_all_visible_main_panel_boundaries_are_splitters(qapp, app_model, monkey
         content.set_is_editable(False)
         qapp.processEvents()
         assert tuple(camera.name for camera, _panel in content._reach_camera_contents) == (
-            "left",
-            "right",
-            "stimCam",
+            "camera1",
+            "camera2",
+            "camera3",
         )
 
         content.set_is_editable(True)
@@ -163,8 +169,8 @@ def test_all_visible_main_panel_boundaries_are_splitters(qapp, app_model, monkey
         content.set_is_editable(False)
         qapp.processEvents()
         assert tuple(camera.name for camera, _panel in content._reach_camera_contents) == (
-            "left",
-            "right",
+            "camera1",
+            "camera2",
         )
     finally:
         camera_panels = [panel for _camera, panel in content._reach_camera_contents]

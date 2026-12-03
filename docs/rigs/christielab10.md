@@ -102,3 +102,50 @@ The calibration report's stage-accuracy block (`stage_slack_rms_mm`,
 
 The z speed and acceleration are being retuned. The chosen values will be
 recorded here.
+
+## Stage scale (calibration 758099ae)
+
+758099ae's similarity fit gives one `motor_scale` of 0.98537 for all three axes. The
+stage is not uniform, though. A direct ChArUco measurement on 2026-11-30 (headless,
+14 verified waypoints, per-camera board pose) gave these true mm per commanded mm:
+
+| axis | 30 mm raw | 30 mm corrected | scale used |
+|---|---|---|---|
+| x | 0.9858 | 0.9848 | 0.9853 |
+| y | 1.0006 | 0.9966 | 0.9986 |
+| z (29 mm) | 0.9874 | 0.9872 | 0.9873 |
+
+x and z match a 48/20 lead against the host's 48/19.7 mm per turn (0.9850), and y is
+true. With 758099ae's single scale, y would be over-driven by about 1.3 % (0.9986 / 0.98537). The rig
+therefore sets the measured per-axis scale in `calibrations/settings.yaml`, which
+replaces the calibration's. Notes: side-session note `stage-scale-rig-check-20261130.md`.
+
+The current DCS file has no `calibration_id`, so it is already out of date against
+758099ae.
+
+Deploy steps:
+1. Deploy the code.
+2. Add `stage_axis_scale: [0.9853, 0.9986, 0.9873]` to `~/reachAQ/calibrations/settings.yaml`.
+   Older code ignores the key.
+3. Redo Tools → Calibrate Coordinate System.
+4. Check that `diamond_triangle_offset.yaml` holds `stage_scale: [0.9853, 0.9986, 0.9873]`
+   and, under a format-3 calibration, `frame: motor`.
+
+Step 2 must come before the DCS redo of the camera-ids migration
+(`docs/rigs/christielab10-camera-ids-migration.md`), so that one redo records both. An ordered
+protocol cannot record while the DCS is out of date or live 3D is off.
+
+The app reads `stage_axis_scale` when it loads the calibration, so restart it after an
+edit, before redoing DCS: a DCS measured before the restart records the old value and goes
+out of date at once. A changed value makes the DCS out of date until it is redone.
+
+Animal pellet positions saved in DCS are not migrated, and neither are the animal's
+shift y-limits (`target_y_limit`). After the redo each one on x or z lands about 1.5 % of its
+distance from the DCS reference away from before, which is about 0.15 mm at 10 mm, and
+is re-tuned in normal use.
+
+**Rollback:** code from before the correction (v4.1.0 or earlier) cannot read a DCS file
+that holds `stage_scale`. Loading the configuration fails with a TypeError. Before
+rolling back, restore the DCS backup taken before the redo, or delete the `stage_scale`
+line and redo DCS after the rollback. Manual Set/Send in motor coordinates,
+the travel limits and the arm sequences stay in commanded mm.

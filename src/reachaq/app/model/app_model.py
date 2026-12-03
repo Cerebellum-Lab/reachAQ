@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import csv
 import ctypes
 import dataclasses
@@ -119,6 +120,7 @@ from reachaq.inference.multires_calibration.library import (
     pointer_id,
     read_settings,
     set_active,
+    settings_path,
     update_settings,
     write_offsets,
 )
@@ -133,7 +135,24 @@ from reachaq.inference.multires_calibration.store import (
     load_index,
     load_preset,
     load_preset_set,
+    load_sensor_fit,
 )
+from reachaq.core.configuration.camera_order import (
+    CameraOrder,
+    apply_camera_ids,
+    assign_camera_ids,
+    slot_label,
+    camera_key,
+    camera_order_position,
+    legacy_nickname,
+    order_keys,
+    suggest_left_to_right,
+)
+from reachaq.inference.multires_calibration.products import motor_to_inference_signs
+from reachaq.inference.analysis.offline_3d import load_anipose_toml
+from reachaq.inference.pose_algorithm import parse_seen_policy
+from reachaq.inference.triangulation import (
+    MIN_VIEWS_SETTING, LiveCamera, is_motor_frame, oriented_transform, parse_min_views)
 
 from reachaq.core.capture import CaptureProcessStatus
 
@@ -153,6 +172,7 @@ from reachaq.behavior import (
 )
 
 from reachaq.behavior.training import TrainingPlan, TrainingPhase, PlanRepository, PlanInfo, LoadProgressResult
+from reachaq.behavior.training.schema import JitterPelletTarget, MovePelletTarget
 
 from reachaq.core.api import (
     RpcService,
@@ -206,7 +226,10 @@ INTERTRIAL_ANALYSIS_BLOCK_NAME = "intertrial_analysis"
 # The name a training plan's between-trials pause holds the pellet send under.
 TRAINING_PAUSE_BLOCK_NAME = "training_plan_pause"
 from reachaq.app.model.coordinate_model import CoordinateModel
-from reachaq.app.model.dcs_state import STALE_NOTICE, STALE_RECORDING_BLOCKER, DcsState, dcs_state
+from reachaq.app.model.dcs_state import (
+    DCS_FILE_UNUSABLE, ORDERED_PROTOCOL_DCS_BLOCKER, SETTINGS_UNREADABLE, STAGE_SCALE_SETTING,
+    STALE_RECORDING_BLOCKER, DcsState, dcs_usability, same_fit_ids, unreadable_settings,
+)
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
 from reachaq.app.model.hardware_model import HardwareModel
@@ -223,6 +246,7 @@ from reachaq.device import (
     LaserControllerStillClosing,
 )
 from reachaq.app.model.hardware_scan import HardwareScanEntry, scan_can_adapters, scan_gpus
+from reachaq.app.model.hardware_tracking import HardwareEvent, HardwareEventLog, HardwareTracker
 from reachaq.app.model.nidaq_discovery import device_name_from_channel, discover_nidaq_devices
 from reachaq.app.model.nidaq_channel_plan import build_nidaq_acquisition_configuration
 from reachaq.app.model.nidaq_validation import (
@@ -571,7 +595,9 @@ def _metadata_without_nonfinite_numbers(value):
 
 
 #: Schema 3 (2026-11-20) adds the calibration's cameras and identity by serial; readers keep 2.
-METADATA_SCHEMA_VERSION = 3
+# 4: cameras are camera1..N left to right (camera_order), each with its nickname, slot and role,
+# and hardware.configured.cameraOrder records the order and whether the operator confirmed it.
+METADATA_SCHEMA_VERSION = 4
 
 
 def _local_naive(when: datetime) -> datetime:
@@ -610,6 +636,12 @@ DCS_NEEDS_CALIBRATION = ("Calibrate Coordinate System needs an active 3D calibra
 _LIVE_PAIR = ("left", "right")
 #: The key in <library>/settings.yaml, and the reason live 3D gives while it is switched off.
 _LIVE_3D_SETTING = "live3d"
+# How many live cameras live 3D uses (a format-3 calibration), and how pellet/mouse seen combine them.
+_LIVE_3D_CAMERAS_SETTING = "live3dCameras"
+_LIVE_3D_CAMERAS_DEFAULT = 6  # every calibrated live camera, as far as the maximum
+_LIVE_3D_CAMERAS_MAX = 6
+_LIVE_3D_CAMERAS_WARN_ABOVE = 3
+_LIVE_SEEN_SETTING = "liveSeen"
 LIVE_3D_OFF = "live 3D is off"
 #: The cameras of a legacy calibration, which records no list: left and right, no serials.
 _LEGACY_CAMERAS = (
@@ -675,6 +707,11 @@ def _load_camera_offsets(
     data = path_offsets.read_bytes()
     logger.info("live 3D camera offsets from %s", path_offsets)
     return pickle.loads(data), {"name": path_offsets.name, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _unreadable_settings(path: Path) -> Optional[str]:
+    """dcs_state.unreadable_settings, looked up at call time (tests replace it here)."""
+    return unreadable_settings(path)
 
 
 def _readable_index(folder: Path) -> Optional[CalibrationIndex]:
@@ -864,6 +901,60 @@ class WatchdogItems(str, enum.Enum):
     POSE_DATA_MONITOR_PROC = "pose_data_monitor_proc"
 
 
+def _configured_output_location(config_file: Path, default: str) -> str:
+    """The output root of the configuration the app is about to load, else ``default``.
+
+    Read before the first project exists, so the startup log and the event file
+    open where that configuration keeps its data. Reading never writes the file;
+    a file that cannot be read starts on ``default``, and its load reports why.
+    """
+    path = Path(config_file).expanduser()
+    if not path.is_file():
+        return default
+    try:
+        configuration = SystemConfiguration.load_yaml_file(path)
+    except Exception as err:
+        logger.warning("could not read the output location from %s; using %s until it loads: %s",
+                       path, default, err)
+        return default
+    root = configuration.persistence.output_location or default
+    try:
+        # The first project creates it; one that cannot be created (an offline share, a
+        # drive not mounted) would raise in the constructor, before any window exists.
+        Path(root).expanduser().mkdir(parents=True, exist_ok=True)
+    except OSError as err:
+        logger.warning("the output location %s of %s cannot be used; using %s until it loads: %s",
+                       root, path, default, err)
+        return default
+    return root
+
+
+def _no_dcs_part(row, animal) -> Optional[str]:
+    """The part of protocol `row` (with `animal`'s base) given in the coordinate system, which
+    cannot be sent with no DCS file; None when the row sends motor positions only."""
+    if animal is not None and animal.is_pellet_dcs:
+        return f"{animal.name}'s pellet position"
+    if row.position_lane.value != "center":
+        return f"the {row.position_lane.value} lane offset"
+    if row.position_mode.value == "reach_derived_automatic":
+        return "automatic positioning"
+    if row.position_mode.value == "fixed_manual" and any((row.shift_x_mm, row.shift_y_mm, row.shift_z_mm)):
+        return "a manual pellet shift"
+    return None
+
+
+def _no_dcs_refusal(trial_id: int, part: str) -> str:
+    return (f"Trial {trial_id} uses {part}, which is given in the coordinate system, and there is no "
+            "coordinate system file")
+
+
+def _phase_moves_pellet_target(document) -> bool:
+    """Whether a training-plan phase offsets the pellet target (a DCS value)."""
+    offset = document.device.send_offset
+    return bool(offset is not None and any(offset)) or any(
+        isinstance(action, (MovePelletTarget, JitterPelletTarget)) for action in document.trial_actions)
+
+
 class AppModel(ObservableObject):
     status_file_path: ClassVar[Path] = Path("~/.config/reachAQ/running_status.env")
 
@@ -905,6 +996,8 @@ class AppModel(ObservableObject):
         # Which configured cameras are 2D only (uncalibrated_reasons), after every calibration
         # or configuration load.
         CAMERA_CALIBRATION = "camera_calibration"
+        # Each new HardwareEvent (connection history, hardware_tracking); the value is the event.
+        HARDWARE_EVENTS = "hardware_events"
 
     def __init__(
             self,
@@ -954,6 +1047,10 @@ class AppModel(ObservableObject):
         self._acquisition = AcquisitionController()
 
         self._output_location = PersistenceConfiguration.get_default_output_path().as_posix()
+        # Opened below by the first project: the startup log and the event file.
+        # Without this they went to the default root before the load moved them.
+        if config_file is not None:
+            self._output_location = _configured_output_location(config_file, self._output_location)
         self._project_info: Optional[ProjectInfo] = None
         self._animal_name = ""
         self._notes = ""
@@ -1220,6 +1317,12 @@ class AppModel(ObservableObject):
         )
         # The last finalized session's latency status, for its metadata.
         self._latency_status: dict = {}
+        # The hardware's connection history (docs/design/hardware-section.md): built from the
+        # models' own state changes, never by polling a device.
+        self._hardware_event_log = HardwareEventLog()
+        self._hardware_tracker = HardwareTracker(self._hardware_event_log)
+        self._hardware_refreshed_wall_time: Optional[float] = None
+        self._hardware_event_log.subscribe(self._on_hardware_event)
 
         self._inference_queue = None
         self._inference_cameras: Tuple[VideoCaptureModel, ...] = ()
@@ -1231,6 +1334,11 @@ class AppModel(ObservableObject):
         # For the session metadata: the preset live 3D loaded (format 2 only), and
         # why live 3D is off when it is, as the operator was told.
         self._active_calibration_preset: Optional[PresetGeometry] = None
+        # The camera order the last configuration load applied (camera_order.apply_camera_ids).
+        self._camera_order: Optional[CameraOrder] = None
+        self._camera_order_keys: List[str] = []
+        # The library's settings.yaml as the last calibration load read it (live3dCameras, liveSeen).
+        self._live_settings: dict = {}
         self._live_3d_disabled_reason: Optional[str] = None
         # The active calibration's format (2, 3, "legacy"), None when none loaded; each camera's
         # reason when the active calibration could not be read (no camera is in it then); the
@@ -1239,6 +1347,9 @@ class AppModel(ObservableObject):
         self._active_calibration_format: Optional[Union[int, str]] = None
         self._calibration_unreadable: Optional[str] = None
         self._live_3d_setting: Optional[bool] = None
+        # The library settings' measured stage scale, read with the live 3D setting (once per
+        # calibration load and by the live 3D setter): {STAGE_SCALE_SETTING: value} when set.
+        self._stage_scale_settings: Dict[str, Any] = {}
         # {name, sha256} of the camera offsets file the active calibration loaded, None for zero offsets.
         self._active_offsets_file: Optional[Dict[str, str]] = None
         # What the operator confirmed (SetupDifference.confirmable), for one recording start:
@@ -1252,6 +1363,11 @@ class AppModel(ObservableObject):
         # No DCS configuration is loaded before the first configuration load, which
         # recomputes this (refresh_dcs_state), as every later calibration or DCS load does.
         self._dcs_state = DcsState.MISSING
+        # Why it is STALE, as the operator is told (dcs_state.stale_reason); None otherwise.
+        self._dcs_stale_reason: Optional[str] = None
+        # Why the selected animal's DCS position was not sent and presentation was blocked
+        # (_set_animal_base_positions); a Record blocker while the hardware's block lasts.
+        self._dcs_presentation_block: Optional[str] = None
         self._dcs_state_lock = threading.RLock()
         # A note about the 3D calibration for the operator, from a load that could not report it
         # (the constructor's): the next load that reports gives it (_load_calibration).
@@ -1290,6 +1406,8 @@ class AppModel(ObservableObject):
         )
         system_machine = behavior_model.system_machine  # ensure same
         system_machine.use_live_intertrial_analysis = True
+        # Every DCS reload is followed by refresh_dcs_state, which lifts the hold for a usable one.
+        system_machine.algorithm.hold_dcs_on_reload = True
 
         self._models: List[ProjectDependentProtocol] = [
             *self._reach_cameras,
@@ -1373,6 +1491,7 @@ class AppModel(ObservableObject):
             prepare_laser=self._prepare_protocol_laser,
             cancel_laser=self._cancel_protocol_laser,
             release_laser=self._laser.release_prepared_profile,
+            release_cover=lambda: self._behavior.system_machine.pellet.cancel_prepared_cover_policy(),
             prepare_detector=self._prepare_protocol_stim_detector,
             activate_detector=self._arm_protocol_stim_detector,
             cancel_detector=self._cancel_protocol_stim_detector,
@@ -1410,6 +1529,7 @@ class AppModel(ObservableObject):
         self._rpc_service: Optional[RpcService] = None
 
         self._hardware.property_changed += self._on_hardware_property_changed
+        self.property_changed += self._track_own_property_changed
         self._hardware.command_failed += self._on_hardware_command_failed
         self._nidaq_signal_monitor.property_changed += (
             self._on_nidaq_monitor_property_changed
@@ -1553,12 +1673,14 @@ class AppModel(ObservableObject):
         """Add the standard third camera without enabling or probing it."""
         configured_stim_camera = configuration.get_camera(CameraId.Camera3)
         if configured_stim_camera is not None:
-            configured_stim_camera.name = "stimCam"
+            # Its id comes from the camera order; "stimCam" is only its default nickname.
+            configured_stim_camera.nickname = configured_stim_camera.nickname or "stimCam"
             return
         configuration.cameras.append(
             CameraConfiguration(
                 id=CameraId.Camera3,
                 name="stimCam",
+                nickname="stimCam",
                 is_enabled=False,
                 is_record_enabled=False,
                 record_prebuffer_duration=0,
@@ -2533,8 +2655,29 @@ class AppModel(ObservableObject):
         return library_root(Path(self._preferences.configuration_location).expanduser())
 
     def _read_live_3d_setting(self) -> bool:
-        value = read_settings(self.calibration_library_root).get(_LIVE_3D_SETTING, True)
+        settings = read_settings(self.calibration_library_root)
+        self._live_settings = settings
+        # Read here, so the stage scale follows the same once-per-load rule (stage_scale_settings).
+        root = self.calibration_library_root
+        stage_scale_settings = (
+            {STAGE_SCALE_SETTING: settings[STAGE_SCALE_SETTING]} if STAGE_SCALE_SETTING in settings else {})
+        if not settings:
+            # As dcs_state.stage_scale_settings, through _unreadable_settings.
+            unreadable = _unreadable_settings(settings_path(root))
+            if unreadable:
+                stage_scale_settings = {SETTINGS_UNREADABLE: unreadable}
+        # Assigned once, under the lock refresh_dcs_state reads it with: never an empty
+        # intermediate that would hide an unreadable file's marker.
+        with self._dcs_state_lock:
+            self._stage_scale_settings = stage_scale_settings
+        value = settings.get(_LIVE_3D_SETTING, True)
         return value if isinstance(value, bool) else True
+
+    @property
+    def stage_scale_settings(self) -> Dict[str, Any]:
+        """The library settings' measured stage scale as the last calibration load read it
+        (dcs_state.stage_scale_of): what DCS records when measured and is checked against."""
+        return dict(self._stage_scale_settings)
 
     @property
     def live_3d_enabled(self) -> bool:
@@ -2566,7 +2709,7 @@ class AppModel(ObservableObject):
         self._live_3d_setting = self._read_live_3d_setting()
         if enabled == self._live_3d_setting:
             return
-        update_settings(self.calibration_library_root, **{_LIVE_3D_SETTING: enabled})
+        self._write_library_settings(RuntimeError, **{_LIVE_3D_SETTING: enabled})
         self._live_3d_setting = enabled
         logger.notice("live 3D is now %s", "on" if enabled else "off")
         self._reload_calib_guarded(self._active_calibration_dir, report=True)
@@ -2610,6 +2753,12 @@ class AppModel(ObservableObject):
     def _dcs_held_off(self) -> bool:
         """The loaded DCS configuration is kept but not used: stale, or live 3D is off."""
         return self._dcs_state is DcsState.STALE or not self.live_3d_enabled
+
+    @property
+    def _dcs_unusable(self) -> bool:
+        """A DCS configuration exists but is held off, so DCS values cannot be converted. With
+        none at all (MISSING) DCS-valued offsets are used as motor values, as they always were."""
+        return self._dcs_state is not DcsState.MISSING and self._dcs_held_off
 
     def _resolve_calibration(self, calib_dir: Optional[Path]) -> Tuple[Optional[Path], Optional[str]]:
         """(the folder reload_calib loads, None), or (None, why there is none).
@@ -2794,6 +2943,8 @@ class AppModel(ObservableObject):
         calibration_index = None
         calibration_format = None
         live_preset = None
+        live_geometry = None
+        live_cameras = ()
         disabled_reason = None
         offsets_file = None
         if calib_src_dir is None:
@@ -2826,13 +2977,28 @@ class AppModel(ObservableObject):
             calib_metadata = None
             square_size = None
             cam_offsets, offsets_file = _load_camera_offsets(calib_src_dir, self.camera_offsets_path(calib_src_dir))
-            live_preset, disabled_reason = self._load_live_preset(calib_src_dir, calibration_index, report=report)
-            if live_preset is None:
+            if calibration_format >= 3 and offsets_file is not None and not is_motor_frame(cam_offsets):
+                # Measured in another frame (a pair frame, before format-3 3D moved to the motor
+                # frame): never applied to motor-frame points. The DCS is STALE until redone.
+                logger.warning("%s is not marked as motor-frame offsets; live 3D uses zero offsets until"
+                               " Calibrate Coordinate System is redone", offsets_file["name"])
+                cam_offsets, offsets_file = {"x_off": 0.0, "y_off": 0.0, "z_off": 0.0}, None
+            if calibration_format >= 3:
+                # Every calibrated live camera; no camera is special.
+                live_set, disabled_reason = self._load_live_cameras(calib_src_dir, calibration_index, report=report)
                 stereo_params = cam_names = None
+                if live_set is not None:
+                    live_cameras, frame_transform, live_geometry = live_set
+                    live_preset = None
             else:
-                stereo_params, frame_transform = live_preset.stereo_params, live_preset.frame_transform
-                # The pair the left-right stereo parameters are keyed by (STEREO_KEY).
-                cam_names = list(_LIVE_PAIR)
+                live_preset, disabled_reason = self._load_live_preset(calib_src_dir, calibration_index, report=report)
+                if live_preset is None:
+                    stereo_params = cam_names = None
+                else:
+                    stereo_params, frame_transform = live_preset.stereo_params, live_preset.frame_transform
+                    live_geometry = live_preset.geometry
+                    # The pair the left-right stereo parameters are keyed by (STEREO_KEY).
+                    cam_names = list(_LIVE_PAIR)
         elif calib_src_dir.exists():
             # A legacy folder, or its copy in the library (an imported entry).
             calibration_format = "legacy"
@@ -2856,7 +3022,7 @@ class AppModel(ObservableObject):
             logger.warning("calib_src_dir=%r does not exist", calib_src_dir.as_posix())
         self._active_calibration_index = calibration_index
         self._active_calibration_format = calibration_format
-        self._active_calibration_preset = None if live_preset is None else live_preset.geometry
+        self._active_calibration_preset = live_geometry
         self._active_offsets_file = offsets_file
         self._live_3d_disabled_reason = disabled_reason
         self._install_pose_algorithm(
@@ -2866,6 +3032,7 @@ class AppModel(ObservableObject):
             square_size=square_size,
             cam_offsets=cam_offsets,
             frame_transform=frame_transform,
+            live_cameras=live_cameras,
         )
 
     def _reload_calib_guarded(self, calib_dir: Optional[Path], *, report: bool) -> None:
@@ -2922,6 +3089,7 @@ class AppModel(ObservableObject):
         square_size=None,
         cam_offsets=None,
         frame_transform=None,
+        live_cameras=(),
     ) -> None:
         """Build the PoseAlgorithm for these calibration inputs and hand it to inference.
 
@@ -2930,6 +3098,7 @@ class AppModel(ObservableObject):
         """
         if not self.live_3d_enabled:
             stereo_params = calib_metadata = cam_names = square_size = cam_offsets = frame_transform = None
+            live_cameras = ()
             self._live_3d_disabled_reason = LIVE_3D_OFF
         inference = self._inference
         model_location = inference.model_location if inference is not None else None
@@ -2940,6 +3109,12 @@ class AppModel(ObservableObject):
             square_size=square_size,
             cam_offsets=cam_offsets,
             frame_transform=frame_transform,
+            live_cameras=live_cameras,
+            seen_policy=self._read_seen_policy(),
+            min_views=self._read_min_3d_cameras(),
+            # The legacy or format-2 pair: the cameras in configuration slots Left and Right.
+            pair_queue_names=(() if self._left_camera is None or self._right_camera is None
+                              else (self._left_camera.name, self._right_camera.name)),
             # Per backend, then per model. The TensorFlow engine saturates
             # its likelihood at 1.0 while the PyTorch engine reports a real
             # distribution, so a single constant cannot gate both - and the
@@ -2980,11 +3155,13 @@ class AppModel(ObservableObject):
         since its pixels are not the frames' pixels. 2D pose keeps running either way.
         """
         try:
-            match = match_cameras(index.cameras, self._configured_serials())
+            match = match_cameras(index.cameras, self._configured_serials(), self._configured_slots())
             problems = []
-            for name in _LIVE_PAIR:
+            # The pair is the cameras in configuration slots Left and Right, whatever their ids.
+            for role, camera in zip(_LIVE_PAIR, (self._left_camera, self._right_camera)):
+                name = role if camera is None else camera.name
                 calibrated_as = match.calibrated.get(name)
-                if calibrated_as == name:
+                if calibrated_as == role:
                     continue
                 problems.append(
                     f"{name}: {match.reasons.get(name, NOT_IN_CALIBRATION)}" if calibrated_as is None
@@ -3014,6 +3191,229 @@ class AppModel(ObservableObject):
             self._calibration_problem(str(err), report=report)
             return None, str(err)
 
+    def _read_live_3d_camera_cap(self) -> int:
+        """<library>/settings.yaml `live3dCameras`, as the calibration load read it: at most how many
+        live cameras live 3D uses, 2 to 6; default every calibrated live camera (6)."""
+        value = self._live_settings.get(_LIVE_3D_CAMERAS_SETTING, _LIVE_3D_CAMERAS_DEFAULT)
+        if isinstance(value, bool) or not isinstance(value, int) or not 2 <= value <= _LIVE_3D_CAMERAS_MAX:
+            logger.warning("%s %r is not a whole number from 2 to %d; using %d", _LIVE_3D_CAMERAS_SETTING, value,
+                           _LIVE_3D_CAMERAS_MAX, _LIVE_3D_CAMERAS_DEFAULT)
+            return _LIVE_3D_CAMERAS_DEFAULT
+        return value
+
+    def _read_min_3d_cameras(self) -> int:
+        """<library>/settings.yaml `min3dCameras`, as the calibration load read it: the cameras a
+        live 3D point needs, 2 to 6, default 2."""
+        value, problem = parse_min_views(self._live_settings.get(MIN_VIEWS_SETTING))
+        if problem is not None:
+            logger.warning(problem)
+        return value
+
+    def _read_seen_policy(self) -> str:
+        """<library>/settings.yaml `liveSeen`, as the calibration load read it: how pellet and mouse seen combine the live cameras (default all)."""
+        policy, problem = parse_seen_policy(self._live_settings.get(_LIVE_SEEN_SETTING))
+        if problem is not None:
+            logger.warning(problem)
+        return policy
+
+    def _load_live_cameras(
+        self, calib_dir: Path, index: CalibrationIndex, *, report: bool,
+    ):
+        """((live cameras, frame transform, their shared geometry or None), None),
+        or (None, why live 3D is off), for a format-3 calibration.
+
+        The live cameras are the reach cameras, in live-queue order (enabled, primary first), that the
+        calibration calibrated, matched by serial (match_cameras), at each one's configured live
+        geometry, up to live3dCameras of them. Each is bound to its calibration data by its
+        queue name, so the queue's order does not matter. 2 or more are needed. A geometry the
+        calibration has no file for is derived into the library's .derived cache.
+        """
+        try:
+            match = match_cameras(index.cameras, self._configured_serials(), self._configured_slots())
+            cap = self._read_live_3d_camera_cap()
+            chosen, left_out = [], []
+            ordered = [camera for camera in self._ordered_reach_cameras()
+                       if not self._is_independent_stim_camera(camera)]
+            # The live queue's order (enabled, primary first), then the disabled cameras, so a
+            # camera enabled later is live without a reload when the cap leaves room for it.
+            for camera in [c for c in ordered if c.is_enabled] + [c for c in ordered if not c.is_enabled]:
+                calibrated_as = match.calibrated.get(camera.name)
+                if calibrated_as is None:
+                    left_out.append(f"{camera.name}: {match.reasons.get(camera.name, NOT_IN_CALIBRATION)}")
+                elif calibrated_as in (c for _, c, _ in chosen):
+                    left_out.append(f"{camera.name}: the calibration's {calibrated_as} is already live")
+                elif len(chosen) >= cap:
+                    left_out.append(f"{camera.name}: beyond {_LIVE_3D_CAMERAS_SETTING} = {cap}")
+                else:
+                    chosen.append((camera.name, calibrated_as,
+                                   live_inference_geometry(camera.active_config.params)))
+            if len(chosen) < 2:
+                raise CalibrationGeometryError(
+                    "live 3D needs 2 calibrated live cameras"
+                    + (f"; {'; '.join(left_out)}" if left_out else "; there are fewer than 2 live cameras"))
+            loaded = load_preset_set(calib_dir, {cal: g for _, cal, g in chosen},
+                                     derived_root=derived_root(self.calibration_library_root))
+            _, toml_cameras = load_anipose_toml(loaded.toml_path)
+            by_name = {c.name: c for c in toml_cameras}
+            live = tuple(
+                LiveCamera(name, by_name[cal].matrix, by_name[cal].distortions, by_name[cal].projection)
+                for name, cal, _ in chosen)
+            transform = oriented_transform(motor_to_inference_signs())
+            if len(chosen) > _LIVE_3D_CAMERAS_WARN_ABOVE:
+                logger.warning("live 3D on %d cameras: live pose latency is measured with at most %d posed cameras"
+                               " on the T1000; set %s to limit it", len(chosen), _LIVE_3D_CAMERAS_WARN_ABOVE,
+                               _LIVE_3D_CAMERAS_SETTING)
+            geometries = {g for _, _, g in chosen}
+            logger.info("live 3D on %s, motor frame%s", ", ".join(f"{n} (calibration {c})" for n, c, _ in chosen),
+                        f"; not live: {'; '.join(left_out)}" if left_out else "")
+            return (live, transform, geometries.pop() if len(geometries) == 1 else None), None
+        except (CalibrationGeometryError, ValueError) as err:
+            self._calibration_problem(str(err), report=report)
+            return None, str(err)
+
+    # --- the camera order: ids camera1..N, left to right from behind the mount -----------------
+
+    def _apply_camera_order(self, configuration: SystemConfiguration) -> None:
+        """Name the configuration's cameras by their ids, and warn (never block) when the
+        operator has not confirmed the order or the cameras changed since."""
+        self._camera_order_keys = list(configuration.camera_order)
+        self._camera_order = apply_camera_ids(configuration.cameras, configuration.camera_order)
+        configuration._camera_map = {}
+        warning = self._camera_order.warning()
+        if self._acquisition.started:
+            # The capture and inference processes hold the names they started with: a camera keeps
+            # its name until System Mode is Idle, so live 3D never binds a camera to another's slot.
+            kept = []
+            for conf in configuration.cameras:
+                current = self._camera_by_id.get(conf.id)
+                if current is not None and current.name != conf.name:
+                    kept.append(f"{current.name} (would be {conf.name})")
+                    conf.name = current.name
+            if kept:
+                warning = (f"{warning}; " if warning else "") + (
+                    "the new camera ids apply when System Mode is Idle: " + ", ".join(kept))
+        if warning is not None:
+            message = (f"{warning}. Cameras are numbered camera1..N left to right as seen from behind the"
+                       " mount: check and confirm the order in Preferences → Cameras.")
+            logger.warning("camera order: %s", message)
+            self.on_error("Camera order", message)
+
+    @property
+    def camera_order_confirmed(self) -> bool:
+        return self._camera_order is not None and self._camera_order.confirmed
+
+    @property
+    def camera_order_warning(self) -> Optional[str]:
+        return None if self._camera_order is None else self._camera_order.warning()
+
+    def ordered_cameras(self) -> Tuple[VideoCaptureModel, ...]:
+        """Every configured camera, camera1 first."""
+        return tuple(sorted(self._cameras, key=lambda c: camera_order_position(c.name)))
+
+    def _camera_order_metadata(self) -> Dict[str, Any]:
+        cameras = self.ordered_cameras()
+        return {
+            "confirmed": self.camera_order_confirmed,
+            "leftToRight": [camera.name for camera in cameras],
+            "keys": [camera_key(camera.active_config) for camera in cameras],
+        }
+
+    def suggest_camera_order(self) -> Tuple[List[VideoCaptureModel], List[VideoCaptureModel]]:
+        """(the calibrated cameras left to right as the active calibration's fit places them,
+        the cameras it cannot place, in their current order).
+
+        A suggestion for the operator to confirm: it assumes the cameras are mounted image-upright.
+        """
+        folder, index = self._active_calibration_dir, self._active_calibration_index
+        cameras = list(self.ordered_cameras())
+        if folder is None or index is None:
+            return [], cameras
+        try:
+            fit = load_sensor_fit(folder)
+        except Exception as err:
+            logger.warning("no camera order suggestion from %s: %s", folder, err)
+            return [], cameras
+        match = self._camera_match()
+        by_calibration = {cal: camera for camera in cameras for name, cal in match.calibrated.items()
+                          if name == camera.name}
+        poses = {cal: (m.rvec, m.tvec) for cal, m in fit.cameras.items() if cal in by_calibration}
+        placed = [by_calibration[cal] for cal in suggest_left_to_right(poses)]
+        return placed, [camera for camera in cameras if camera not in placed]
+
+    @_serialized_session_configuration
+    def set_camera_order(self, left_to_right: Sequence[CameraId], nicknames: Mapping[CameraId, str]) -> None:
+        """Confirm the cameras' order (configuration slots, leftmost first, every configured camera
+        once) and their nicknames into the configuration file it was loaded from, then load it again
+        so every camera takes its new id. Refused while a session is not Ready, while the
+        acquisition runs, with runtime camera overrides, and after an incomplete load."""
+        self._require_session_ready_for_configuration("Changing the camera order")
+        if self._acquisition.started:
+            # The running capture and inference processes know the cameras by their current ids.
+            raise RuntimeError("Set System Mode to Idle before changing the camera order")
+        if self._loaded_configuration is None or self._loaded_configuration_path is None:
+            raise RuntimeError("Cannot change the camera order before a system configuration is loaded")
+        if self._loaded_configuration_has_runtime_override:
+            raise RuntimeError("Cannot save the camera order: this run uses runtime camera source overrides")
+        if self._configuration_load_incomplete:
+            raise RuntimeError("Cannot save the camera order: the last configuration load did not complete")
+        configured = {camera.camera_id for camera in self._cameras}
+        if len(left_to_right) != len(set(left_to_right)) or set(left_to_right) != configured:
+            raise ValueError("the camera order must list every configured camera once")
+        # Only the order and the nicknames change: the operator's file is read back as it is, so
+        # no runtime state (a training plan's device settings, say) is written into it.
+        configuration = self.get_config_from_location(self._loaded_configuration_path)
+        self._ensure_optional_stim_camera(configuration)
+        previous_ids = {camera.camera_id: camera.name for camera in self._cameras}
+        was_confirmed = self.camera_order_confirmed
+        for conf in configuration.cameras:
+            nickname = str(nicknames.get(conf.id, conf.nickname) or "").strip()
+            conf.nickname = nickname or legacy_nickname(conf)
+        configuration.camera_order = order_keys(configuration.cameras, list(left_to_right))
+        new_ids = assign_camera_ids(configuration.cameras, configuration.camera_order).ids
+        configuration.save_file(self._loaded_configuration_path, as_yaml=True)
+        self._remap_camera_settings({
+            # Settings written under the ids in force, or before ids under the slots' old labels.
+            (previous_ids[slot] if was_confirmed else slot_label(slot)): new_id
+            for slot, new_id in new_ids.items()})
+        logger.notice("camera order confirmed, left to right: %s", ", ".join(
+            f"{conf.nickname} ({key})" for key, conf in zip(
+                configuration.camera_order,
+                sorted(configuration.cameras, key=lambda c: list(left_to_right).index(c.id)))))
+        self.load_configuration(self._loaded_configuration_path)
+
+    def _remap_camera_settings(self, renamed: Mapping[str, str]) -> None:
+        """Re-key the library settings that name cameras (liveSeen camera:<name>, and the
+        per_camera entries of checks.reference_image and checks.pose_consistency) from the names
+        they were written under to the cameras' new ids, so no setting follows the wrong camera."""
+        renamed = {old: new for old, new in renamed.items() if old != new}
+        if not renamed:
+            return
+        settings = read_settings(self.calibration_library_root)
+        changes = {}
+        seen = settings.get(_LIVE_SEEN_SETTING)
+        if isinstance(seen, str) and seen.startswith("camera:") and seen[len("camera:"):].strip() in renamed:
+            changes[_LIVE_SEEN_SETTING] = "camera:" + renamed[seen[len("camera:"):].strip()]
+        checks = settings.get("checks")
+        if isinstance(checks, dict):
+            checks = copy.deepcopy(checks)
+            touched = False
+            for check in ("reference_image", "pose_consistency"):
+                per_camera = (checks.get(check) or {}).get("per_camera") if isinstance(checks.get(check), dict) else None
+                if isinstance(per_camera, dict) and any(key in renamed for key in per_camera):
+                    checks[check]["per_camera"] = {renamed.get(key, key): value for key, value in per_camera.items()}
+                    touched = True
+            if touched:
+                changes["checks"] = checks
+        if changes:
+            update_settings(self.calibration_library_root, **changes)
+            logger.notice("camera settings re-keyed to the new camera ids: %s", ", ".join(
+                f"{old} -> {new}" for old, new in renamed.items()))
+
+    def _configured_slots(self) -> Dict[str, int]:
+        """Each configured camera's id -> its configuration slot: how a calibration without serials
+        is matched (match_cameras)."""
+        return {camera.name: int(camera.camera_id) for camera in self._cameras}
+
     def _configured_serials(self) -> Dict[str, Optional[str]]:
         """Each configured camera's name -> its serial (camera_serial), in camera order."""
         return {camera.name: camera_serial(camera.active_config) for camera in self._cameras}
@@ -3035,7 +3435,7 @@ class AppModel(ObservableObject):
         cameras = self._calibration_cameras()
         if cameras is None:
             return CameraMatch(reasons={name: NO_ACTIVE_CALIBRATION for name in configured})
-        return match_cameras(cameras, configured)
+        return match_cameras(cameras, configured, self._configured_slots())
 
     @property
     def calibrated_cameras(self) -> Dict[str, str]:
@@ -3061,7 +3461,7 @@ class AppModel(ObservableObject):
         cameras = self._calibration_cameras()
         if cameras is None:
             return SetupDifference([], [], [], [])
-        match = match_cameras(cameras, self._configured_serials())
+        match = match_cameras(cameras, self._configured_serials(), self._configured_slots())
         # The independent stimCam is never 3D-posed, so a calibration without it is no difference.
         never_posed = {camera.name for camera in self._cameras if self._is_independent_stim_camera(camera)}
         swapped = [name for name in selected if name in match.swapped]
@@ -3114,9 +3514,19 @@ class AppModel(ObservableObject):
     def reference_image_check_enabled(self, enabled: bool) -> None:
         """Switch the reference-image check on or off, keeping its limits and every other setting."""
         root = self.calibration_library_root
-        update_settings(root, **{reference_image_check.CHECKS_KEY: reference_image_check.with_enabled(
+        self._write_library_settings(OSError, **{reference_image_check.CHECKS_KEY: reference_image_check.with_enabled(
             read_settings(root), enabled)})
         logger.notice("the reference-image check is now %s", "on" if enabled else "off")
+
+    def _write_library_settings(self, error: type, **changes) -> None:
+        """update_settings, refused with `error` (the type the caller's UI shows) when
+        settings.yaml exists but cannot be read: update_settings would replace it with the
+        changes alone, losing every other key, stage_axis_scale included."""
+        path = settings_path(self.calibration_library_root)
+        unreadable = _unreadable_settings(path)
+        if unreadable:
+            raise error(f"{path} cannot be read ({unreadable}); fix it first, so no other setting in it is lost")
+        update_settings(self.calibration_library_root, **changes)
 
     def library_settings(self) -> Dict[str, Any]:
         """<library>/settings.yaml as it is now ({} when missing or unreadable), read afresh."""
@@ -3132,7 +3542,7 @@ class AppModel(ObservableObject):
         section = dict(section) if isinstance(section, Mapping) else {}
         section.update(values)
         checks[check] = section
-        update_settings(root, **{reference_image_check.CHECKS_KEY: checks})
+        self._write_library_settings(OSError, **{reference_image_check.CHECKS_KEY: checks})
         logger.notice("checks.%s: %s", check, ", ".join(f"{key} = {value!r}" for key, value in values.items()))
 
     def check_reference_images(
@@ -3204,6 +3614,11 @@ class AppModel(ObservableObject):
         """Whether the loaded DCS configuration fits the active 3D calibration (refresh_dcs_state)."""
         return self._dcs_state
 
+    @property
+    def dcs_stale_reason(self) -> Optional[str]:
+        """Why dcs_state is STALE, as the operator is told; None when it is not."""
+        return self._dcs_stale_reason
+
     def refresh_dcs_state(self) -> DcsState:
         """Recompute dcs_state from the loaded DCS configuration and the active 3D calibration.
 
@@ -3216,7 +3631,14 @@ class AppModel(ObservableObject):
         with self._dcs_state_lock:
             algo = self._behavior.algorithm
             loaded = algo.loaded_diamond_triangle_config
-            state = dcs_state(loaded, self._active_calibration_index, self._same_fit_ids(loaded))
+            same_fit = self._same_fit_ids(loaded)
+            settings = self._stage_scale_settings  # read with the calibration, not here
+            prev_reason = self._dcs_stale_reason
+            # The decision the pellet-delivery tool takes too: a file that exists but cannot be
+            # used is held off like a stale one, not taken as no DCS, so DCS positions are kept
+            # and DCS-valued moves and ordered-protocol trials refuse.
+            state, self._dcs_stale_reason = dcs_usability(
+                loaded, algo.dcs_load_error, self._active_calibration_index, same_fit, settings)
             prev, self._dcs_state = self._dcs_state, state
             # Held off while stale, and with live 3D off: there are no 3D offsets to measure against.
             algo.set_dcs_suppressed(state is DcsState.STALE or not self.live_3d_enabled)
@@ -3226,11 +3648,17 @@ class AppModel(ObservableObject):
             # Every calibration and configuration load ends here, so the cameras' "2D only"
             # tags follow them.
             self.property_changed(self.Props.CAMERA_CALIBRATION, self.uncalibrated_reasons, None)
-            if state is prev:
+            index, folder = self._active_calibration_index, self._active_calibration_dir
+            self._hardware_tracker.observe_calibration(
+                index.id if index is not None else (folder.name if folder is not None else None),
+                state.value,
+                self._dcs_stale_reason)
+            if state is prev and self._dcs_stale_reason == prev_reason:
                 return state
             logger.info("coordinate system (DCS) %s -> %s", prev.value, state.value)
             if state is DcsState.STALE:
-                self.on_error("Coordinate system", STALE_NOTICE)
+                logger.warning("coordinate system out of date: %s", self._dcs_stale_reason)
+                self.on_error("Coordinate system", f"{self._dcs_stale_reason or STALE_RECORDING_BLOCKER} before running sessions.")
             self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
             return state
 
@@ -3242,12 +3670,7 @@ class AppModel(ObservableObject):
         index, folder = self._active_calibration_index, self._active_calibration_dir
         if index is None or folder is None or not self._is_library_entry(folder):
             return ()
-        root = self.calibration_library_root
-        ids = fit_lineage(root, index.id)
-        measured = None if cfg is None else cfg.calibration_id
-        if measured and measured not in ids and index.id in fit_lineage(root, measured):
-            ids += (measured,)
-        return ids
+        return same_fit_ids(self.calibration_library_root, index, cfg)
 
     def _hand_dcs_to_hardware(self, cfg: Optional[DiamondTriangleOffsetConfig]) -> None:
         """Give the hardware the DCS configuration its consumers use: None while a stale one is
@@ -3256,7 +3679,7 @@ class AppModel(ObservableObject):
         if cfg is None and not self.live_3d_enabled:
             reason = LIVE_3D_OFF
         elif cfg is None and self._dcs_state is DcsState.STALE:
-            reason = STALE_RECORDING_BLOCKER
+            reason = self._dcs_stale_reason or STALE_RECORDING_BLOCKER
         self._hardware.set_diamond_triangle_config(cfg, unavailable_reason=reason)
 
     def _calibration3d_metadata(self) -> Dict[str, Any]:
@@ -3299,7 +3722,7 @@ class AppModel(ObservableObject):
                 relative = None
         cameras = self._calibration_cameras()
         difference = None if cameras is None else self.camera_setup_difference(self._recording_camera_names())
-        match = None if cameras is None else match_cameras(cameras, self._configured_serials())
+        match = None if cameras is None else match_cameras(cameras, self._configured_serials(), self._configured_slots())
         # A calibration that did not load matches no recording, though its index names cameras.
         unreadable = self._calibration_unreadable is not None
         record = {
@@ -3327,7 +3750,10 @@ class AppModel(ObservableObject):
                 and difference.confirmable == self._acknowledged_difference),
             "offsetsFile": None if self._active_offsets_file is None else dict(self._active_offsets_file),
         }
-        if self._pose_algorithm is None or self._pose_algorithm.stereo_params is None:
+        if self._pose_algorithm is not None and self._pose_algorithm.live_cameras:
+            record["live3dCameras"] = [camera.name for camera in self._pose_algorithm.live_cameras]
+            record["live3dFrame"] = "motor"
+        if self._pose_algorithm is None or not self._pose_algorithm.has_live_3d:
             record["preset"] = None
             record["live3dDisabledReason"] = self._live_3d_disabled_reason or "no stereo params"
         record["live3d"] = {"enabled": self.live_3d_enabled, "disabledReason": record.get("live3dDisabledReason")}
@@ -3998,6 +4424,53 @@ class AppModel(ObservableObject):
         return tuple(self._cameras)
 
     @property
+    def hardware_events(self) -> Tuple[HardwareEvent, ...]:
+        """The hardware's connection history, oldest first (the last 500 events)."""
+        return self._hardware_event_log.events()
+
+    @property
+    def hardware_can_state(self) -> Optional[dict]:
+        """The last CAN connection state ({state, error}), or None before the first."""
+        return self._hardware_tracker.can_state
+
+    @property
+    def hardware_refreshed_wall_time(self) -> Optional[float]:
+        """When the last hardware refresh finished (time.time()), or None before one."""
+        return self._hardware_refreshed_wall_time
+
+    def _on_hardware_event(self, event: HardwareEvent) -> None:
+        # Kept with the session it happened in, as ESTOPs are; Record resets them.
+        session = self.__dict__.get("_recording_session")
+        if session is not None:
+            session.add_hardware_event(event.to_record())
+        self.property_changed(self.Props.HARDWARE_EVENTS, event, None)
+
+    def _track_own_property_changed(self, name: str, value, _previous) -> None:
+        if name == self.Props.SUBSYSTEM_STATUSES:
+            # Guarded: a raising handler would stop the later property_changed handlers.
+            try:
+                self._hardware_tracker.observe_subsystems(value or {})
+            except Exception:
+                logger.exception("hardware event tracking of the subsystem statuses failed")
+
+    def _track_hardware_property(self, name: str, value) -> None:
+        hard, tracker = self._hardware, self._hardware_tracker
+        if name == hard.CAN_CONNECTION_STATE_PROPERTY:
+            tracker.observe_can_state(value)
+        elif name == hard.PELLET_VERSION_PROPERTY:
+            tracker.observe_pellet_version(value)
+        elif name == hard.DEVICE_PELLET_STATUS_TIMEOUT_ENGAGED:
+            tracker.observe_status_timeout(bool(value))
+        elif name == hard.PELLET_READY_PROPERTY:
+            tracker.observe_pellet_ready(bool(value))
+        elif name == hard.PELLET_ESTOP_PROPERTY:
+            tracker.observe_estop(value)
+        elif name == hard.PELLET_DRIVER_FAULT_PROPERTY:
+            tracker.observe_driver_faults(value or ())
+        elif name == getattr(hard, "PELLET_STEPPER_FAULT_PROPERTY", None):
+            tracker.observe_stepper_fault(value)
+
+    @property
     def reach_cameras(self) -> Tuple[VideoCaptureModel, ...]:
         return self._reach_cameras
 
@@ -4115,7 +4588,15 @@ class AppModel(ObservableObject):
             # With live 3D switched off the DCS is held off anyway, stale or not, and
             # moves given in DCS refuse with "live 3D is off" (_hand_dcs_to_hardware), as
             # with a valid DCS and live 3D off, which records: a stale one need not block.
-            blockers.append(STALE_RECORDING_BLOCKER)
+            blockers.append(self._dcs_stale_reason or STALE_RECORDING_BLOCKER)
+        if (self._selected_ordered_protocol is not None
+                and self._dcs_held_for_protocol(self._behavior.algorithm.diamond_triangle_config)):
+            # Its trial targets are DCS values; _compile_protocol_trial refuses them too.
+            blockers.append(ORDERED_PROTOCOL_DCS_BLOCKER)
+        elif self._selected_ordered_protocol is not None:
+            no_dcs = self._no_dcs_protocol_blocker()
+            if no_dcs is not None:
+                blockers.append(no_dcs)
         if self._protocol_runner.protocol_complete:
             blockers.append("Selected protocol is complete")
         if self._selected_protocol_requires_stim_camera():
@@ -4142,6 +4623,13 @@ class AppModel(ObservableObject):
             blockers.append(
                 "Pellet firmware is not compatible: "
                 + str(compatibility.get("reason") or "unknown compatibility state")
+            )
+        if pellet_source_required and self._dcs_presentation_block and self._hardware.presentation_blocked:
+            # Raised for a DCS position that could not be sent: without this the session would
+            # record with every pellet refused. It lasts until X, Y and Z are SET.
+            blockers.append(
+                f"Pellet presentation is blocked: {self._dcs_presentation_block}. Set X, Y and Z, or "
+                "select the animal again once the coordinate system is usable"
             )
         axes = self._pellet_axes_needing_home()
         if pellet_source_required and axes:
@@ -4406,6 +4894,8 @@ class AppModel(ObservableObject):
         details: List[str] = []
         warnings_list: List[str] = []
         scan_results: Dict[str, HardwareScanEntry] = {}
+        # Configured devices the refresh found or not, for the connection history.
+        presence: Dict[str, bool] = {}
         try:
             can_transport = CanTransportConfiguration.from_environment()
             selected_can_interface = can_transport.channel
@@ -4441,6 +4931,10 @@ class AppModel(ObservableObject):
                     and camera_source_binding_key(camera.camera_source.url) not in source_bindings
                 )
             ]
+            for camera in self._cameras:
+                if camera.is_enabled and camera.camera_source is not None:
+                    presence[camera.name] = (
+                        camera_source_binding_key(camera.camera_source.url) in source_bindings)
             details.append(f"cameras {len(camera_sources)} source(s)")
             source_names = tuple(
                 source.name or source.url
@@ -4497,6 +4991,9 @@ class AppModel(ObservableObject):
                 for name in self.configured_nidaq_device_names
                 if name not in discovered_nidaq_names
             )
+            if self._hardware.nidaq_enabled and not nidaq_error:
+                for name in self.configured_nidaq_device_names:
+                    presence[name] = name in discovered_nidaq_names
             if self._hardware.nidaq_enabled and missing_nidaq_names:
                 missing_text = ", ".join(missing_nidaq_names)
                 warnings_list.append(f"configured NI-DAQ device(s) not discovered: {missing_text}")
@@ -4592,6 +5089,11 @@ class AppModel(ObservableObject):
         except Exception:
             logger.exception("NI-DAQ wiring verification could not be read")
 
+        self._hardware_refreshed_wall_time = time.time()
+        try:
+            self._hardware_tracker.observe_presence(presence)
+        except Exception:
+            logger.exception("hardware event tracking of the refresh failed")
         previous_scan_results = self._hardware_scan_results
         self._hardware_scan_results = scan_results
         self._on_property_changed(
@@ -4630,7 +5132,19 @@ class AppModel(ObservableObject):
         hardware = self._hardware
         if not hardware.can_enabled or not hardware.pellet_controller_enabled:
             return HardwareScanEntry("– not in use", "disabled")
+        if hardware.connected and hardware.pending_tokens:
+            # A manual command is still running: a reconnect would stop it mid-move.
+            return HardwareScanEntry(
+                "! controller not refreshed\n→ a pellet command is still running; "
+                "Refresh Hardware again when it finishes",
+                "error",
+            )
         try:
+            if hardware.connected:
+                # The board stays connected in Idle, so a refresh reconnects it: that reads
+                # motor_config.yaml and move_config.yaml again and homes, as a Stop then a
+                # refresh did when Stop disconnected. Refresh runs only in Idle.
+                hardware.disconnect()
             self._ensure_pellet_controller_connected()
             if not hardware.connected:
                 raise RuntimeError("controller did not report a connected session")
@@ -5613,10 +6127,12 @@ class AppModel(ObservableObject):
             diamond_cfg = algo.diamond_triangle_config
             # A stale DCS is held off (None) but not gone: the position is kept for when
             # DCS is redone, and _set_animal_base_positions does not send it meanwhile.
-            if not self._dcs_held_off and (diamond_cfg is None or not diamond_cfg.fully_valid):
-                self.on_error("Notice", "Animal Send Pos reset to 0 due to not fully valid diamond-triangle config")
-                animal.is_pellet_dcs = False
-                animal.pellet_x = animal.pellet_y = animal.pellet_z = 0
+            # With no DCS file a motor-space position is used as it is, and a DCS one is kept
+            # for when a DCS is measured but not sent meanwhile (_set_animal_base_positions). An
+            # unusable or invalid file is held off (stale), never taken as no DCS.
+            if animal.is_pellet_dcs and diamond_cfg is None and not self._dcs_held_off:
+                self.on_error("Notice", f"{animal.name}'s pellet position is in the coordinate system, and there "
+                                        "is no coordinate system file: it is kept but not sent")
             algo.reset_selected_animal_counts(animal)
             self._set_animal_base_positions(animal)
             self.training_plan = self.get_training_plan_by_id(
@@ -6941,22 +7457,65 @@ class AppModel(ObservableObject):
                     self._protocol_action_thread = None
             self._notify_trial_protocol_state()
 
+    def _dcs_held_for_protocol(self, diamond: Optional[DiamondTriangleOffsetConfig]) -> bool:
+        """Whether a DCS exists but cannot convert `diamond` (the configuration its consumers
+        were given, read once by the caller): held off (stale, or live 3D off), or, between a
+        reload and its refresh while the state is still the previous one, loaded but held, or
+        not loadable. False with no DCS file at all."""
+        algo = self._behavior.algorithm
+        return self._dcs_unusable or (diamond is None and (
+            algo.loaded_diamond_triangle_config is not None or bool(algo.dcs_load_error)))
+
+    def _no_dcs_protocol_blocker(self) -> Optional[str]:
+        """With no DCS file, why the selected ordered protocol cannot record: the first enabled
+        row with a DCS-valued part, or a training plan that moves the pellet target; None
+        when there is a DCS, or nothing needs one."""
+        if self._behavior.algorithm.diamond_triangle_config is not None:
+            return None
+        animal = self._selected_animal
+        for row in self._trial_protocol_schedule.rows:
+            if row.enabled:
+                part = _no_dcs_part(row, animal)
+                if part is not None:
+                    return _no_dcs_refusal(row.trial_id, part)
+        plan = self._protocol_runner.plan
+        for phase in () if plan is None else plan.phases:
+            if _phase_moves_pellet_target(phase.document):
+                return (f"Training plan phase {phase.phase_id} moves the pellet target, which is given in the "
+                        "coordinate system, and there is no coordinate system file")
+        return None
+
     def _compile_protocol_trial(
         self,
         token: SessionGeneration,
         trial_id: int,
     ):
+        algo = self._behavior.algorithm
+        with self._dcs_state_lock:
+            # One read of the state and the configuration together: a refresh_dcs_state between
+            # two reads could hold the DCS off after the check, and None would then convert by
+            # the identity.
+            diamond = algo.diamond_triangle_config
+            held = self._dcs_held_for_protocol(diamond)
+        if held:
+            # The DCS is kept but unusable: without it the DCS targets below would be sent
+            # as motor positions (no flips, no used_position, no stage scale).
+            raise RuntimeError(ORDERED_PROTOCOL_DCS_BLOCKER)
         document = self._selected_ordered_protocol
         animal = self._selected_animal
         if document is None or animal is None:
             raise RuntimeError("A selected protocol and subject are required")
         row = self._trial_protocol_schedule.row(trial_id)
+        if diamond is None:
+            # No DCS file (a held-off one refused above): only motor positions can be sent.
+            part = _no_dcs_part(row, animal)
+            if part is not None:
+                raise RuntimeError(_no_dcs_refusal(row.trial_id, part))
         attempts = () if self._trial_ledger is None else self._trial_ledger.attempts
         attempt_id = 1 + max(
             (item.attempt_id for item in attempts if item.trial_id == trial_id),
             default=0,
         )
-        diamond = self._behavior.algorithm.diamond_triangle_config
 
         def dcs_to_motor(values):
             offset = Offset3DTuple(*values)
@@ -6978,6 +7537,8 @@ class AppModel(ObservableObject):
         directive = self._protocol_runner.next_trial_directive(
             self._training_draw_key(trial_id, attempt_id)
         )
+        if diamond is None and directive is not None and any(directive.target_offset_dcs):
+            raise RuntimeError(_no_dcs_refusal(row.trial_id, "a training-plan pellet offset"))
         context = TrialCompileContext(
             session_id=token.session_id,
             session_generation=token.generation,
@@ -8283,11 +8844,19 @@ class AppModel(ObservableObject):
             reason="connecting CAN/pellet controller",
         )
         started = time.perf_counter()
+        # Connected in Idle, the board may still run a manual command the operator sent
+        # there; it stays under its own ack deadline. Only a connect made here has
+        # commands of its own to wait for.
+        was_connected = hard.connected
         try:
             self._ensure_pellet_controller_connected()
+            if was_connected:
+                # Kept connected since Idle: apply motor_config.yaml / move_config.yaml
+                # edited meanwhile before any automation, as a connect would.
+                hard.reload_motion_configuration()
             if wait_connected:
                 deadline = time.perf_counter() + 3.0
-                for token in tuple(hard.pending_tokens):
+                for token in (() if was_connected else tuple(hard.pending_tokens)):
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:
                         raise TimeoutError("timed out waiting for pending CAN command")
@@ -10326,10 +10895,10 @@ class AppModel(ObservableObject):
                 reason="NI-DAQ stream stopped",
             )
 
-        try:
-            self._hardware.disconnect()
-        except Exception:
-            logger.exception("Failed to disconnect CAN/pellet controller")
+        # The pellet board stays connected in Idle, as it is after start-up and Refresh
+        # Hardware, so the operator can still jog, set and home it. Its host supervision
+        # (ack deadlines, ESTOP, needs-home) runs while connected. Closing the application
+        # disconnects it (on_close).
         self._set_subsystem_status(
             SubsystemId.CAN_PELLET,
             (
@@ -10337,7 +10906,11 @@ class AppModel(ObservableObject):
                 if not self._hardware.requires_connection
                 else SubsystemState.STOPPED
             ),
-            reason="CAN/pellet controller stopped",
+            reason=(
+                "System Mode stopped; pellet board still connected"
+                if self._hardware.connected
+                else "CAN/pellet controller stopped"
+            ),
         )
 
         for camera in self._cameras:
@@ -10478,6 +11051,8 @@ class AppModel(ObservableObject):
             logger.notice("Using random camera override for this run")
             self._apply_random_camera_override(configuration)
         self._ensure_optional_stim_camera(configuration)
+        # Every camera is named by its id, camera1..N left to right; the old labels become nicknames.
+        self._apply_camera_order(configuration)
 
         # The NI-DAQ plan first, before anything is applied. Built after the
         # lasers, as it was, a refused line - a duplicate pin, a PFI pin, a
@@ -10533,6 +11108,15 @@ class AppModel(ObservableObject):
 
         for camera, camera_config in reach_camera_configs:
             camera.load_configuration(camera_config)
+        # A renamed camera's subsystem is known by its new id only.
+        current_ids = {SubsystemId.camera(camera.name) for camera in self._cameras}
+        for subsystem_id in list(self._acquisition.subsystems.statuses):
+            if subsystem_id.startswith("camera.") and subsystem_id not in current_ids:
+                self._acquisition.subsystems.discard(subsystem_id)
+        for camera in self._cameras:
+            self._acquisition.subsystems.ensure(
+                SubsystemId.camera(camera.name), state=SubsystemState.DISABLED, reason="camera disabled")
+        for camera, camera_config in reach_camera_configs:
             log_hardware_initialization(
                 logger,
                 "CONFIGURED | camera | name=%s enabled=%s primary=%s source=%s shape=%s fps=%s",
@@ -11065,8 +11649,17 @@ class AppModel(ObservableObject):
         )
         self._analysis.stop()
 
-        # ensure go back to IDLE mode + stop cameras & inference & analysis + hardware disconnect :
-        self.capture_stop(save_timeout_s=0.0)
+        # ensure go back to IDLE mode + stop cameras & inference & analysis :
+        try:
+            self.capture_stop(save_timeout_s=0.0)
+        finally:
+            # The pellet board stays connected across a System Mode Stop, and capture_stop
+            # does nothing from Idle: the close disconnects it here (stopping a stage still
+            # moving), also when the stop above failed.
+            try:
+                self._hardware.disconnect()
+            except Exception:
+                logger.exception("Failed to disconnect CAN/pellet controller")
 
         self._close_laser_within_bound("reachAQ is closing")
 
@@ -11257,17 +11850,19 @@ class AppModel(ObservableObject):
                        xyz.humanize(n_digits=1), animal.is_pellet_dcs)
         algo = self._behavior.algorithm
         diamond_cfg = algo.diamond_triangle_config
-        if diamond_cfg is None and animal.is_pellet_dcs and self._dcs_held_off:
-            # Kept, not zeroed: it means the same place again once DCS is redone (stale) or
-            # live 3D is on again.
-            logger.warning("Not sending %s's pellet position: it is in the coordinate system, "
-                           "which is unavailable (out of date, or live 3D is off)", animal.name)
-            return
+        self._dcs_presentation_block = None
         if diamond_cfg is None and animal.is_pellet_dcs:
-            logger.warning("loaded animal with pellet DCS, but no diamond-triangle config, forcing to 0")
-            animal.is_pellet_dcs = False
-            animal.pellet_x = animal.pellet_y = animal.pellet_z = 0
-            self._save_animal_metadata(animal, backup_previous=True, sender="selected_animal")
+            # Kept, not zeroed or saved: it means the same place again once DCS is redone
+            # (stale), live 3D is on again, or a DCS is measured (no file). Presentation is
+            # blocked until X, Y and Z are SET, so the previous animal's position is not used.
+            why = ("which is unavailable (out of date, or live 3D is off)" if self._dcs_held_off
+                   else "and there is no coordinate system file")
+            message = f"{animal.name}'s pellet position is in the coordinate system, {why}"
+            logger.warning("Not sending %s", message)
+            self._hardware.block_presentation(f"{message}; set X, Y and Z, or select another animal")
+            self._dcs_presentation_block = message
+            self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
+            return
         if animal.is_pellet_dcs:
             assert diamond_cfg is not None
             _xyz = xyz
@@ -12249,6 +12844,10 @@ class AppModel(ObservableObject):
                     ApiEventKind.animalUpdated, animal.to_api_status())
 
     def _on_hardware_property_changed(self, name: str, value, _):
+        try:
+            self._track_hardware_property(name, value)
+        except Exception:
+            logger.exception("hardware event tracking failed for %s", name)
         animal = self._selected_animal
         hard = self._hardware
         if name == hard.CAN_CONNECTION_STATE_PROPERTY:
@@ -12276,11 +12875,14 @@ class AppModel(ObservableObject):
             # the animal's manually configured base position.
             if self._attached_plan is not None or self._protocol_positioning_active:
                 return
-            if animal.is_pellet_dcs and self._dcs_held_off:
-                # A DCS held off (None: stale, or live 3D off) would rewrite the saved DCS
+            with self._dcs_state_lock:
+                # One read: a refresh between two would save a position mixing two frames.
+                cfg = self._behavior.algorithm.diamond_triangle_config
+            if animal.is_pellet_dcs and cfg is None:
+                # A DCS held off (stale, or live 3D off) or absent would rewrite the saved DCS
                 # position as a motor one below; it is kept for when DCS is usable again.
                 logger.warning("Not saving %s's pellet position from a motor move: the coordinate "
-                               "system is unavailable (out of date, or live 3D is off)", animal.name)
+                               "system is unavailable (out of date, live 3D off, or no file)", animal.name)
                 return
             coord = name[-1]
             coord_idx = "xyz".index(coord)
@@ -12293,7 +12895,6 @@ class AppModel(ObservableObject):
                 return
             changed = False
             xyz = Offset3DTuple(*t)
-            cfg = self._behavior.algorithm.diamond_triangle_config
             if cfg is None:
                 changed |= animal.is_pellet_dcs
                 animal.is_pellet_dcs = False
@@ -12874,6 +13475,7 @@ class AppModel(ObservableObject):
             else self._nidaq_signal_monitor.save_configuration()
         )
         configuration = SystemConfiguration(cameras=cameras,
+                                            camera_order=list(self._camera_order_keys),
                                             hardware=hardware_configuration,
                                             inference=inference_configuration,
                                             laser=self._laser.save_configuration(),
@@ -12963,6 +13565,9 @@ class AppModel(ObservableObject):
             "cameraId": None if camera.camera_id is None else int(camera.camera_id),
             "inCalibration": camera.name in calibrated,
             "uncalibratedReason": None if camera.name in calibrated else reasons.get(camera.name),
+            # Display only; the camera is its id (the key) and its serial.
+            "nickname": camera.nickname,
+            "role": "stimulation" if camera.camera_id == CameraId.Camera3 else "reach",
         }
 
     def _save_metadata(
@@ -13041,6 +13646,8 @@ class AppModel(ObservableObject):
                 }
                 for camera in self._cameras
             },
+            # Left to right as seen from behind the mount, and whether the operator confirmed it.
+            "cameraOrder": self._camera_order_metadata(),
             # Beside the cameras, not in them: the calibration is the stereo pair's.
             "calibration3d": self._calibration3d_metadata(),
         }
@@ -13167,6 +13774,11 @@ class AppModel(ObservableObject):
                 ),
                 "hardware": {
                     "configured": hardware_configured,
+                    # Connect, disconnect, fault and recovery events since Record.
+                    "events": [
+                        dict(event)
+                        for event in self._recording_session.hardware_events
+                    ],
                     "atRecord": _compact_subsystem_snapshot(
                         self._recording_session.hardware_status_at_record
                     ),

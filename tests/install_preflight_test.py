@@ -57,11 +57,26 @@ def test_the_reference_rig_is_supported():
     ]
 
 
+def test_ubuntu_24_04_is_supported_and_says_it_is_not_yet_validated():
+    os_release = platform_check.parse_os_release(
+        'ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\n')
+
+    ok, text = platform_check.check_os(SPEC, os_release)
+
+    assert ok
+    assert text.startswith("operating system Ubuntu 24.04.1 LTS (not yet validated on a rig: ")
+    assert "Spinnaker 3.2 has no Ubuntu 24.04 package" in text
+
+
+SUPPORTED_NAMES = "Ubuntu 22.04 LTS, Ubuntu 24.04 LTS"
+
+
 @pytest.mark.parametrize("os_release,expected", [
-    ('ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\n',
-     "operating system Ubuntu 24.04.1 LTS; supported: Ubuntu 22.04 LTS"),
-    ('ID=debian\nVERSION_ID="12"\n', "operating system debian 12; supported: Ubuntu 22.04 LTS"),
-    ("", "operating system unknown; supported: Ubuntu 22.04 LTS"),
+    ('ID=ubuntu\nVERSION_ID="20.04"\nPRETTY_NAME="Ubuntu 20.04.6 LTS"\n',
+     f"operating system Ubuntu 20.04.6 LTS; supported: {SUPPORTED_NAMES}"),
+    ('ID=ubuntu\nVERSION_ID="26.04"\n', f"operating system ubuntu 26.04; supported: {SUPPORTED_NAMES}"),
+    ('ID=debian\nVERSION_ID="12"\n', f"operating system debian 12; supported: {SUPPORTED_NAMES}"),
+    ("", f"operating system unknown; supported: {SUPPORTED_NAMES}"),
 ])
 def test_another_os_is_named_with_the_supported_ones(os_release, expected):
     ok, text = platform_check.check_os(SPEC, platform_check.parse_os_release(os_release))
@@ -135,8 +150,8 @@ def test_the_check_exits_1_for_unsupported_and_2_for_a_broken_list(tmp_path):
     assert completed.returncode == 2
     assert "unknown schema" in completed.stderr
 
-    # Exit 1 is the only result REACHAQ_INSTALL_UNSUPPORTED may accept, so an
-    # incomplete list must not crash with it.
+    # Exit 1 is the only result the installer turns into a warning and carries
+    # on from, so an incomplete list must not produce it.
     incomplete = tmp_path / "incomplete.json"
     incomplete.write_text('{"schema": 1}')
     for script in ("platform_check.py", "spinnaker_download.py"):
@@ -151,8 +166,11 @@ def test_the_check_exits_1_for_unsupported_and_2_for_a_broken_list(tmp_path):
 def test_the_platform_list_is_data_with_a_reason_for_each_limit():
     raw = json.loads(SPEC_FILE.read_text())
 
-    assert raw["operating_systems"] == [
-        {"id": "ubuntu", "version_id": "22.04", "name": "Ubuntu 22.04 LTS"}]
+    assert [(entry["id"], entry["version_id"]) for entry in raw["operating_systems"]] == [
+        ("ubuntu", "22.04"), ("ubuntu", "24.04")]
+    # 22.04 is the reference rig's; 24.04 is supported but no rig has run it.
+    assert "unvalidated" not in raw["operating_systems"][0]
+    assert "Spinnaker 3.2" in raw["operating_systems"][1]["unvalidated"]
     assert raw["nvidia"]["why"] and raw["spinnaker"]["why"]
     # The compute capability range is the one the torch pin's comment
     # records for torch 2.7 on CUDA 12.8.
@@ -384,3 +402,56 @@ def test_the_check_and_the_plugin_name_the_same_directory():
     library = (INSTALL_DIR / "plugin-install-lib.sh").read_text()
 
     assert f'runtime_dir="$env_prefix/{cuda_runtime_check.TENSORFLOW_RUNTIME_DIR}"' in library
+
+
+def test_cuda_libraries_from_conda_packages_are_a_second_runtime(tmp_path):
+    # What `conda install cudatoolkit=11.2 cudnn=8.1`, from older DeepLabCut
+    # instructions, leaves in <env>/lib.
+    libraries = ["libcudart.so.11.0", "libcudnn.so.8", "libcudnn_ops_infer.so.8",
+                 "libcublasLt.so.11", "libpython3.10.so.1.0", "libssl.so.3"]
+    ok, lines = _assess(tmp_path, conda_libraries=libraries)
+
+    assert not ok
+    assert "libcublasLt.so.11, libcudart.so.11.0, libcudnn.so.8, libcudnn_ops_infer.so.8" in lines[0]
+    assert "libpython" not in lines[0] and "libssl" not in lines[0]
+    assert f"conda remove -p {tmp_path / 'env'}" in lines[0]
+
+
+def test_conda_cuda_12_library_names_in_mixed_case_are_caught(tmp_path):
+    ok, lines = _assess(tmp_path, conda_libraries=["libnvJitLink.so.12", "libcupti.so.12"])
+
+    assert not ok
+    assert "libcupti.so.12, libnvJitLink.so.12" in lines[0]
+
+
+def test_an_environment_lib_without_cuda_is_clean(tmp_path):
+    ok, lines = _assess(tmp_path, conda_libraries=["libpython3.10.so.1.0", "libffi.so.8",
+                                                   "libcurl.so.4", "libnvidia-ml.so.1"])
+
+    assert ok, lines
+
+
+def test_the_conda_lib_scan_skips_the_plugin_runtime_directory(tmp_path):
+    prefix = tmp_path / "env"
+    plugin_cudnn = prefix / "lib" / "reachaq-tensorflow-cuda11" / "nvidia" / "cudnn" / "lib"
+    plugin_cudnn.mkdir(parents=True)
+    (plugin_cudnn / "libcudnn.so.8").write_bytes(b"")
+    (prefix / "lib" / "libpython3.10.so.1.0").write_bytes(b"")
+    (prefix / "lib" / "libcudart.so.12").write_bytes(b"")
+
+    assert sorted(cuda_runtime_check.files_in_lib(prefix)) == [
+        "libcudart.so.12", "libpython3.10.so.1.0"]
+    assert cuda_runtime_check.files_in_lib(tmp_path / "missing") == []
+
+
+def test_a_missing_download_names_the_exact_files_used(tmp_path):
+    sdk = _run("extract-sdk", "--dir", str(tmp_path), "--dest", str(tmp_path / "out"),
+               "--ubuntu", "22.04", "--arch", "amd64")
+    binding = _run("extract-python", "--dir", str(tmp_path), "--dest", str(tmp_path / "out"),
+                   "--sdk-version", "3.2.0.57", "--python", "cp310", "--machine", "x86_64")
+
+    assert sdk.returncode == 1 and binding.returncode == 1
+    assert "The file used from it: spinnaker-3.2.*-amd64-pkg-22.04.tar.gz" in sdk.stderr
+    assert ("The file used from it: spinnaker_python-3.2.*-cp310-cp310-linux_x86_64.tar.gz "
+            "(or the .whl inside it)") in binding.stderr
+    assert "docs/linux-install/flir-spinnaker.md" in sdk.stderr

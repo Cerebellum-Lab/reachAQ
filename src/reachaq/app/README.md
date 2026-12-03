@@ -88,14 +88,35 @@ YAML immediately; enabling runtime hardware queues one combined refresh after
 the submenu closes. The Hardware Status panel remains a compact, read-only view
 of live subsystem health.
 
-The current production schema is system-configuration version 59. Older and
-newer versions, unknown fields, retired load-cell/tunnel fields, and obsolete
-NI recording controls are rejected instead of being silently migrated. Start
+The current production schema is system-configuration version 60 (60 adds the
+camera order and camera nicknames). A version-59 file still loads, with no
+camera order yet, and is saved as 60. Other versions, unknown fields, retired
+load-cell/tunnel fields, and obsolete NI recording controls are rejected instead
+of being silently migrated. Start
 from the maintained example at
 [`src/reachaq/hardware/reachaq_system_configuration.example.yaml`](../hardware/reachaq_system_configuration.example.yaml)
 when converting a rig configuration.
 
 ## Cameras
+
+**Camera ids.** Every camera is named by its id, `camera1`, `camera2`, ... from
+left to right as seen from behind the camera mount. The id is the key of its
+video and pose files, its timing columns, the session metadata and every
+setting. The order is `cameraOrder` in the system configuration: the cameras'
+serials (or `slot<n>` for a camera without one), leftmost first, which
+**Preferences → Cameras** shows and saves. There **Suggest from calibration**
+orders the calibrated cameras as the active 3D calibration's fit places them
+(it assumes image-upright cameras), and **Confirm order** saves the order and
+nicknames and reloads the configuration. Until the order lists exactly the
+configured cameras, the app warns on each configuration load (it never blocks
+Record), and ids follow the configuration slots. Removing a camera renumbers
+the cameras to its right. A camera's `nickname` (by default its old label:
+`left`, `right`, `stimCam`, `camera4`) is shown beside the id, "camera2 ·
+camera4", and is used for nothing else. The stimulation camera is numbered by
+its position like any camera; its role comes from its configuration slot
+(`id: 3`) and its stimulation settings. A legacy or format-2 3D calibration's
+left-right pair is the cameras in configuration slots `id: 0` and `id: 1`,
+whatever their ids.
 
 Reach cameras are configured as `CameraConfiguration` entries. The left and
 right cameras are the normal two-camera reachAQ setup. A third `stimCam`
@@ -459,10 +480,32 @@ without restarting healthy domains.
 Pellet Release Location contains the X/Y/Z editors, their Set buttons, and motor
 feedback directly below the label. The adjacent Compound Move column contains
 Home, Load, Send, Retract, Release, and Cover without spacer columns. These are
-intentional force-override operator commands, but they are still disabled when
-acquisition is Idle, the pellet controller is disconnected, or a command is
-pending; they re-enable after acknowledgement or failure cleanup once the
-controller is available in Running mode.
+intentional force-override operator commands, available in Idle as well as in
+Running mode. They are disabled while the pellet controller is disconnected, its
+firmware is not compatible, or a command is pending, and re-enable after
+acknowledgement or failure cleanup. The ESTOP latch, the configured travel
+(`min_pos`/`max_pos`) and needs-home still refuse a command in any mode.
+
+The pellet controller stays connected when System Mode stops, so **System Mode
+Stop does not stop a pellet move**: a move, home or sequence still running
+finishes under its deadline. To halt the stage, press **STOP**, then Home.
+Commands stay disabled while the controller connects: until it has written its
+motion configuration and homed. Start-up and a System Mode start connect and
+home it when it is not connected. A start finding it connected leaves a pellet
+command still running to its own deadline; if `motor_config.yaml` or
+`move_config.yaml` changed since the connect read them, it writes them to the
+board again and homes the stage (skipped, with a warning, while a command is
+running or the stage is stopped: Home after a STOP, or Refresh Hardware once the
+command finishes; the next start tries again). With both unchanged nothing is
+rewritten and nothing moves. Refresh Hardware (Idle only) always reconnects it, which
+reads `motor_config.yaml` and `move_config.yaml` again and homes; it refuses
+while a pellet command is still running. The controller disconnects only when
+reachAQ closes, on a CAN safety shutdown, or when CAN or the pellet controller
+is turned off in Preferences. A 3D calibration capture still disconnects it at
+its end.
+
+As in Running mode outside a recording, a Home or Load from Hardware Control in
+Idle may be followed by an automatic Retract when retract is enabled.
 
 ### Trial Protocol
 

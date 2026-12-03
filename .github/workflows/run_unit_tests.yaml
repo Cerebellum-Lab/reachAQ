@@ -42,16 +42,16 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .git/lfs
-          key: lfs-${{ hashFiles('.gitattributes', 'tests/inference/**', 'src/reachaq/app/view/*.png') }}
+          key: lfs-${{ hashFiles('.gitattributes', 'tests/inference/**', 'src/reachaq/app/view/*.png', 'src/reachaq/simulation/data/**') }}
           restore-keys: |
             lfs-
       - name: Pull the LFS test data
         shell: bash  # -eo pipefail: a failing ls-files must fail the step, not feed jq nothing
         run: |
-          git lfs pull --include="tests/inference/**,src/reachaq/app/view/*.png"
+          git lfs pull --include="tests/inference/**,src/reachaq/app/view/*.png,src/reachaq/simulation/data/**"
           du -sh .git/lfs
           find .git/lfs/objects -type f | wc -l
-          git lfs ls-files --json --include="tests/inference/**,src/reachaq/app/view/*.png" | jq -e '(.files | length) > 0 and all(.files[]; .checkout == true and .downloaded == true)'
+          git lfs ls-files --json --include="tests/inference/**,src/reachaq/app/view/*.png,src/reachaq/simulation/data/**" | jq -e '(.files | length) > 0 and all(.files[]; .checkout == true and .downloaded == true)'
       - name: Save Git LFS objects
         if: steps.lfs-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6

@@ -18,7 +18,8 @@ import pytest
 
 from reachaq.core import Motor, SystemCommandKind
 from reachaq.core.message import SystemStatusMessageKind
-from reachaq.device import CanDevice, CommandRefusal, DeviceApi, RefusedCommandClass, Target
+from reachaq.device import (CanDevice, CommandRefusal, DeviceApi, MotorConfigurationFile, RefusedCommandClass,
+                            Target)
 from reachaq.device.device_interface import Acknowledge
 
 import reachaq.app.model.hardware_model as hardware_model_module
@@ -61,7 +62,14 @@ def _wired(hardware_model, *, moving=False):
     hardware_model._device_conn = SimpleNamespace(
         send_message=lambda kind, data=None, context=None: log.append(("send", kind, context)),
     )
+    _ready(hardware_model)
     return log
+
+
+def _ready(hardware_model):
+    """As after a connect: the motor configuration is loaded and the connect has homed."""
+    hardware_model._motor_configurations = MotorConfigurationFile.from_yaml_dict({"pellet": {}}, source=None)
+    hardware_model._set_pellet_ready(True)
 
 
 def _sent(log):
@@ -396,6 +404,7 @@ def test_a_move_never_acknowledged_on_the_emulated_board_stops_the_stage_until_t
     hardware_model._can_device = device
     hardware_model._device_conn = SimpleNamespace(
         send_message=lambda kind, data=None, context=None: device.notify_message(kind, data, context))
+    _ready(hardware_model)
     try:
         moves = []
 

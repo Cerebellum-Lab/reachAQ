@@ -11,6 +11,9 @@ from pathlib import Path
 def _bootstrap_repo_sources():
     """Prefer packages beside this launcher over stale editable installs."""
     repo_root = Path(__file__).resolve().parents[3]
+    # Only in a checkout; in a wheel install parents[3] is lib/pythonX.Y.
+    if not (repo_root / "pyproject.toml").is_file():
+        return
     source_roots = (repo_root, repo_root / "src")
     for source_root in reversed(source_roots):
         if not source_root.exists():
@@ -48,9 +51,9 @@ def _exec_main(args, calib_dir=None):
 
     # A simulation's calibration is in its home; a rig run passes none, as before.
     if calib_dir is None:
-        app_model = AppModel(preferences)
+        app_model = AppModel(preferences, config_file=config_file)
     else:
-        app_model = AppModel(preferences, calib_dir=calib_dir)
+        app_model = AppModel(preferences, config_file=config_file, calib_dir=calib_dir)
 
     plugin = try_register_api_event_plugin()
     app_model.rpc_service = plugin.service

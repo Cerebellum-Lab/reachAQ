@@ -47,11 +47,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-for _path in (
-    "src",
-):
-    sys.path.insert(0, str(_REPO_ROOT / _path))
-sys.path.insert(0, str(_REPO_ROOT))
+# Run by path from a checkout, prefer that checkout's sources. The app runs it
+# as a module, also from a wheel install, where parents[3] is lib/pythonX.Y.
+if (_REPO_ROOT / "pyproject.toml").is_file():
+    for _path in (
+        "src",
+    ):
+        sys.path.insert(0, str(_REPO_ROOT / _path))
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from reachaq.core.configuration import SystemConfiguration  # noqa: E402
 from reachaq.app.model.nidaq_wiring_report import (  # noqa: E402

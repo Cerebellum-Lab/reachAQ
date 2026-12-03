@@ -182,10 +182,35 @@ def test_a_laser_refuses_a_board_pulse_outside_the_firmware_range(width):
             board_trigger_pulse_us=width)
 
 
-def test_the_system_configuration_is_version_59():
+def test_the_system_configuration_is_version_60():
     # 58 added the laser channel's board trigger wiring, 59 the NI stream's delivery
-    # calibration.
-    assert SystemConfiguration.version == 59
+    # calibration, 60 the camera order and camera nicknames.
+    assert SystemConfiguration.version == 60
+
+
+def test_a_version_59_file_loads_as_60_with_no_camera_order():
+    config_text = """
+!SystemConfiguration
+version: 59
+cameras:
+- !CameraConfiguration
+  id: 0
+  name: left
+persistence: !PersistenceConfiguration
+  outputLocation: /output_location_path
+"""
+    loaded = SystemConfiguration.load_yaml(io.StringIO(config_text))
+    assert loaded.version == 60 and loaded.camera_order == []
+    assert loaded.cameras[0].name == "left" and loaded.cameras[0].nickname == ""
+
+
+def test_the_camera_order_and_nicknames_round_trip():
+    configuration = SystemConfiguration(cameras=[CameraConfiguration(id=CameraId.Left, name="camera3",
+                                                                     nickname="left")],
+                                        camera_order=["24152533"])
+    loaded = SystemConfiguration.load_yaml(io.StringIO(configuration.dump_yaml()))
+    assert loaded.camera_order == ["24152533"]
+    assert (loaded.cameras[0].name, loaded.cameras[0].nickname) == ("camera3", "left")
 
 
 def _calibration(**overrides):

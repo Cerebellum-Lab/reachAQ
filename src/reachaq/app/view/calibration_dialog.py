@@ -66,7 +66,7 @@ def camera_unavailable_reason(camera) -> Optional[str]:
 
 def _camera_text(camera) -> str:
     serial = camera_serial(camera.active_config)
-    return f"{camera.name} ({serial or 'no serial'})"
+    return f"{getattr(camera, 'display_name', camera.name)} ({serial or 'no serial'})"
 
 
 class CalibrationDialog(QDialog):

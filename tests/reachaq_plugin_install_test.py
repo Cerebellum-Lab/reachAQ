@@ -197,7 +197,8 @@ def test_deeplabcut_plugin_runs_the_tensorflow_steps(tmp_path):
 def test_tensorflow_requirements_come_from_the_deeplabcut_plugin(tmp_path):
     source = PLUGIN_LIB.read_text()
 
-    assert '"$INSTALL_REPO/plugins/deeplabcut/pyproject.toml" tensorflow' in source
+    assert 'local extras="$INSTALL_REPO/plugins/deeplabcut/pyproject.toml"' in source
+    assert 'install_extra "$extras" tensorflow' in source
     # The overrides TensorFlow 2.12's caps need, and its CUDA runtime kept out
     # of site-packages/nvidia, move with it.
     assert "'numpy >= 1.26, < 2' 'typing-extensions >= 4.10'" in source
@@ -439,7 +440,8 @@ def test_main_installer_verifies_each_restored_plugin():
     verify = source[source.index("verify_imports() {"):]
     verify = verify[:verify.index("\nPY\n")]
 
-    assert 'conda_run python - "$INSTALL_REPO" "${PLUGINS_TO_RESTORE[@]}"' in verify
+    assert 'local root=$INSTALL_REPO' in verify
+    assert 'conda_run python - "$root" "${PLUGINS_TO_RESTORE[@]}"' in verify
     assert "import torch" in verify
     assert 'f"reachaq.pose_plugins.{name}.plugin"' in verify
 
@@ -449,3 +451,18 @@ def test_installer_scripts_parse():
         completed = subprocess.run(["bash", "-n", str(script)],
                                    capture_output=True, text=True, check=False)
         assert completed.returncode == 0, (script.name, completed.stderr)
+
+
+def test_an_unreadable_extra_stops_with_that_reason(tmp_path):
+    # The extra used to be read through `< <(...)`, which dropped the reader's
+    # exit status, so a broken read reported "no requirements were found".
+    conda, envs, env = _fake_conda(tmp_path)
+    _make_env(envs, "reachaq")
+
+    completed = _source_lib(
+        f'install_extra "{tmp_path / "missing.toml"}" torch; echo "status=$?"\n', env, conda)
+
+    assert "status=1" in completed.stdout
+    assert f"Cannot read the torch extra from {tmp_path / 'missing.toml'}" in completed.stderr
+    assert "No torch requirements were found" not in completed.stderr
+    assert "-m pip install" not in Path(env["FAKE_CONDA_LOG"]).read_text()

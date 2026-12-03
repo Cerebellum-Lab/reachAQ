@@ -162,11 +162,13 @@ def test_load_config(
 
     res = app_model.load_configuration()
     assert res is True
-    assert app_model.left_camera.name == "left"
-    assert app_model.right_camera.name == "right"
+    # Cameras are named by their ids (with no confirmed order, in slot order); the
+    # old labels are their nicknames.
+    assert (app_model.left_camera.name, app_model.left_camera.nickname) == ("camera1", "left")
+    assert (app_model.right_camera.name, app_model.right_camera.nickname) == ("camera2", "right")
     assert len(app_model.reach_cameras) == 3
     assert app_model.stim_camera is app_model.get_camera_model(CameraId.Camera3)
-    assert app_model.stim_camera.name == "stimCam"
+    assert (app_model.stim_camera.name, app_model.stim_camera.nickname) == ("camera3", "stimCam")
     assert not app_model.stim_camera.is_enabled
     assert _visible_reach_cameras(app_model.reach_cameras) == (
         app_model.left_camera,
@@ -367,8 +369,8 @@ def test_load_config_extra_reach_camera_slot(app_model, trainer_config_dir, syst
     loaded_camera3 = app_model.get_camera_model(CameraId.Camera3)
     assert len(app_model.reach_cameras) == 3
     assert loaded_camera3.is_enabled
-    assert loaded_camera3.name == "stimCam"
-    assert app_model.make_project_info().camera_names == ("stimCam",)
+    assert (loaded_camera3.name, loaded_camera3.nickname) == ("camera3", "stimCam")
+    assert app_model.make_project_info().camera_names == ("camera3",)
 
 
 def test_stim_camera_session_modes_are_mutually_exclusive(app_model):
@@ -516,10 +518,11 @@ def test_spinnaker_camera_selectors_keep_only_their_configured_binding(
             for serial in serials.values()
         ),
     )
+    # Each camera's own source is named by the camera's id.
     for camera, expected_name in (
-        (app_model.left_camera, "left"),
-        (app_model.right_camera, "right"),
-        (app_model.stim_camera, "stimCam"),
+        (app_model.left_camera, "camera1"),
+        (app_model.right_camera, "camera2"),
+        (app_model.stim_camera, "camera3"),
     ):
         camera.refresh_camera_list(discovered_sources)
         spinnaker_options = tuple(
@@ -2350,10 +2353,14 @@ def test_launch_cli(system_config, config_file_path, user_pref, calib_dir, diamo
     # Start, run and SIGINT exit wrote nothing over the file it was given.
     assert config_file_path.read_bytes() == config_bytes
     assert not any(f"Writing to {config_file_path.as_posix()!r}" in line for line in out_lines), output
-    # It opened its startup log under that HOME, not the operator's, and read
+    # It opened its startup log and event file in the output location of the
+    # configuration it was given, never in the default data folder, and read
     # the motor and move files app_launch_env put there.
     home = Path(env["HOME"])
-    assert home.joinpath("Documents", "rawdatalocal").is_dir()
+    assert not home.joinpath("Documents", "rawdatalocal").exists()
+    output_root = Path(system_config.persistence.output_location)
+    assert any(output_root.rglob("*.log")), output
+    assert any(output_root.rglob("*_events.csv")), output
     assert_is_present(f"Reading and applying default motors config: {home / 'reachAQ' / 'motor_config.yaml'}")
     assert_is_present(f"Reading and applying default move config: {home / 'reachAQ' / 'move_config.yaml'}")
     #

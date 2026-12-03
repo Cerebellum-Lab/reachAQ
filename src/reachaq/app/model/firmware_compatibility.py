@@ -10,6 +10,13 @@ from typing import Mapping, Optional, Tuple
 import yaml
 
 
+#: Package data beside this module, so a wheel install has it as a checkout
+#: does. Found through __file__, not importlib.resources: reachaq.app.model is
+#: a namespace package, and files() on one can raise NotADirectoryError under
+#: an editable install (see reachaq/version.py).
+POLICY_FILE = "pellet-firmware-compatibility.yaml"
+
+
 CAPABILITY_BITS = {
     "timing_trailer": 1 << 0,
     "time_sync": 1 << 1,
@@ -65,10 +72,7 @@ class FirmwareCompatibilityPolicy:
 
     @classmethod
     def load(cls, path=None):
-        path = Path(path) if path else (
-            Path(__file__).resolve().parents[4]
-            / "config/pellet-firmware-compatibility.yaml"
-        )
+        path = Path(path) if path else Path(__file__).with_name(POLICY_FILE)
         with path.open("r", encoding="utf-8") as stream:
             record = yaml.safe_load(stream) or {}
         if record.get("schema_version") != 1:

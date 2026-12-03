@@ -61,12 +61,19 @@ done
 # same checkout `reachaq` starts and the two cannot drift apart.
 if [ -z "$repository" ]; then
     launcher_config=${REACHAQ_LAUNCHER_CONFIG:-$HOME/.config/reachaq/launcher.conf}
+    install_mode=
     if [ -r "$launcher_config" ]; then
         while IFS='=' read -r key value || [ -n "${key:-}" ]; do
             case "$key" in
                 REPOSITORY) repository=${value%$'\r'} ;;
+                INSTALL_MODE) install_mode=${value%$'\r'} ;;
             esac
         done < "$launcher_config"
+    fi
+    if [ -z "$repository" ] && [ "$install_mode" = release ]; then
+        printf '%s: reachAQ is installed from a release, not a checkout.\n' "$program" >&2
+        printf 'Update it by running the installer of a newer release.\n' >&2
+        exit 2
     fi
 fi
 if [ -z "$repository" ]; then

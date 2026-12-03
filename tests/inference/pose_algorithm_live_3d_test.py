@@ -291,3 +291,13 @@ def test_new_format_does_not_need_camera_pos_or_square_size(new_format_preset):
         cam_offsets=dict(_NEW_FORMAT_OFFSETS),
     )
     assert without_frame._live_3d_reason() == "no camera_pos in the calibration metadata"
+
+
+def test_a_legacy_pair_named_by_video_stems_runs_for_a_left_right_queue(initialized_pose_algo):
+    """A legacy calibration names its pair <prefix>left/<prefix>right; the queue names them left/right."""
+    assert initialized_pose_algo.cam_names[0].endswith("left") and initialized_pose_algo.cam_names[0] != "left"
+    detection = _detection(initialized_pose_algo, numpy.random.default_rng(1))
+    raw, oriented = initialized_pose_algo._compute_3d_locations(detection, ("left", "right", "camera4"))
+    assert raw, "live 3D must run on a legacy rig"
+    # The pair is taken by name wherever the queue has it.
+    assert initialized_pose_algo._compute_3d_locations(detection[::-1], ("right", "left")) == (raw, oriented)

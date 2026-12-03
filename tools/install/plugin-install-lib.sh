@@ -8,6 +8,11 @@
 # REPORT_FOOTER, when set, label the final report; RERUN_HINT, when set, says
 # what to rerun after a failure.
 #
+# Release mode (INSTALL_RELEASE set, see reachaq-linux-install.sh) installs
+# from the wheels of a GitHub release instead of the checkout: fetch_release
+# downloads and verifies them into RELEASE_DIR, and the functions below take
+# the plugins and the extras from there when RELEASE_DIR is set.
+#
 # A failed step stops the install: run_step prints the report, names the step
 # and its command, and exits 1. Later steps mostly depend on earlier ones, and
 # carrying on buried the first error under the ones it caused. A step left out
@@ -109,7 +114,12 @@ print_report() {
     printf '%s\n' '------------------------------------------------------------'
     printf 'PASS=%d FAIL=%d SKIP=%d WARN=%d\n' \
         "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT" "${WARN_COUNT:-0}"
-    printf 'Repository: %s\n' "$INSTALL_REPO"
+    if [ -n "${INSTALL_RELEASE:-}" ]; then
+        printf 'Release: %s (%s)\n' "${RELEASE_TAG:-$INSTALL_RELEASE, not downloaded}" \
+            "${REACHAQ_RELEASE_REPOSITORY:-Cerebellum-Lab/reachAQ}"
+    else
+        printf 'Repository: %s\n' "$INSTALL_REPO"
+    fi
     if [ -n "${INSTALL_PYTHON:-}" ]; then
         printf 'Conda environment: %s (Python %s)\n' "$INSTALL_ENV" "$INSTALL_PYTHON"
     else
@@ -143,6 +153,7 @@ print_report() {
 
 on_exit() {
     local result=$?
+    remove_release_download
     if ! $REPORT_PRINTED; then
         if [ "$result" -ne 0 ]; then
             record_result FAIL "Unexpected script termination" "exit $result"
@@ -256,9 +267,16 @@ if find_spec("ultralytics") is not None:
 '
 }
 
-# The lines of one optional-dependencies extra of a pyproject.toml. The pins
-# are read from where they are declared rather than copied here.
+# The lines of one optional-dependencies extra of a pyproject.toml, or of a
+# release wheel's METADATA. The pins are read from where they are declared
+# rather than copied here.
 pyproject_extra() {
+    case "$1" in
+        *.whl)
+            python3 "$SCRIPT_DIR/release_fetch.py" extra --wheel "$1" --extra "$2"
+            return
+            ;;
+    esac
     conda_run python - "$1" "$2" <<'PY'
 import sys
 
@@ -275,10 +293,15 @@ install_extra() {
     local pyproject=$1
     local extra=$2
     shift 2
-    local requirement packages=()
+    local requirement lines packages=()
+    # Read first, not through `< <(...)`, which would hide a failed read.
+    if ! lines=$(pyproject_extra "$pyproject" "$extra"); then
+        printf 'Cannot read the %s extra from %s; see the error above.\n' "$extra" "$pyproject" >&2
+        return 1
+    fi
     while IFS= read -r requirement; do
         [ -n "$requirement" ] && packages+=("$requirement")
-    done < <(pyproject_extra "$pyproject" "$extra")
+    done <<< "$lines"
     if [ "${#packages[@]}" -eq 0 ]; then
         printf 'No %s requirements were found in %s.\n' "$extra" "$pyproject" >&2
         return 1
@@ -309,7 +332,11 @@ install_pose_plugin() {
             'To remove it: python -m pip uninstall reachaq-pose-yolo ultralytics' \
             'Continuing.'
     fi
-    conda_run python -m pip install -e "$INSTALL_REPO/plugins/$name" || return
+    if [ -n "${RELEASE_DIR:-}" ]; then
+        pip_install_wheel "$(release_wheel "reachaq_pose_$name")" || return
+    else
+        conda_run python -m pip install -e "$INSTALL_REPO/plugins/$name" || return
+    fi
     if [ "$name" = deeplabcut ]; then
         run_step "Install TensorFlow pose engine" install_tensorflow_engine
         run_step "Install TensorFlow CUDA runtime" install_tensorflow_gpu_runtime
@@ -319,7 +346,11 @@ install_pose_plugin() {
 }
 
 install_tensorflow_engine() {
-    install_extra "$INSTALL_REPO/plugins/deeplabcut/pyproject.toml" tensorflow || return
+    local extras="$INSTALL_REPO/plugins/deeplabcut/pyproject.toml"
+    if [ -n "${RELEASE_DIR:-}" ]; then
+        extras=$(release_wheel reachaq_pose_deeplabcut)
+    fi
+    install_extra "$extras" tensorflow || return
     # Installing TensorFlow 2.12 pulls numpy down to 1.24.3, typing-extensions
     # to 4.5 and filelock out of DeepLabCut's range. Put all three back.
     conda_run python -m pip install \
@@ -387,8 +418,10 @@ install_tensorflow_gpu_runtime() {
     tensorflow_library_path="$tensorflow_library_path:$nvidia_root/curand/lib:$nvidia_root/cusolver/lib:$nvidia_root/cusparse/lib"
 
     local existing_library_path
+    # A failed read stops here: carrying on would overwrite the operator's own
+    # LD_LIBRARY_PATH entries with nothing.
     existing_library_path=$("$CONDA_BIN" env config vars list -n "$INSTALL_ENV" \
-        | sed -n 's/^LD_LIBRARY_PATH = //p')
+        | sed -n 's/^LD_LIBRARY_PATH = //p') || return
     if [ -n "$existing_library_path" ]; then
         local preserved_library_path=""
         local library_directory
@@ -471,4 +504,62 @@ if "GPU:0" not in tf_result.device:
 print("Both engines in one process: PyTorch on", torch_result.device,
       "and TensorFlow on", tf_result.device)
 PY
+}
+
+# --- Release mode -----------------------------------------------------------
+
+# Only that the token is there: its value is never printed, here or anywhere.
+check_release_token() {
+    if [ -z "${REACHAQ_UPDATER_GITHUB_TOKEN:-}" ]; then
+        printf '%s\n' \
+            'REACHAQ_UPDATER_GITHUB_TOKEN is not set. Release mode downloads the release from the' \
+            'private GitHub repository and needs a token that can read it. Set it in this shell' \
+            '(export REACHAQ_UPDATER_GITHUB_TOKEN=...), not on the command line, and rerun.' \
+            'Nothing has been changed.' >&2
+        return 1
+    fi
+    printf 'REACHAQ_UPDATER_GITHUB_TOKEN is set.\n'
+}
+
+# Downloads the release named by INSTALL_RELEASE into a fresh RELEASE_DIR and
+# verifies every file against its SHA256SUMS (release_fetch.py). Sets
+# RELEASE_TAG, RELEASE_VERSION and PACKAGE_DIR, the reachaq package unpacked
+# from the verified wheel. The token goes no further: later steps (pip, conda,
+# the GPU checks) do not inherit it.
+fetch_release() {
+    RELEASE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/reachaq-release.XXXXXX") || return
+    local args=(fetch --release "$INSTALL_RELEASE" --dest "$RELEASE_DIR")
+    if [ -n "${INSTALL_PYTHON:-}" ]; then
+        args+=(--python "$INSTALL_PYTHON")
+    fi
+    if [ -n "${INSTALLER_RELEASE:-}" ]; then
+        args+=(--installer-version "$INSTALLER_RELEASE")
+    fi
+    python3 "$SCRIPT_DIR/release_fetch.py" "${args[@]}" || return
+    RELEASE_TAG=$(cat "$RELEASE_DIR/TAG") || return
+    RELEASE_VERSION=${RELEASE_TAG#v}
+    PACKAGE_DIR="$RELEASE_DIR/package/reachaq"
+    unset REACHAQ_UPDATER_GITHUB_TOKEN
+    printf 'Verified release %s in %s\n' "$RELEASE_TAG" "$RELEASE_DIR"
+}
+
+# release_wheel <distribution>: the verified wheel of that distribution.
+release_wheel() {
+    printf '%s/%s-%s-py3-none-any.whl' "$RELEASE_DIR" "$1" "$RELEASE_VERSION"
+}
+
+# A release wheel replaces whatever install of that distribution is there,
+# an editable checkout of the same version included, which a plain
+# `pip install` would leave in place as already satisfied.
+pip_install_wheel() {
+    conda_run python -m pip install --upgrade "$1" || return
+    conda_run python -m pip install --force-reinstall --no-deps "$1"
+}
+
+remove_release_download() {
+    if [ -n "${RELEASE_DIR:-}" ] && [ -d "$RELEASE_DIR" ]; then
+        rm -rf -- "$RELEASE_DIR" || return
+        printf 'Removed the release download %s\n' "$RELEASE_DIR"
+    fi
+    return 0
 }

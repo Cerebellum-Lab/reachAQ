@@ -136,7 +136,7 @@ def refuse_reason(
     reported = set(firmware_capabilities)
     # Only a board that reports *some* capabilities can be said to lack this
     # one. No released pellet firmware answers the capability request at all
-    # (see config/pellet-firmware-compatibility.yaml on v2.1.0), so an empty
+    # (see src/reachaq/app/model/pellet-firmware-compatibility.yaml on v2.1.0), so an empty
     # set means "did not say", not "cannot". Refusing on it would block the
     # very path the trial route already drives successfully through
     # _trigger_protocol_stim3, which applies no capability gate either. A board
