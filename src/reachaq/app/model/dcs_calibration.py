@@ -122,6 +122,9 @@ class DcsSamples:
     reprojection_px: List[float] = field(default_factory=list)
     #: SOURCE_MARKERS or SOURCE_POSE.
     source: str = SOURCE_POSE
+    #: Whether the pellet was presented by a Send (pellet machine monitoring) when the capture
+    #: started and when it stopped; None when not recorded (samples made outside DcsCapture).
+    presented: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,18 @@ def dcs_run_refusal(app_model) -> Optional[str]:
     if cfg is None or not cfg.fully_valid:
         return "Calibrate Coordinate System needs a valid DCS configuration loaded"
     return None
+
+
+def pellet_presented(app_model) -> bool:
+    """Whether the stage is where a Send put it: the pellet machine is monitoring (the pellet
+    at the delivery position, after Send). On christielab10 (2026-12-02) the Triangle sat 7.4 mm
+    higher in z after Load + Send than after a Move to the same reported position. The board
+    reports the commanded position, not a measured one, so the report cannot tell the two
+    apart. Deliveries go through Send, so the coordinate system is measured there too."""
+    from reachaq.behavior.pellet import PelletState
+
+    machine = getattr(getattr(getattr(app_model, "behavior", None), "system_machine", None), "pellet", None)
+    return machine is not None and machine.state == PelletState.monitoring
 
 
 @dataclass(frozen=True)
@@ -236,6 +251,7 @@ class DcsCapture:
     def start(self) -> None:
         app_model = self._app_model
         logger.notice("Starting diamond-triangle calibration .. duration=%.1f second(s)", self._duration)
+        self.samples.presented = pellet_presented(app_model)
         self._prev_status, app_model.status = app_model.status, AppModelStatus.CALIBRATION_DCS
         algo = app_model.behavior.algorithm
         self._prev_delivery = algo.pellet_delivery_enabled
@@ -351,6 +367,8 @@ class DcsCapture:
 
     def stop(self) -> DcsSamples:
         logger.notice("finished diamond-triangle calibration")
+        if self.samples.presented:
+            self.samples.presented = pellet_presented(self._app_model)
         self._recording = False
         self._stop_polling.set()
         if self._timer is not None:
@@ -621,6 +639,11 @@ def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEve
              f"({stats['counts']['offsets']} offsets, {stats['counts']['diamondLocations']} diamond locations "
              f"in {samples.frames} pose frames). Send the pellet so the triangle is visible in both cameras, "
              "then retry calibration.")
+    if samples.presented is False:
+        fail("NotPresented",
+             "Coordinate-system calibration failed: the pellet was not presented by a Send for the "
+             "whole capture. Run Send (pellet send) first and keep the stage there: a stage moved "
+             "to the same reported position by other means can sit millimetres elsewhere.")
     stats = dcs_statistics(samples, live_dcs_cameras(app_model) if cameras is None else cameras)
     logger.info("coordinate-system capture: %s", stats)
     # Unrounded: the report's figures are rounded for reading.

@@ -474,6 +474,28 @@ def test_a_marker_source_run_is_not_refused_without_live_inference(app_model, st
     assert dcs_run_refusal(app_model) is None
 
 
+def test_a_capture_not_presented_by_a_send_is_refused(app_model):
+    samples = _good_samples()
+    samples.presented = False
+    with pytest.raises(DcsFailure) as raised:
+        evaluate_dcs(app_model, samples, post_event=lambda *a: None)
+    assert raised.value.reason == "NotPresented"
+
+
+def test_the_capture_records_whether_the_pellet_was_presented(app_model, monkeypatch):
+    from reachaq.behavior.pellet import PelletState
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: None)
+    machine = app_model.behavior.system_machine.pellet
+    for state, presented in ((PelletState.monitoring, True), (PelletState.home, False)):
+        monkeypatch.setattr(machine, "_state", state)
+        capture = DcsCapture(app_model, duration=60, timeout=60)
+        capture.start()
+        samples = capture.stop()
+        capture.restore_status()
+        assert samples.presented is presented
+
+
 def test_missing_data_says_what_was_missing(app_model):
     samples = DcsSamples(offsets=[Offset3DTuple(1, 2, 3)], frames=90)
     with pytest.raises(DcsFailure, match=r"1 offsets, 0 diamond locations in 90 pose frames") as raised:
