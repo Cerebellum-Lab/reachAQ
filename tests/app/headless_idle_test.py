@@ -75,5 +75,31 @@ def test_terminate_and_hang_up_stop_the_host_as_ctrl_c_does(monkeypatch):
     current = {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_IGN}  # nohup ignores SIGHUP
     monkeypatch.setattr(signal, "getsignal", lambda number: current[number])
     monkeypatch.setattr(signal, "signal", lambda number, handler: installed.__setitem__(number, handler))
-    headless._stop_on_terminate()
-    assert installed == {signal.SIGTERM: signal.default_int_handler}, "an ignored SIGHUP stays ignored"
+    stop = headless._stop_on_terminate()
+    assert installed == {signal.SIGTERM: stop}, "an ignored SIGHUP stays ignored"
+    # The first signal stops the host; the ones after it are ignored, so on_close runs to the end.
+    with pytest.raises(KeyboardInterrupt):
+        stop(signal.SIGTERM, None)
+    assert installed == {signal.SIGTERM: signal.SIG_IGN}
+
+
+@pytest.mark.parametrize("step", ["load_configuration", "capture_start"])
+def test_a_signal_during_startup_still_closes_the_model(host, monkeypatch, step):
+    # The spawn children would otherwise keep the cameras and /dev/nipalk.
+    def interrupted(self, *args, **kwargs):
+        self.calls.append(step)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_FakeModel, step, interrupted)
+    code, calls = host(AppModelStatus.RUNNING)
+    assert code == 0 and calls[-1] == "close" and calls.count("close") == 1
+    assert "activated" not in calls
+
+
+def test_a_refused_configuration_closes_the_model_once(host, monkeypatch):
+    def refuse(self, *args, **kwargs):
+        raise ValueError("bad file")
+
+    monkeypatch.setattr(_FakeModel, "load_configuration", refuse)
+    code, calls = host(AppModelStatus.IDLE)
+    assert code == 1 and calls == ["close"]

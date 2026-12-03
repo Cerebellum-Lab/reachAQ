@@ -55,47 +55,47 @@ def _exec_main(args, calib_dir=None):
     else:
         app_model = AppModel(preferences, config_file=config_file, calib_dir=calib_dir)
 
-    plugin = try_register_api_event_plugin()
-    app_model.rpc_service = plugin.service
-    # There is no Edit DAQ Ports here: a refused NI-DAQ plan is fixed in the
-    # file, at the field each refusal names.
-    app_model.nidaq_plan_remedy = f"fix the field it names in {config_file}"
-
-    try:
-        app_model.load_configuration(config_file, random_cameras=args.random_cameras)
-    except Exception as err:
-        logger.exception("Could not load config: %s", err)
-        app_model.on_close()
-        return 1
-    # The GUI loads a line the NI-DAQ stream cannot acquire and holds the
-    # stream until Edit DAQ Ports fixes it. There is no dialog here, so this
-    # refuses to run on it, as every load did before.
-    if app_model.nidaq_plan_error:
-        logger.error("Could not load config: NI-DAQ plan refused: %s",
-                     app_model.nidaq_plan_error)
-        app_model.on_close()
-        return 1
-
-    if args.live_inference is not None:
-        app_model.set_runtime_live_inference_override(args.live_inference)
-
-    target_status = args.start_mode
-    # Idle opens no hardware (no pellet-board connect, so no home): the host only serves the
-    # local API until a client starts acquisition (reachaq-ctl capture start).
-    # capture_start refuses IDLE as a target, which stopped an idle host before it served.
-    from reachaq.app.model.app_model_status import AppModelStatus
-    if target_status != AppModelStatus.IDLE and not app_model.capture_start(target_status=target_status):
-        logger.error("failed to start capture")
-        app_model.on_close()
-        return 1
-
-    logger.success("App is now running" if target_status != AppModelStatus.IDLE
-                   else "App is idle; the local API is serving")
-
-    app_model.on_activated()
-
+    # Every way out after this point closes the model, so the camera, pose and NI-DAQ processes
+    # stop with the host: a SIGTERM/SIGHUP (KeyboardInterrupt, _stop_on_terminate) during the
+    # configuration load or the capture start included.
     exit_rc = 1
     try:
+        plugin = try_register_api_event_plugin()
+        app_model.rpc_service = plugin.service
+        # There is no Edit DAQ Ports here: a refused NI-DAQ plan is fixed in the
+        # file, at the field each refusal names.
+        app_model.nidaq_plan_remedy = f"fix the field it names in {config_file}"
+
+        try:
+            app_model.load_configuration(config_file, random_cameras=args.random_cameras)
+        except Exception as err:
+            logger.exception("Could not load config: %s", err)
+            return 1
+        # The GUI loads a line the NI-DAQ stream cannot acquire and holds the
+        # stream until Edit DAQ Ports fixes it. There is no dialog here, so this
+        # refuses to run on it, as every load did before.
+        if app_model.nidaq_plan_error:
+            logger.error("Could not load config: NI-DAQ plan refused: %s",
+                         app_model.nidaq_plan_error)
+            return 1
+
+        if args.live_inference is not None:
+            app_model.set_runtime_live_inference_override(args.live_inference)
+
+        target_status = args.start_mode
+        # Idle opens no hardware (no pellet-board connect, so no home): the host only serves the
+        # local API until a client starts acquisition (reachaq-ctl capture start).
+        # capture_start refuses IDLE as a target, which stopped an idle host before it served.
+        from reachaq.app.model.app_model_status import AppModelStatus
+        if target_status != AppModelStatus.IDLE and not app_model.capture_start(target_status=target_status):
+            logger.error("failed to start capture")
+            return 1
+
+        logger.success("App is now running" if target_status != AppModelStatus.IDLE
+                       else "App is idle; the local API is serving")
+
+        app_model.on_activated()
+
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
@@ -103,8 +103,8 @@ def _exec_main(args, calib_dir=None):
         exit_rc = 0
     except Exception as err:
         logger.exception("Fatal error: %s", err)
-
-    app_model.on_close()
+    finally:
+        app_model.on_close()
 
     return exit_rc
 
@@ -116,11 +116,22 @@ def _stop_on_terminate():
     holding the cameras and /dev/nipalk. SIGKILL cannot be caught: never kill -9 the host."""
     import signal
 
+    installed = []
     for name in ("SIGTERM", "SIGHUP"):
         number = getattr(signal, name, None)
         # A signal the caller ignores stays ignored: `nohup` keeps the host past the session.
         if number is not None and signal.getsignal(number) is signal.SIG_DFL:
-            signal.signal(number, signal.default_int_handler)
+            installed.append(number)
+
+    def stop(signum, frame):
+        # The first one stops the host; any after it are ignored, so they cannot cut on_close short.
+        for number in installed:
+            signal.signal(number, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
+    for number in installed:
+        signal.signal(number, stop)
+    return stop
 
 
 def parse_start_mode(value: str):
