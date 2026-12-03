@@ -16,7 +16,15 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBo
 from reachaq.inference.multires_calibration.extract import MAX_CAMERAS, MIN_CAMERAS
 from reachaq.inference.multires_calibration.report import NOT_CALIBRATED, QualityReport
 from reachaq.app.model.calibration_geometry import camera_serial
-from reachaq.app.model.reference_image_check import CANT_TELL, MOVED, moved_detail
+from reachaq.app.model.camera_setup_check import (  # noqa: F401 - re-exported for the views
+    MOVED_HEADER,
+    camera_unavailable_reason,
+    cant_tell_note,
+    check_camera_setup,
+    setup_difference_details,
+    two_d_only_lines,
+    uncalibrated_off_note,
+)
 
 SCOUT = "scout"
 HANDWRITTEN = "handwritten"
@@ -25,7 +33,6 @@ REFERENCES_TOOLTIP = ("after the capture, remove the board: each camera then kee
 REFERENCE_PROMPT_TITLE = "Reference images"
 REFERENCE_PROMPT_TEXT = ("Remove the calibration board and keep hands and animals out of view. Each camera then"
                          " records 1 s at its recording settings and keeps the middle frame as its reference image.")
-MOVED_HEADER = "Moved since the calibration's reference images:"
 SCOUT_TOOLTIP = ("the stage first visits a coarse grid and every camera looks for the board; the waypoints are"
                  " chosen from what they saw, or the hand-written list when fewer than 12 suit")
 HANDWRITTEN_TOOLTIP = "the fixed list of 37 waypoints"
@@ -38,7 +45,6 @@ UNCALIBRATED_COLOR = "#c62828"
 
 SETUP_DIFFERS_TITLE = "Calibration looks needed"
 SETUP_DIFFERS_TEXT = "Camera setup differs from the active calibration; a calibration looks needed. Record anyway?"
-_SWAPPED_PREFIX = "swapped: "
 
 
 @dataclass(frozen=True)
@@ -51,17 +57,6 @@ class CalibrationRequest:
     move_list: str
     capture_references: bool
     rescout: bool = False
-
-
-def camera_unavailable_reason(camera) -> Optional[str]:
-    """Why `camera` (a VideoCaptureModel) cannot be calibrated, or None when it can."""
-    if not camera.is_enabled:
-        return "disabled"
-    config = camera.active_config
-    scheme = str(getattr(config, "scheme", "") or "").lower()
-    if scheme != "spinnaker":
-        return f"no hardware (scheme {scheme or 'none'})"
-    return None
 
 
 def _camera_text(camera) -> str:
@@ -213,40 +208,6 @@ def result_page(report: QualityReport) -> str:
     return f"{banner}<pre>{html.escape(body)}</pre>"
 
 
-def setup_difference_details(difference, reasons: Dict[str, str]) -> List[str]:
-    """The details lines of the confirmation: which cameras were added, removed or swapped."""
-    lines = []
-    if difference.added:
-        lines.append(f"Added, not in the calibration: {', '.join(difference.added)}")
-    if difference.removed:
-        lines.append(f"Removed, calibrated but no longer configured: {', '.join(difference.removed)}")
-    for name in difference.swapped:
-        reason = reasons.get(name, "")
-        reason = reason[len(_SWAPPED_PREFIX):] if reason.startswith(_SWAPPED_PREFIX) else reason
-        lines.append(f"Swapped for another camera body: {name}" + (f", {reason}" if reason else ""))
-    return lines
-
-
-def two_d_only_lines(app_model) -> List[str]:
-    """"2D only: <camera> (<reason>)", one per recording camera that will not be 3D-posed:
-    one the active calibration left 2D only or does not have (the stimCam among them), a
-    swapped one, or every camera when there is no active calibration."""
-    reasons = app_model.uncalibrated_reasons
-    return [f"2D only: {name} ({reasons[name]})" for name in app_model.recording_camera_names if name in reasons]
-
-
-def uncalibrated_off_note(difference) -> Optional[str]:
-    if not difference.uncalibrated_off:
-        return None
-    return f"Calibrated cameras not recording: {', '.join(difference.uncalibrated_off)}"
-
-
-def cant_tell_note(verdicts: Mapping) -> Optional[str]:
-    """The passive note for cameras the reference-image check could not judge; None when there are none."""
-    lines = [f"{v.camera} ({v.reason})" for v in verdicts.values() if v.status == CANT_TELL]
-    return f"Reference image check can't tell: {', '.join(lines)}" if lines else None
-
-
 def confirm_camera_setup(parent, app_model, frames: Optional[Mapping] = None) -> Tuple[bool, Optional[str]]:
     """Ask before Record when the recording's cameras differ from the active calibration's,
     or a camera looks moved against its reference image.
@@ -257,26 +218,19 @@ def confirm_camera_setup(parent, app_model, frames: Optional[Mapping] = None) ->
     it does nothing while the check is off), with its measured values in the details. Yes
     acknowledges both (acknowledge_setup_difference) for this start. Calibrated cameras
     that are only not recording, and cameras the check cannot judge, are the note, without
-    asking. Only the GUI's Record asks: headless and API starts record the mismatch
-    unacknowledged and run no reference-image check.
+    asking. The check itself is camera_setup_check.check_camera_setup; the local API's
+    record.start refuses instead of asking, unless the caller accepted the difference.
 
     Every recording camera that will be 2D only is named in the note, one
     "2D only: <camera> (<reason>)" each (two_d_only_lines), and in the details when the
     confirmation shows.
     """
-    difference = app_model.camera_setup_difference(app_model.recording_camera_names)
-    verdicts = app_model.check_reference_images(dict(frames or {}))
-    moved = [verdict for verdict in verdicts.values() if verdict.status == MOVED]
-    two_d_only = two_d_only_lines(app_model)
-    if difference.differs or moved:
-        details = setup_difference_details(difference, app_model.uncalibrated_reasons)
-        if moved:
-            details += [MOVED_HEADER, *(moved_detail(verdict) for verdict in moved)]
-        details += two_d_only
+    check = check_camera_setup(app_model, frames)
+    if check.needs_confirmation:
         rsp = QMessageBox.question(
             parent,
             SETUP_DIFFERS_TITLE,
-            "\n\n".join([SETUP_DIFFERS_TEXT, "\n".join(details)]),
+            "\n\n".join([SETUP_DIFFERS_TEXT, "\n".join(check.details)]),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         if rsp != QMessageBox.StandardButton.Yes:
@@ -284,5 +238,4 @@ def confirm_camera_setup(parent, app_model, frames: Optional[Mapping] = None) ->
             app_model.discard_reference_check()
             return False, None
         app_model.acknowledge_setup_difference()
-    notes = [*two_d_only, *(note for note in (uncalibrated_off_note(difference), cant_tell_note(verdicts)) if note)]
-    return True, " | ".join(notes) or None
+    return True, check.note

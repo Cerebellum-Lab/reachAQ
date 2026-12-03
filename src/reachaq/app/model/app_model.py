@@ -10431,6 +10431,12 @@ class AppModel(ObservableObject):
                 self.on_error("AppModelStatus change error",
                               f"Target status {target_status} not valid for source status {before_status}")
                 return False
+            # A refresh rebinds the hardware this start would open; the GUI disables Run
+            # during its own, and a local API refresh holds the same lock (operator_actions).
+            from reachaq.app.model.operator_actions import REFRESH_IN_PROGRESS, refresh_in_progress
+            if refresh_in_progress():
+                logger.error("Acquisition not started: %s", REFRESH_IN_PROGRESS)
+                return False
             if not self._acquisition.begin_start():
                 logger.warning("Acquisition already starting")
                 return False
@@ -13971,6 +13977,20 @@ class AppModel(ObservableObject):
         cmd = request.command
         rsp = None  # let caller handle it
         if cmd == ApiCommand.START_ACQUISITION:
+            # Starting acquisition connects the pellet board, which homes the stage: as for
+            # every motion command (remote_commands), the caller confirms it in data.confirm.
+            data = request.data if isinstance(request.data, dict) else {}
+            if "motion" not in (data.get("confirm") or ()):
+                return ApiCommandRequestResponse(
+                    result=ApiCommandRequestResult.FAILED,
+                    nonce=request.nonce,
+                    command=cmd,
+                    error_code=ApiCommandRequestErrorKind.COMMAND_ERROR,
+                    error_message=(
+                        "START_ACQUISITION needs confirmation: motion (data: {\"confirm\": [\"motion\"]}); "
+                        "starting acquisition connects the pellet board, which homes the stage"
+                    ),
+                )
             return self._handle_rpc_async_command(request, self.capture_start)
 
         elif cmd == ApiCommand.STOP_ACQUISITION:
@@ -13991,7 +14011,9 @@ class AppModel(ObservableObject):
             return self._handle_rpc_async_command(request, self.capture_stop)
 
         elif cmd == ApiCommand.USER_DEFINED:
-            logger.verbose("TODO")
+            # The operator commands (reachaq-ctl): remote_commands.COMMANDS by customCommand.
+            from reachaq.app.model.remote_commands import handle_remote_command
+            return handle_remote_command(self, request)
 
         elif cmd == ApiCommand.GET_CONFIGURATION:
             project_info = self._project_info

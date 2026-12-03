@@ -382,9 +382,11 @@ def location(tmp_path) -> Path:
 
 
 def _calibration_logs(caplog, calibration_id: str):
-    """What main_window logged about calibration `calibration_id`, after its "<id>: " prefix."""
+    """What main_window and the install it calls logged about calibration `calibration_id`,
+    after its "<id>: " prefix."""
     prefix = f"3D calibration {calibration_id}: "
-    messages = [r.getMessage() for r in caplog.records if r.name == main_window_module.__name__]
+    names = (main_window_module.__name__, calibration_install_module.__name__)
+    messages = [r.getMessage() for r in caplog.records if r.name in names]
     return [m[len(prefix):] for m in messages if m.startswith(prefix)]
 
 
@@ -575,7 +577,7 @@ def test_an_override_whose_install_fails_is_logged_as_failed(tmp_path, location,
     def refuse_install(new_dir, configuration_location, **kwargs):
         raise PermissionError(f"cannot install {new_dir}")
 
-    monkeypatch.setattr(main_window_module, "install_calibration", refuse_install)
+    monkeypatch.setattr(calibration_install_module, "install_calibration", refuse_install)
     with caplog.at_level(logging.DEBUG):
         _finish(window, None, produced)
 
@@ -674,7 +676,7 @@ def test_a_calibration_or_an_install_that_fails_leaves_the_due_label_shown(tmp_p
     def refuse_install(new_dir, configuration_location, **kwargs):
         raise PermissionError(f"cannot install {new_dir}")
 
-    monkeypatch.setattr(main_window_module, "install_calibration", refuse_install)
+    monkeypatch.setattr(calibration_install_module, "install_calibration", refuse_install)
     window, seen = _window(location, monkeypatch)
     _finish(window, None, _produced(tmp_path / "session", "pass"))
     assert [kind for kind, *_ in seen.events] == [ApiEventKind.calibration3dFailed]

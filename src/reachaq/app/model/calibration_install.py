@@ -19,6 +19,7 @@ stale in the new frame, and DCS writes new ones once it is redone, beside the li
 entry rather than in it (AppModel.camera_offsets_path).
 """
 
+import dataclasses
 import getpass
 from datetime import datetime
 from pathlib import Path
@@ -124,3 +125,46 @@ def install_calibration(
     target = entry_path(root, calibration_id)
     logger.success("installed the 3D calibration from %s as %s", new_dir, target)
     return target
+
+
+def install_new_calibration(
+    new_dir: Path,
+    index,
+    report,
+    configuration_location: Path,
+    *,
+    ask_override: Callable[[], bool],
+    ask_activate: Callable[[], bool],
+    by: Optional[str] = None,
+) -> Optional[Tuple[Path, object, bool]]:
+    """Install the calibration make_3d_calib produced in `new_dir`, as its `report` allows.
+
+    A pass or warn installs it, made active when ask_activate() says so; a fail installs it,
+    active, only when ask_override() confirms (decide_install). Returns (the library entry's
+    folder, the report as installed, with any override, whether it was made active), or None
+    when a failed calibration is kept out. Loading it is left to the caller. The GUI asks
+    with its dialogs; the local API answers from the caller's --activate policy.
+    """
+    by = by if by is not None else getpass.getuser()
+    install, override, activate = decide_install(report.verdict, ask_override, ask_activate)
+    if not install:
+        logger.notice("kept the previous 3D calibration: %s (%s) failed its quality checks", new_dir, index.id)
+        return None
+    record = None
+    if override:
+        record = override_record(by, datetime.now())
+        # The library keeps it as a decision about the calibration; the calibration is not edited.
+        report = dataclasses.replace(report, override=record)
+        logger.warning("3D calibration %s: override recorded (install pending): %s", index.id, record)
+    try:
+        installed = install_calibration(
+            new_dir, Path(configuration_location), now=datetime.now(),
+            by=by, override=record, activate=activate)
+    except Exception:
+        logger.error("3D calibration %s: install failed", index.id)
+        raise
+    if not activate:
+        logger.success("3D calibration %s: kept in the library, not active", index.id)
+        return installed, report, False
+    logger.success("3D calibration %s: installed", index.id)
+    return installed, report, True

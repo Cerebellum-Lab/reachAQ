@@ -72,6 +72,7 @@ anipose-check = ["aniposelib==0.8.0"]
 [project.scripts]
 reachaq = "reachaq.app.gui:main"
 reachaq-headless = "reachaq.app.headless:main"
+reachaq-ctl = "reachaq.app.ctl:main"
 reachaq-validate-session = "reachaq.session_validation.cli:main"
 reachaq-animal-metadata = "reachaq.app.model.animal_sources.cli:main"
 reachaq-diagnostics = "reachaq.app.model.diagnostic_bundle:main"

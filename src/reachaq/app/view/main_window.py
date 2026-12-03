@@ -6,11 +6,8 @@ import threading
 import time
 import math
 import traceback
-import dataclasses
-import getpass
 from datetime import datetime
 from functools import partial
-from itertools import chain
 from pathlib import Path
 from typing import List, Optional, Dict, Tuple, Callable, Union, Literal, Mapping, Sequence
 
@@ -22,18 +19,15 @@ from PySide6.QtWidgets import (QMainWindow, QStatusBar, QToolBar, QLabel, QMessa
 import qtawesome as qta
 
 from reachaq.core import EventManager, Offset3DTuple, AnimalSubject, SystemConfiguration, CameraConfiguration, \
-    calculate_std_dev_manual, ProjectInfo, get_perf_now
+    ProjectInfo, get_perf_now
 from reachaq.core.capture import CaptureProcessStatus
 from reachaq.core.logging import get_console_handler, get_verbose_logger
-from reachaq.core.multiproc import make_daemon_timer, no_op_timer
+from reachaq.core.multiproc import no_op_timer
 from reachaq.core.pose_elements import SceneElement
 from reachaq.core.event.api_event_kind import ApiEventKind
-from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
 
 from reachaq.inference import InferenceStatus, PoseResponse
 from reachaq.inference.analysis import IntersessionResponse
-from reachaq.inference.analysis.prepare_jetson_data import make_cam_offsets_dict
-from reachaq.inference.triangulation import FRAME_KEY, MOTOR_FRAME_MARKER
 from reachaq.inference.multires_calibration import library
 from reachaq.inference.multires_calibration.report import QualityReport
 from reachaq.inference.multires_calibration.store import (CalibrationIndex, CalibrationResolutionError,
@@ -52,10 +46,17 @@ from reachaq.pyside.xyz_label import XYZQLabel
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.app_model import AppModel
 from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
-from reachaq.app.model.calibration_install import decide_install, install_calibration, override_record
+from reachaq.app.model.calibration_install import install_new_calibration
 from reachaq.app.model.calibration_reminder import (
     MAKE_CALIBRATION_MENU_PATH, calibration_due, due_label_text, reminder_text)
-from reachaq.app.model.dcs_state import DcsState, stage_scale_of
+from reachaq.app.model.dcs_calibration import (DEFAULT_DCS_DURATION, DEFAULT_DCS_TIMEOUT, DCS_NOISY_DISTANCE,
+                                               DcsCapture, DcsFailure, DcsSamples, default_dcs_path,
+                                               evaluate_dcs, save_dcs)
+from reachaq.app.model.dcs_state import DcsState
+from reachaq.app.model.operator_actions import (add_refresh_listener, begin_nidaq_discovery,
+                                                end_nidaq_discovery, hardware_refresh_refusal,
+                                                refresh_hardware, refresh_in_progress,
+                                                remove_refresh_listener)
 from reachaq.app.model.helpers import get_config_location
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
@@ -91,12 +92,10 @@ def _toolbar_icon(name: str, *, color: str = _TOOLBAR_ICON_COLOR) -> QIcon:
     return QIcon(qta.icon(name, color=color))
 
 
-_calibrate_timer = make_daemon_timer
-
-DEFAULT_DIAMOND_TRIANGLE_CALIB_DURATION = 3  # duration of calibration data acquisition
-DEFAULT_DIAMOND_TRIANGLE_CALIB_TIMEOUT = 30  # maximum time before automated stop of calibration
+DEFAULT_DIAMOND_TRIANGLE_CALIB_DURATION = DEFAULT_DCS_DURATION  # duration of calibration data acquisition
+DEFAULT_DIAMOND_TRIANGLE_CALIB_TIMEOUT = DEFAULT_DCS_TIMEOUT  # maximum time before automated stop of calibration
 # if not enough data is captured after that time the calib is automatically finished/stopped (and ask for retry)
-DEFAULT_DIAMOND_TRIANGLE_NOISY_DISTANCE = 0.2  # distance over which data is considered noisy, and a retry proposed
+DEFAULT_DIAMOND_TRIANGLE_NOISY_DISTANCE = DCS_NOISY_DISTANCE  # distance over which data is considered noisy, and a retry proposed
 
 
 def _make_separator():
@@ -198,6 +197,8 @@ class MainWindow(QMainWindow):
         self._stop_capture_thread = None
         self._hardware_refresh_thread = None
         self._nidaq_discovery_thread = None
+        # A refresh the local API starts disables Run and the hardware actions here too.
+        add_refresh_listener(self._on_any_hardware_refresh)
         self._status_log_handler = None
         self._rfid_setup_dialog = None
         self._normal_geometry_restored = False
@@ -401,7 +402,7 @@ class MainWindow(QMainWindow):
             recording_status=self._app_model.session_recording_status,
             acquisition_started=self._app_model.acquisition_started,
             capture_transition=capture_transition,
-            hardware_refreshing=self._hardware_refresh_thread is not None,
+            hardware_refreshing=self._hardware_refresh_thread is not None or refresh_in_progress(),
             nidaq_discovering=self._nidaq_discovery_thread is not None,
             # It gates only Calibrate Coordinate System, which must stay offered while stale.
             has_valid_dcs=self.has_loaded_valid_dcs,
@@ -559,18 +560,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("NI-DAQ discovery is already in progress", 5000)
             return
         retry_running = self._app_model.acquisition_started
-        if (
-            retry_running
-            and self._app_model.session_recording_status
-            is not SessionRecordingStatus.READY
-        ):
-            self.statusBar().showMessage(
-                "Hardware retry is unavailable during recording or analysis",
-                5000,
-            )
-            return
-        if not retry_running and self._app_model.status != AppModelStatus.IDLE:
-            self.statusBar().showMessage("Hardware refresh is unavailable while System Mode is changing", 5000)
+        refusal = hardware_refresh_refusal(self._app_model)
+        if refusal is not None:
+            self.statusBar().showMessage(refusal, 5000)
             return
 
         self.refresh_hardware_action.setEnabled(False)
@@ -587,11 +579,7 @@ class MainWindow(QMainWindow):
 
         def refresh_worker():
             try:
-                message = (
-                    self._app_model.retry_failed_subsystems()
-                    if retry_running
-                    else self._app_model.refresh_hardware_bindings()
-                )
+                message = refresh_hardware(self._app_model)
                 is_error = False
             except Exception as exc:
                 logger.exception("Hardware refresh failed")
@@ -602,6 +590,18 @@ class MainWindow(QMainWindow):
         thread = threading.Thread(target=refresh_worker, daemon=True, name="RefreshHardware")
         self._hardware_refresh_thread = thread
         thread.start()
+
+    def _on_any_hardware_refresh(self, running: bool) -> None:
+        """A refresh started or ended, the GUI's or the local API's (on the refreshing thread)."""
+        self._any_hardware_refresh_changed(running)
+
+    @invoke_method
+    def _any_hardware_refresh_changed(self, running: bool) -> None:
+        if self._hardware_refresh_thread is None:
+            # The local API's: the GUI's own refresh sets and clears these itself.
+            self.main_content.set_hardware_refreshing(running)
+            self._status_label.setText("Refreshing hardware (local API)..." if running else "")
+        self._refresh_ui_availability()
 
     @invoke_method
     def _on_hardware_refresh_finished(self, message: str, _is_error: bool):
@@ -688,71 +688,25 @@ class MainWindow(QMainWindow):
         offsets: List[Offset3DTuple],  # diamond-triangle offsets (inference coordinate system)
         diamond_locs3d: List[Offset3DTuple],  # diamond loc3d (inference coordinate system)
         raw_diamond_3d: List[Offset3DTuple],
+        frames: int = 0,  # pose frames seen during the capture
+        points_2d: Optional[List[Dict[str, Dict[str, Tuple[float, float]]]]] = None,  # per frame, per camera
     ):
+        """Evaluate and save a finished capture (dcs_calibration), asking where to save over an
+        existing file and saying how it went."""
         self._timer_calibrate_diamond_triangle.cancel()
-        if len(offsets) < 3 or len(diamond_locs3d) < 10:
-            self._post_api_event(
-                ApiEventKind.calibrationDcsFailed,
-                dict(reason="MissingData")
-            )
-            logger.error(
-                "Coordinate-system calibration failed: insufficient data. Send the pellet so the "
-                "triangle is visible in both cameras, then retry calibration."
-            )
-            return
-        #
-        avg_pos, stdev_pos = calculate_std_dev_manual(positions)
-        assert isinstance(avg_pos, Offset3DTuple)
-        assert isinstance(stdev_pos, Offset3DTuple)
-        logger.info("motor-position: avg=%s stdev=%s", avg_pos, stdev_pos)
-        #
-        avg_offset, stdev_offset = calculate_std_dev_manual(offsets)
-        assert isinstance(avg_offset, Offset3DTuple)
-        assert isinstance(stdev_offset, Offset3DTuple)
-        logger.info("diamond-triangle-inference-offset: avg=%s stdev=%s", avg_offset, stdev_offset)
-        #
-        avg_dia_loc3, stdev_dia_loc3d = calculate_std_dev_manual(diamond_locs3d)
-        assert isinstance(avg_dia_loc3, Offset3DTuple)
-        assert isinstance(stdev_dia_loc3d, Offset3DTuple)
-        logger.info("diamond-inference-position: avg=%s stdev=%s", avg_dia_loc3, stdev_dia_loc3d)
-        #
-        avg_rawdia_loc3, stdev_rawdia_loc3d = calculate_std_dev_manual(raw_diamond_3d)
-        logger.info("raw-diamond-inference-position: avg=%s stdev=%s", avg_rawdia_loc3, stdev_rawdia_loc3d)
-        #
-        noisy = False
-        for val in chain(stdev_offset, stdev_pos, stdev_dia_loc3d, stdev_rawdia_loc3d):
-            if val >= DEFAULT_DIAMOND_TRIANGLE_NOISY_DISTANCE:
-                noisy = True
-        if noisy:
-            self._post_api_event(ApiEventKind.calibrationDcsFailed, dict(reason="NoisyData"))
-            logger.error(
-                "Coordinate-system calibration failed: captured data was too noisy; retry the "
-                "calibration with a longer, stable capture."
-            )
-            return
         app_model = self._app_model
-        # The offsets are kept with the active calibration; without one (it went while DCS
-        # ran) nothing is written: a stand-in folder would be a legacy calibration that is not there.
-        refusal = app_model.dcs_refusal()
-        if refusal is not None:
-            self._post_api_event(ApiEventKind.calibrationDcsFailed, dict(reason="NoActiveCalibration"))
-            logger.error("%s", refusal)
-            QMessageBox.warning(self, "Calibrate Coordinate System", refusal)
-            return
-        # The scale is decided here, before anything says it succeeded, and recorded below with
-        # the id of this same calibration.
-        checked_index = app_model.active_calibration_index
+        samples = DcsSamples(positions=list(positions), offsets=list(offsets),
+                             diamond_locs3d=list(diamond_locs3d), raw_diamond_3d=list(raw_diamond_3d),
+                             frames=frames, points_2d=list(points_2d or ()))
         try:
-            stage_scale = stage_scale_of(checked_index, app_model.stage_scale_settings)
-        except ValueError as error:
-            self._post_api_event(ApiEventKind.calibrationDcsFailed, dict(reason="StageScale"))
-            logger.error("Coordinate-system calibration failed: %s", error)
-            QMessageBox.warning(self, "Calibrate Coordinate System", str(error))
+            measurement = evaluate_dcs(app_model, samples, post_event=self._post_api_event)
+        except DcsFailure as failure:
+            # Too little or noisy data is only logged, as it always was; the rest are told.
+            if failure.reason in ("NoActiveCalibration", "StageScale"):
+                QMessageBox.warning(self, "Calibrate Coordinate System",
+                                    str(failure).removeprefix("Coordinate-system calibration failed: "))
             return
-        # success
-        self._post_api_event(ApiEventKind.calibrationDcsCompleted)
-        algo = app_model.behavior.algorithm
-        save_path = algo.diamond_triangle_offset_config_path.expanduser()
+        save_path = default_dcs_path(app_model)
         if save_path.exists():
             file_path: Optional[str] = None
 
@@ -782,135 +736,38 @@ class MainWindow(QMainWindow):
                                 f"Calibration is being used immediately by now.",
                                 QMessageBox.StandardButton.Ok,
                                 )
-        # The calibration this was measured in, and its folder: the offsets are written
-        # beside it and that folder is reloaded, so the DCS fits it at once. A later 3D
-        # calibration has another id, which makes this DCS stale; a legacy calibration has
-        # no id to record. There is an active folder: dcs_refusal said so above.
-        calibration_index = app_model.active_calibration_index
-        calib_dir = app_model.active_calibration_dir
-        if calibration_index is not checked_index:
-            message = "The active 3D calibration changed while the coordinate system was being saved; nothing was saved. Redo it."
-            logger.error("%s", message)
-            QMessageBox.warning(self, "Calibrate Coordinate System", message)
-            return
-        motor_frame = calibration_index is not None and calibration_index.format >= 3
-        new_cfg = DiamondTriangleOffsetConfig(
-            used_position=avg_pos,
-            measured_offset=avg_offset,
-            # once fully calibrated twice,
-            # what we get from triangulate+reorient_and_center is fully centered on diamond, which is ~0/0/0.
-            diamond_coord=Offset3DTuple(0, 0, 0),  # avg_dia_loc3,
-            # so this allows to not have to calibrate twice.
-            raw_diamond_coord=avg_rawdia_loc3,
-            version=DiamondTriangleOffsetConfig.current_config_version,
-            calibration_id=None if calibration_index is None else calibration_index.id,
-            # DCS is in true mm, the motor in commanded mm: the calibration's measured stage scale converts.
-            stage_scale=Offset3DTuple(*stage_scale),
-            # A format-3 calibration's raw 3D is in the motor frame.
-            frame=MOTOR_FRAME_MARKER if motor_frame else None,
-        )
-        logger.success("Saving new config %s to %s", new_cfg, save_path.as_posix())
-        new_cfg.to_file(save_path)
-        # also write new camera_offsets.pkl to calib dir:
-        cam_offsets = make_cam_offsets_dict()
-        cam_off = avg_rawdia_loc3
-        cam_offsets.update(
-            x_off=cam_off.x,
-            y_off=cam_off.y,
-            z_off=cam_off.z,
-        )
-        if motor_frame:
-            cam_offsets[FRAME_KEY] = MOTOR_FRAME_MARKER
-        # Beside a library entry, never inside it: an entry is not written to once in place.
-        # Each run is a new file there; the newest is the one live and offline 3D read.
-        cam_offsets_path = app_model.write_camera_offsets(calib_dir, cam_offsets)
-        logger.info("Wrote new camera-offsets %s to file %s", cam_offsets, cam_offsets_path)
-        #
-        app_model = self._app_model
         try:
-            app_model.reload_calib(calib_dir)
-        except Exception as err:
-            # As after an install: reload_calib has turned live 3D off, and the saved
-            # coordinate system is loaded with the calibration on the next start.
+            saved = save_dcs(app_model, measurement, save_path)
+        except DcsFailure as failure:
+            QMessageBox.warning(self, "Calibrate Coordinate System", str(failure))
+            return
+        if saved.load_error is not None:
             # Raised from this slot it reached only sys.excepthook.
-            logger.exception("coordinate system saved, but calibration %s could not be loaded", calib_dir)
-            reason = str(err) or type(err).__name__
             self._show_msg_box(
                 "3D calibration not loaded",
-                f"Coordinate system saved, but the 3D calibration could not be loaded: {reason}. "
+                f"Coordinate system saved, but the 3D calibration could not be loaded: {saved.load_error}. "
                 "Restart the app.",
                 QMessageBox.Icon.Warning)
-            return
-        algo = app_model.behavior.algorithm
-        algo.diamond_triangle_config = new_cfg
-        # Measured against the active calibration, so a stale DCS is valid again and its
-        # consumers get it back, before the animal's position is converted below.
-        app_model.refresh_dcs_state()
-        animal = app_model.selected_animal
-        # to ensure animal will get its x/y/z in DCS
-        app_model.selected_animal = None
-        app_model.selected_animal = animal
 
     def _make_diamond_triangle_calib_run(self, calib_duration: float = DEFAULT_DIAMOND_TRIANGLE_CALIB_DURATION):
-        logger.notice("Starting diamond-triangle calibration .. duration=%.1f second(s)", calib_duration)
-
         app_model = self._app_model
-        prev_status, app_model.status = app_model.status, AppModelStatus.CALIBRATION_DCS
-
-        algo = app_model.behavior.algorithm
         action = self.calib_diamond_triangle_action
-
-        diamond_locs3d = []
-        raw_diamond_3d = []
-
-        def record_offsets(pose_response: PoseResponse):
-            nonlocal start_perf_c, offsets, positions, recording
-            if not recording:
-                return
-            if len(offsets) > 2:
-                self._timer_calibrate_diamond_triangle.cancel()
-            new_offset = pose_response.get_parts_3d_offset(SceneElement.Diamond, SceneElement.Triangle)
-            if new_offset is not None:
-                offsets.append(new_offset)
-                positions.append(app_model.hardware.last_position)
-            dia_loc3d = pose_response.locations_3d.get(SceneElement.Diamond)
-            raw_dia_3d = pose_response.raw_loc_3d.get(SceneElement.Diamond)
-            if dia_loc3d is not None:
-                diamond_locs3d.append(dia_loc3d)
-            if raw_dia_3d is not None:
-                raw_diamond_3d.append(raw_dia_3d)
-            if time.perf_counter() - start_perf_c > calib_duration:
-                # required, to execute the function in the UI/main thread:
-                # reminder this record_offsets is executed by some thread handler/worker in some callback
-                InvokeMethod(self.on_calibrate_diamond_triangle, False)
-                recording = False
-
-        recording = True
-        offsets = []
-        positions = []
+        # required, to execute the function in the UI/main thread: the capture ends on an
+        # inference callback or its timeout timer.
+        capture = DcsCapture(
+            app_model, duration=calib_duration, timeout=DEFAULT_DIAMOND_TRIANGLE_CALIB_TIMEOUT,
+            on_done=lambda: InvokeMethod(self.on_calibrate_diamond_triangle, False))
+        # Cancelled by the handler and when the window closes, as the timer it replaces was.
+        self._timer_calibrate_diamond_triangle = capture
         action.setChecked(True)
         action.setIcon(_toolbar_icon("fa5s.crosshairs", color=_TOOLBAR_ICON_WARNING_COLOR))
-        before_pellet_delivery_enabled = algo.pellet_delivery_enabled
-        algo.pellet_delivery_enabled = False
-        start_perf_c = time.perf_counter()
-        app_model.inference.pose_response_ready += record_offsets
+        capture.start()
         self._status_label.setText("Capturing data ..")
-        timer = self._timer_calibrate_diamond_triangle = _calibrate_timer(
-            DEFAULT_DIAMOND_TRIANGLE_CALIB_TIMEOUT,
-            lambda: InvokeMethod(self.on_calibrate_diamond_triangle, False)
-        )
-        timer.start()
-        # for i in range(15):
-        #     offsets.append(Offset3DTuple(1 + 0.001 * i, 2 + 0.01 * i, 3 + 0.001 * i ** 2))
-        #     positions.append(Offset3DTuple(1 + 0.001 * i, 2 + 0.01 * i, 3 + 0.1001 * i ** 2))
         #
         yield
         #
         self._status_label.setText("")
-        logger.notice("finished diamond-triangle calibration")
-        self._timer_calibrate_diamond_triangle.cancel()
-        app_model.inference.pose_response_ready -= record_offsets
-        algo.pellet_delivery_enabled = before_pellet_delivery_enabled
+        samples = capture.stop()
         action.setIcon(_toolbar_icon("fa5s.crosshairs"))
         action.setChecked(False)
         #
@@ -918,13 +775,15 @@ class MainWindow(QMainWindow):
         #
         try:
             self._handle_diamond_triangle_calib_run(
-                positions=positions,
-                offsets=offsets,
-                diamond_locs3d=diamond_locs3d,
-                raw_diamond_3d=raw_diamond_3d,
+                positions=samples.positions,
+                offsets=samples.offsets,
+                diamond_locs3d=samples.diamond_locs3d,
+                raw_diamond_3d=samples.raw_diamond_3d,
+                frames=samples.frames,
+                points_2d=samples.points_2d,
             )
         finally:
-            app_model.status = prev_status
+            capture.restore_status()
 
     def on_activated(self, *, target_status: AppModelStatus = AppModelStatus.IDLE):
         logger.success("main window activated")
@@ -1123,29 +982,10 @@ class MainWindow(QMainWindow):
         whether it was made active), or None when a failed calibration is kept out. Loading it
         is left to the caller.
         """
-        install, override, activate = decide_install(
-            report.verdict, lambda: self._ask_install_failed_3d_calib(report),
-            lambda: self._ask_activate_3d_calib(report))
-        if not install:
-            logger.notice("kept the previous 3D calibration: %s (%s) failed its quality checks", new_dir, index.id)
-            return None
-        if override:
-            record = override_record(getpass.getuser(), datetime.now())
-            # The library keeps it as a decision about the calibration; the calibration is not edited.
-            report = dataclasses.replace(report, override=record)
-            logger.warning("3D calibration %s: override recorded (install pending): %s", index.id, record)
-        try:
-            installed = install_calibration(
-                new_dir, Path(self._preferences.configuration_location), now=datetime.now(),
-                by=getpass.getuser(), override=record if override else None, activate=activate)
-        except Exception:
-            logger.error("3D calibration %s: install failed", index.id)
-            raise
-        if not activate:
-            logger.success("3D calibration %s: kept in the library, not active", index.id)
-            return installed, report, False
-        logger.success("3D calibration %s: installed", index.id)
-        return installed, report, True
+        return install_new_calibration(
+            new_dir, index, report, Path(self._preferences.configuration_location),
+            ask_override=lambda: self._ask_install_failed_3d_calib(report),
+            ask_activate=lambda: self._ask_activate_3d_calib(report))
 
     def _ask_activate_3d_calib(self, report: QualityReport) -> bool:
         """Whether to make a calibration whose report passed or warned the active one.
@@ -1442,6 +1282,7 @@ class MainWindow(QMainWindow):
         self._start_capture_stop_on_gui_thread()
         stop_thread = self._stop_capture_thread
         self._timer_calibrate_diamond_triangle.cancel()
+        remove_refresh_listener(self._on_any_hardware_refresh)
         if stop_thread is not None:
             logger.debug("joining stop capture thread")
             stop_thread.join()
@@ -1520,6 +1361,12 @@ class MainWindow(QMainWindow):
         if self._nidaq_discovery_thread is not None and self._nidaq_discovery_thread.is_alive():
             self.statusBar().showMessage("NI-DAQ discovery is already in progress", 5000)
             return
+        # Taken here, on the GUI thread, so a local API refresh cannot start between this check
+        # and the discovery; the discovery thread gives it back.
+        refusal = begin_nidaq_discovery()
+        if refusal is not None:
+            self.statusBar().showMessage(refusal, 5000)
+            return
 
         self.edit_daq_ports_action.setEnabled(False)
         self.refresh_hardware_action.setEnabled(False)
@@ -1533,6 +1380,8 @@ class MainWindow(QMainWindow):
                 logger.exception("NI-DAQ discovery failed")
                 devices = tuple()
                 discovery_error = str(exc) or exc.__class__.__name__
+            finally:
+                end_nidaq_discovery()
             self.nidaq_discovery_finished.emit(devices, discovery_error)
 
         thread = threading.Thread(target=discover_worker, daemon=True, name="DiscoverNidaq")
