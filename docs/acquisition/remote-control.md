@@ -127,8 +127,10 @@ and a long job (capture, refresh, `calib dcs`, `calib make3d`) waits until it en
 
 `calib dcs` does what Tools â†’ Calibrate Coordinate System does:
 
-1. Captures the diamond-to-triangle offset from live pose for `--duration` seconds (3 by
-   default, at most 60). The 30 s timeout ends it early when too few offsets come.
+1. Captures the diamond-to-triangle offset for `--duration` seconds (3 by default, at most
+   60). The 30 s timeout ends it early when too few offsets come. With a format-3 calibration
+   the markers are measured in the camera frames, not by the pose model (see "How DCS finds
+   the markers" below); older calibrations use live pose.
 2. Checks the capture (see "The DCS checks" below). A refusal names the check that failed,
    and the JSON's `data.stats` gives the capture's numbers. A result has them too.
 3. Saves the configuration beside the active 3D calibration.
@@ -137,7 +139,7 @@ and a long job (capture, refresh, `calib dcs`, `calib make3d`) waits until it en
 It needs:
 
 - acquisition running;
-- live inference on (DCS measures from live pose; start the host with `--live-inference` if the configuration has it off);
+- live inference on, for the live-pose path only (a legacy or format-2 calibration; start the host with `--live-inference` if the configuration has it off). With a format-3 calibration the markers are measured in the camera frames and live inference is not needed;
 - live 3D on;
 - an active 3D calibration;
 - a valid DCS configuration loaded (a stale one is fine; this is how one is redone);
@@ -150,9 +152,68 @@ is a refusal.
 DCS itself moves nothing. The code is `src/reachaq/app/model/dcs_calibration.py`, which the
 GUI calls too.
 
+#### How DCS finds the markers
+
+On 2026-12-02 the live pose model put the Diamond and Triangle in empty background on
+christielab10's views, 30-50 px from the markers. The markers are bright retro-reflective
+shapes, so with a format-3 calibration DCS measures them directly in each live camera's
+frames (`src/reachaq/inference/marker_locator.py`, `marker_triangulation.py`):
+
+1. Each frame's bright blobs are cut at half their own peak above the local background, so
+   the LED ring dimming or the rig opening does not move them. Each gets a sub-pixel centroid
+   and the marker shapes it could be (diamond, triangle, star).
+2. For each marker, the candidates of every live camera are triangulated together and
+   reprojected. A combination passes when it reprojects within 3 px (1 px for two cameras).
+   Of those, the brightest is the marker: the markers are the brightest objects in view.
+   A combination must also have the marker's physical size (blob area at its depth): Diamond
+   8-16 mm², Triangle 2.5-6.5 mm² (measured 11.2-12.6 and 3.8-5.4 on christielab10). The
+   presented pellet, about 9-10 mm², is not the Triangle's size, and a round object is not
+   the Diamond's shape: a square fits a 4-gon and a triangle a 3-gon at about 1.0 of its area,
+   a disc at 1.23 and 1.53 or more.
+3. Every live camera must agree. With one view unusable the marker is absent for that frame,
+   because two views alone can agree on the wrong blobs.
+
+On christielab10 (calibration 64ad82d7) both markers are found in all three cameras at
+0.45/0.77 px residual and 2-8 µm frame to frame; dimming the frames to a third moves them by
+less than 0.05 mm. At four times the live exposure the triangle saturates and blooms into
+the pellet arm in two views, and it is reported missing (so DCS refuses with `LowDetection`)
+rather than measured wrong; the diamond shifts by 0.08 mm. Run DCS at the live exposure.
+
+The pose model plays no part in this DCS. The live 3D drift monitor still uses it, so until
+the live model finds the markers, its diamond-to-triangle offsets will not match this DCS.
+
+**Keep the drift actions off until the live model is retrained on the rig's markers.** The
+drift monitor moves the stage only through home-on-excessive-drift, and both drift actions
+have their own switch in the system configuration's behavior section:
+
+| Key | Default | Set it to | What it does when on |
+|---|---|---|---|
+| `homeOnExcessiveDriftDistance.enabled` (Preferences toggle) | false | false | homes the stage when the measured drift passes `excessiveDistanceThreshold` |
+| `pelletDelivery.autoCorrectMotorsDrift` | false | false | live motor drift correction (no GUI toggle; disabled in code) |
+
+With both off and live 3D on, an untrained model only adds log noise. While the stage is at
+the delivery position, `motor drift` errors are logged every 2 s, and so are diamond-coordinate
+errors. Nothing moves.
+
+#### Rollout on christielab10 (2026-12-02)
+
+Do these in order, so that nothing runs on a bad drift signal:
+
+1. Deploy v4.2.0 with `live3d: false`.
+2. Merge feat/remote-ctl, then feat/dcs-marker-locator. Release and deploy.
+3. Check that the drift actions are off: both keys above are `false` in
+   `~/reachAQ/system_configuration.yaml`.
+4. Switch live 3D on.
+5. Run Calibrate Coordinate System with the marker locator, only on Ben's direct go for stage
+   motion. Connecting homes the stage.
+6. Record.
+
+Switch the drift actions back on only once a model retrained on the v18 views tracks the
+Diamond and the Triangle in every camera.
+
 #### The DCS checks
 
-Keypoint jitter is steady and unbiased. On christielab10 (2026-12-02, 1501 frames with the
+With live pose, keypoint jitter is steady and unbiased. On christielab10 (2026-12-02, 1501 frames with the
 stage still) it was 1-3.6 px in the 256 px model input, or 0.2-0.7 mm per frame in 3D, with
 no outliers, while the mean was good to about 0.03 mm.
 
@@ -163,7 +224,10 @@ per-frame spread is not the test: the gate before 2026-12-02, every per-frame st
 
 | Reason | Refused when |
 |---|---|
+| `CameraUnavailable` | the markers cannot be measured: fewer than two enabled, calibrated cameras, or a live camera handed over no frames (the reason names it) |
+| `CaptureFailed` | measuring the markers failed during the capture (the reason says how; the app log has the traceback) |
 | `MissingData` | fewer than 3 offsets or 10 diamond locations |
+| `NotPresented` | the pellet machine was not presenting (after Send) when the capture started or ended. Deliveries go through Send, so DCS is measured in that state. The board reports the commanded position, not a measured one, so it cannot show where the stage really is: on christielab10 (2026-12-02) z sat more than 7 mm apart after different homes while reporting the same position |
 | `LowDetection` | the markers were seen in less than half of the capture's pose frames |
 | `ViewDisagreement` | the cameras do not agree on where the Diamond or the Triangle is: the median per-frame reprojection residual is above 2 px, more than half the frames are above 5 px, or a marker is in fewer than 2 cameras |
 | `StageMoved` | the reported stage position spread more than 0.05 mm |
@@ -184,6 +248,10 @@ like this:
    the views and both markers.
 3. The capture passes when the median frame residual is at most 2 px. A frame above 5 px does
    not count as a detection, and more than half such frames is a refusal.
+
+DLT spreads one camera's error over all three, so the residual is about a third of it: the
+2 px limit refuses a single-camera error from about 6.5 px. With two cameras, an error along
+the epipolar line does not show at all; a third camera catches it.
 
 The limits were agreed with the marker-locator work. `data.stats.viewAgreement.frames` gives
 the median, p95, max and the share above 5 px. `viewAgreement.markers` gives, for diagnosis,

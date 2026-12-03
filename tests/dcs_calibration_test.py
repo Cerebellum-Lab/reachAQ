@@ -4,9 +4,15 @@ The GUI's own path through it is covered by dcs_staleness_test (MainWindow's han
 these cover the capture, the checks and run_dcs, the local API's whole job.
 """
 
+import dataclasses
+import threading
+import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import cv2
+import numpy as np
 import pytest
 import yaml
 
@@ -19,10 +25,15 @@ from reachaq.app.model.dcs_calibration import (
     DcsCapture,
     DcsFailure,
     DcsSamples,
+    MarkerSource,
     dcs_run_refusal,
     evaluate_dcs,
     run_dcs,
 )
+from reachaq.inference.analysis.offline_3d import load_anipose_toml
+from reachaq.inference.marker_locator import DIAMOND, TRIANGLE
+from reachaq.inference.marker_triangulation import locate_markers
+from reachaq.inference.triangulation import LiveCamera
 from reachaq.app.model.dcs_state import DcsState
 from dcs_staleness_test import dcs_path, stale  # noqa: F401 - fixtures
 
@@ -448,10 +459,42 @@ def test_the_limits_agreed_with_the_marker_locator():
 
 
 def test_a_run_is_refused_without_live_inference(app_model, stale, monkeypatch):
+    """The live-pose path (no marker source): without live inference it can only time out."""
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: None)
     monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
     monkeypatch.setattr(type(app_model), "acquisition_started", property(lambda self: True))
     monkeypatch.setattr(type(app_model.inference), "is_enabled", property(lambda self: False))
     assert "needs live inference on" in dcs_run_refusal(app_model)
+
+
+def test_a_marker_source_run_is_not_refused_without_live_inference(app_model, stale, monkeypatch):
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    monkeypatch.setattr(type(app_model), "acquisition_started", property(lambda self: True))
+    monkeypatch.setattr(type(app_model.inference), "is_enabled", property(lambda self: False))
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: _marker_source(_real_frames()))
+    assert dcs_run_refusal(app_model) is None
+
+
+def test_a_capture_not_presented_by_a_send_is_refused(app_model):
+    samples = _good_samples()
+    samples.presented = False
+    with pytest.raises(DcsFailure) as raised:
+        evaluate_dcs(app_model, samples, post_event=lambda *a: None)
+    assert raised.value.reason == "NotPresented"
+
+
+def test_the_capture_records_whether_the_pellet_was_presented(app_model, monkeypatch):
+    from reachaq.behavior.pellet import PelletState
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: None)
+    machine = app_model.behavior.system_machine.pellet
+    for state, presented in ((PelletState.monitoring, True), (PelletState.home, False)):
+        monkeypatch.setattr(machine, "_state", state)
+        capture = DcsCapture(app_model, duration=60, timeout=60)
+        capture.start()
+        samples = capture.stop()
+        capture.restore_status()
+        assert samples.presented is presented
 
 
 def test_missing_data_says_what_was_missing(app_model):
@@ -460,3 +503,151 @@ def test_missing_data_says_what_was_missing(app_model):
         evaluate_dcs(app_model, samples, post_event=lambda *a: None)
     assert raised.value.reason == "MissingData"
     assert raised.value.stats["counts"]["offsets"] == 1 and raised.value.stats["frames"] == 90
+
+
+# --- the markers measured in the camera frames (format-3 calibrations) -------------------
+
+_MARKER_DATA = Path(__file__).parent / "inference" / "data" / "markers_christielab10_20261202"
+
+
+def _marker_source(frames_by_name, *, transform=np.diag([1.0, -1.0, -1.0]), offsets=(1.0, 2.0, 3.0)):
+    """A MarkerSource over christielab10's live calibration, each camera serving `frames_by_name`."""
+    _, toml_cameras = load_anipose_toml(_MARKER_DATA / "calibration_live.toml")
+    cameras = tuple(LiveCamera(c.name, c.matrix, c.distortions, c.projection) for c in toml_cameras)
+    frame_sources = tuple(SimpleNamespace(name=c.name, latest_frame=lambda name=c.name: frames_by_name.get(name))
+                          for c in cameras)
+    return MarkerSource(frame_sources, cameras, transform, np.asarray(offsets, float))
+
+
+def _real_frames():
+    return {name: cv2.imread(str(_MARKER_DATA / f"{name}_175us_000.png"), cv2.IMREAD_GRAYSCALE)
+            for name in ("left", "right", "camera4")}
+
+
+def _capture_markers(app_model, monkeypatch, source, *, duration=0.3):
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: source)
+    done = threading.Event()
+    capture = DcsCapture(app_model, duration=duration, timeout=60, on_done=done.set)
+    capture.start()
+    try:
+        assert done.wait(10), "the marker capture never finished"
+    finally:
+        samples = capture.stop()
+        capture.restore_status()
+    return samples
+
+
+def test_the_markers_are_measured_in_the_frames_as_live_3d_would_give_them(app_model, monkeypatch):
+    transform, offsets = np.diag([1.0, -1.0, -1.0]), np.array([1.0, 2.0, 3.0])
+    frames = _real_frames()
+    samples = _capture_markers(app_model, monkeypatch, _marker_source(frames, transform=transform, offsets=offsets))
+    fixes = locate_markers(frames, _marker_source(frames).cameras)
+    diamond, triangle = fixes[DIAMOND].point, fixes[TRIANGLE].point
+    # One frame set: the fake cameras hand over the same frames every time.
+    assert samples.source == dcs_calibration.SOURCE_MARKERS and samples.frames == 1
+    assert np.allclose(samples.raw_diamond_3d[0], diamond)
+    assert np.allclose(samples.diamond_locs3d[0], (diamond - offsets) @ transform)
+    assert np.allclose(samples.offsets[0], (triangle - diamond) @ transform)
+    assert samples.positions == [app_model.hardware.last_position]
+    # One source for the gate: the pixels, from which it computes the same residual the locator had.
+    assert samples.reprojection_px == []
+    residual = dcs_calibration.frame_reprojection(samples.points_2d[0], _marker_source(frames).cameras)
+    assert residual == pytest.approx(max(fixes[DIAMOND].residual_px, fixes[TRIANGLE].residual_px), abs=1e-3)
+    assert residual < 1.0
+    assert samples.points_2d == [{
+        name: {marker: pytest.approx(fixes[marker].pixels[fixes[marker].views.index(name)])
+               for marker in (DIAMOND, TRIANGLE)}
+        for name in ("left", "right", "camera4")}]
+
+
+def test_each_new_frame_set_is_measured_once(app_model, monkeypatch):
+    frames = _real_frames()
+    source = _marker_source(frames)
+    swaps = iter(range(2))
+
+    def fresh_left():  # a new frame object for the first two polls, then the same one
+        try:
+            next(swaps)
+            frames["left"] = frames["left"].copy()
+        except StopIteration:
+            pass
+        return frames["left"]
+
+    source.frame_sources[0].latest_frame = fresh_left
+    samples = _capture_markers(app_model, monkeypatch, source)
+    assert samples.frames == 2 and len(samples.offsets) == 2
+
+
+def test_a_disabled_camera_is_left_out_of_the_marker_source():
+    source = _marker_source({})
+    model = SimpleNamespace(
+        _pose_algorithm=SimpleNamespace(live_cameras=source.cameras, frame_transform=np.eye(3), cam_offsets=None),
+        cameras=[SimpleNamespace(name=c.name, is_enabled=c.name != "camera4") for c in source.cameras])
+    chosen = dcs_calibration.dcs_marker_source(model)
+    assert [c.name for c in chosen.cameras] == ["left", "right"] and chosen.problem is None
+    model.cameras[1].is_enabled = False
+    chosen = dcs_calibration.dcs_marker_source(model)
+    assert [c.name for c in chosen.cameras] == ["left"]
+    assert "two enabled, calibrated cameras" in chosen.problem and "camera4" in chosen.problem
+
+
+def test_too_few_enabled_cameras_end_the_capture_with_the_reason(app_model, monkeypatch):
+    source = dataclasses.replace(_marker_source(_real_frames()), problem="the markers need two enabled cameras")
+    samples = _capture_markers(app_model, monkeypatch, source, duration=60)
+    assert samples.failure == ("CameraUnavailable", "the markers need two enabled cameras")
+    with pytest.raises(DcsFailure) as raised:
+        evaluate_dcs(app_model, samples, post_event=lambda *a: None)
+    assert raised.value.reason == "CameraUnavailable"
+
+
+def test_a_camera_that_never_hands_over_a_frame_is_named(app_model, monkeypatch):
+    frames = _real_frames()
+    frames["camera4"] = None
+    samples = _capture_markers(app_model, monkeypatch, _marker_source(frames))
+    assert samples.failure[0] == "CameraUnavailable" and "camera4" in samples.failure[1]
+
+
+def test_a_failure_while_measuring_ends_the_capture(app_model, monkeypatch):
+    source = _marker_source(_real_frames())
+
+    def broken():
+        raise RuntimeError("camera gone")
+
+    source.frame_sources[0].latest_frame = broken
+    samples = _capture_markers(app_model, monkeypatch, source, duration=60)
+    assert samples.failure[0] == "CaptureFailed" and "camera gone" in samples.failure[1]
+
+
+def test_a_camera_without_a_frame_measures_nothing(app_model, monkeypatch):
+    frames = _real_frames()
+    frames["camera4"] = None
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: _marker_source(frames))
+    capture = DcsCapture(app_model, duration=60, timeout=60)
+    capture.start()
+    try:
+        time.sleep(0.2)
+    finally:
+        samples = capture.stop()
+        capture.restore_status()
+    assert samples.source == dcs_calibration.SOURCE_MARKERS and samples.frames == 0
+
+
+def test_without_per_camera_live_3d_the_capture_reads_live_pose(app_model, monkeypatch):
+    monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
+    monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: None)
+    capture = DcsCapture(app_model, duration=60, timeout=60)
+    capture.start()
+    try:
+        capture._record(_pose())
+    finally:
+        samples = capture.stop()
+        capture.restore_status()
+    assert samples.source == dcs_calibration.SOURCE_POSE and len(samples.offsets) == 1
+
+
+def test_a_legacy_calibration_has_no_marker_source_and_reads_live_pose(app_model):
+    """The fixture's calibration is a legacy left/right pair: no per-camera projections."""
+    assert dcs_calibration.live_dcs_cameras(app_model) == ()
+    assert dcs_calibration.dcs_marker_source(app_model) is None

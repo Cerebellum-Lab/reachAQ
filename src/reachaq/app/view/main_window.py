@@ -681,23 +681,12 @@ class MainWindow(QMainWindow):
         self._refresh_prev_next_phases()
         self.main_content.training_plan_changed.emit(plan)
 
-    def _handle_diamond_triangle_calib_run(
-        self,
-        *,
-        positions: List[Offset3DTuple],  # motor coordinate system positions
-        offsets: List[Offset3DTuple],  # diamond-triangle offsets (inference coordinate system)
-        diamond_locs3d: List[Offset3DTuple],  # diamond loc3d (inference coordinate system)
-        raw_diamond_3d: List[Offset3DTuple],
-        frames: int = 0,  # pose frames seen during the capture
-        points_2d: Optional[List[Dict[str, Dict[str, Tuple[float, float]]]]] = None,  # per frame, per camera
-    ):
+    def _handle_diamond_triangle_calib_run(self, samples: DcsSamples):
         """Evaluate and save a finished capture (dcs_calibration), asking where to save over an
-        existing file and saying how it went."""
+        existing file and saying how it went. `samples` is the capture's own, unchanged: every
+        field evaluate_dcs judges (presented, source, the 2D points) must reach it."""
         self._timer_calibrate_diamond_triangle.cancel()
         app_model = self._app_model
-        samples = DcsSamples(positions=list(positions), offsets=list(offsets),
-                             diamond_locs3d=list(diamond_locs3d), raw_diamond_3d=list(raw_diamond_3d),
-                             frames=frames, points_2d=list(points_2d or ()))
         try:
             measurement = evaluate_dcs(app_model, samples, post_event=self._post_api_event)
         except DcsFailure as failure:
@@ -774,14 +763,7 @@ class MainWindow(QMainWindow):
         self._diamond_triangle_calib_run = None  # MUST be before
         #
         try:
-            self._handle_diamond_triangle_calib_run(
-                positions=samples.positions,
-                offsets=samples.offsets,
-                diamond_locs3d=samples.diamond_locs3d,
-                raw_diamond_3d=samples.raw_diamond_3d,
-                frames=samples.frames,
-                points_2d=samples.points_2d,
-            )
+            self._handle_diamond_triangle_calib_run(samples)
         finally:
             capture.restore_status()
 
