@@ -68,9 +68,13 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    then runs on 2D pose. With live 3D off, the stale DCS does not block Record, except for an
    ordered protocol, but the drift monitor and DCS moves stay unavailable.
 
-   The redo waits for a retrained or replacement pose model that Ben has approved, and is then done
-   as a step of its own: switch live 3D on and run Tools → Calibrate Coordinate
-   System. The current `diamond_triangle_offset.yaml` (written by v4.1.0 on 2026-12-02) records
+   Since feature-dev 9f3879aa the redo no longer needs the pose model: DCS measures the markers
+   in the camera frames with a classical locator, gated on view agreement, marker size and
+   shape (`docs/acquisition/remote-control.md`, "How DCS finds the markers", which also gives
+   the rollout order: drift actions off, live 3D on, a Send, then the DCS). It is done as a step
+   of its own, after the z homing fault found on 2026-12-02 (z lands at a different height after
+   each home) is fixed: switch live 3D on, Send, and run Tools → Calibrate Coordinate System or
+   `reachaq-ctl calib dcs`. The current `diamond_triangle_offset.yaml` (written by v4.1.0 on 2026-12-02) records
    calibration id 64ad82d7 but no frame, and its raw 3D is in v4.1.0's left-right frame, so under
    64ad82d7 it is out of date ("measured by an earlier version, in a different 3D frame"); while
    live 3D is on, Record stays blocked until the redo. With the stage-scale correction deployed, add
@@ -84,10 +88,9 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
      connected (and every hardware refresh) homes the stage to (0, 0, 0), and getting it back to
      the park position needs move_x/y/z (set_x/y/z only store the send position). Both are stage
      motion: ask Ben before starting the app for the redo and before the move.
-   - **Noise gate:** with the markers installed, the live per-frame spread of the diamond-triangle
-     offset is about 0.5 mm per axis, above the stock 0.2 mm limit, so every redo fails "too
-     noisy" until the gate tests the standard error of the mean instead (Ben's decision,
-     feat/remote-ctl) or Ben allows a one-run override.
+   - **Gate:** since feature-dev cc270168 DCS judges the saved averages by their standard error
+     and refuses on view disagreement, a moved stage, drift, or a capture not presented by a
+     Send (NotPresented); the old 0.2 mm per-frame limit is gone.
 6. If a stimulation camera with a serial is attached to slot 3 later, its key changes from `slot3`
    to the serial: the app then warns that the order changed; confirm it again in Preferences.
 
