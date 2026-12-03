@@ -220,7 +220,7 @@ per-frame spread is not the test: the gate before 2026-12-02, every per-frame st
 | Reason | Refused when |
 |---|---|
 | `MissingData` | fewer than 3 offsets or 10 diamond locations |
-| `NotPresented` | the pellet machine was not presenting (after Send) when the capture started or ended. On christielab10 the Triangle sat 7.4 mm higher in z after Load + Send than after a Move to the same reported position, and the board reports the commanded position, not a measured one, so only Send puts the stage where deliveries happen |
+| `NotPresented` | the pellet machine was not presenting (after Send) when the capture started or ended. Deliveries go through Send, so DCS is measured in that state. The board reports the commanded position, not a measured one, so it cannot show where the stage really is: on christielab10 (2026-12-02) z sat more than 7 mm apart after different homes while reporting the same position |
 | `LowDetection` | the markers were seen in less than half of the capture's pose frames |
 | `ViewDisagreement` | the cameras do not agree on where the Diamond or the Triangle is: the median per-frame reprojection residual is above 2 px, more than half the frames are above 5 px, or a marker is in fewer than 2 cameras |
 | `StageMoved` | the reported stage position spread more than 0.05 mm |

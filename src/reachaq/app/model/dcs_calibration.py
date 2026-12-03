@@ -177,10 +177,11 @@ def dcs_run_refusal(app_model) -> Optional[str]:
 
 def pellet_presented(app_model) -> bool:
     """Whether the stage is where a Send put it: the pellet machine is monitoring (the pellet
-    at the delivery position, after Send). On christielab10 (2026-12-02) the Triangle sat 7.4 mm
-    higher in z after Load + Send than after a Move to the same reported position. The board
-    reports the commanded position, not a measured one, so the report cannot tell the two
-    apart. Deliveries go through Send, so the coordinate system is measured there too."""
+    at the delivery position, after Send). Deliveries go through Send, so the coordinate system
+    is measured in that same state. The board reports the commanded position, not a measured
+    one: on christielab10 (2026-12-02) the stage sat at z heights more than 7 mm apart after
+    different homes while reporting the same position, so the reported position cannot show
+    that the stage is where a delivery would put it."""
     from reachaq.behavior.pellet import PelletState
 
     machine = getattr(getattr(getattr(app_model, "behavior", None), "system_machine", None), "pellet", None)
@@ -642,8 +643,8 @@ def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEve
     if samples.presented is False:
         fail("NotPresented",
              "Coordinate-system calibration failed: the pellet was not presented by a Send for the "
-             "whole capture. Run Send (pellet send) first and keep the stage there: a stage moved "
-             "to the same reported position by other means can sit millimetres elsewhere.")
+             "whole capture. Run Send (pellet send) first and keep the stage there, so the "
+             "coordinate system is measured where deliveries put the stage.")
     stats = dcs_statistics(samples, live_dcs_cameras(app_model) if cameras is None else cameras)
     logger.info("coordinate-system capture: %s", stats)
     # Unrounded: the report's figures are rounded for reading.
