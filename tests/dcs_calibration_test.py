@@ -574,12 +574,7 @@ def test_without_per_camera_live_3d_the_capture_reads_live_pose(app_model, monke
     assert samples.source == dcs_calibration.SOURCE_POSE and len(samples.offsets) == 1
 
 
-def test_the_marker_source_is_the_installed_live_3d(app_model):
-    """No per-camera live 3D (a legacy or format-2 calibration): None, and the pose path."""
-    algorithm = app_model.inference.pose_algorithm
-    source = dcs_calibration.dcs_marker_source(app_model)
-    if not algorithm.live_cameras:
-        assert source is None
-    else:
-        assert [c.name for c in source.cameras] == [c.name for c in algorithm.live_cameras
-                                                    if c.name in {cam.name for cam in app_model.cameras}]
+def test_a_legacy_calibration_has_no_marker_source_and_reads_live_pose(app_model):
+    """The fixture's calibration is a legacy left/right pair: no per-camera projections."""
+    assert dcs_calibration.live_dcs_cameras(app_model) == ()
+    assert dcs_calibration.dcs_marker_source(app_model) is None

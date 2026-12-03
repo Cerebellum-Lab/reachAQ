@@ -184,13 +184,14 @@ class MarkerSource:
 
 def dcs_marker_source(app_model) -> Optional[MarkerSource]:
     """The MarkerSource for the installed live 3D, or None when there is no per-camera live 3D
-    (a legacy or format-2 calibration, or fewer than two live cameras with frames)."""
-    inference = getattr(app_model, "inference", None)
-    algorithm = getattr(inference, "pose_algorithm", None) if inference is not None else None
-    if algorithm is None or not algorithm.live_cameras or algorithm.frame_transform is None:
+    (a legacy or format-2 calibration, or fewer than two live cameras with frames). The
+    cameras are live_dcs_cameras', the ones the view-agreement gate reprojects into."""
+    algorithm = getattr(app_model, "_pose_algorithm", None)
+    live = live_dcs_cameras(app_model)
+    if algorithm is None or not live or algorithm.frame_transform is None:
         return None
     by_name = {camera.name: camera for camera in app_model.cameras}
-    cameras = tuple(camera for camera in algorithm.live_cameras if camera.name in by_name)
+    cameras = tuple(camera for camera in live if camera.name in by_name)
     if len(cameras) < 2:
         return None
     return MarkerSource(

@@ -82,13 +82,19 @@ def test_a_marker_missing_from_one_of_three_views_is_absent_unless_two_are_allow
     assert np.linalg.norm(fix.point - TRIANGLE_REFERENCE) < 0.05
 
 
-def test_a_point_five_pixels_off_in_one_view_has_a_residual_the_gate_refuses(cameras):
+def test_an_error_in_one_of_three_views_shows_as_about_a_third_of_it(cameras):
+    """N-view DLT spreads one view's error over all three, so the residual the gate judges is
+    about 0.3 of it: the 2 px gate refuses a single-view error from about 6.5 px. The live
+    model's phantom points were 14-78 px off."""
     pixels = [tuple(reproject(TRIANGLE_REFERENCE, camera)) for camera in cameras]
     _, exact = triangulate_views(pixels, cameras)
-    pixels[1] = (pixels[1][0] + 5.0, pixels[1][1])
-    _, off = triangulate_views(pixels, cameras)
     assert exact < 1e-6
-    assert off > 2.0
+    residuals = []
+    for shift in (5.0, 10.0, 14.0):
+        moved = list(pixels)
+        moved[1] = (pixels[1][0] + shift, pixels[1][1])
+        residuals.append(triangulate_views(moved, cameras)[1])
+    assert residuals[0] < 2.0 < residuals[1] < residuals[2]
 
 
 @pytest.mark.parametrize("tag", ["175us_000", "175us_100", "175us_200"])
