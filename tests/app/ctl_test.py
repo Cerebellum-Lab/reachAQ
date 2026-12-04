@@ -19,8 +19,16 @@ from reachaq.core.api import ApiOptions, RpcService
 needs_flock = pytest.mark.skipif(ctl.fcntl is None, reason="flock is POSIX only")
 
 
+def _wait_for_no_long_job(timeout=5.0):
+    # A test whose long job timed out (or that ends right after one) leaves its job thread
+    # finishing in the background; the next long job would be refused as still running.
+    assert remote_commands._job_lock.acquire(timeout=timeout), "a long job is still running"
+    remote_commands._job_lock.release()
+
+
 @pytest.fixture
 def service(monkeypatch):
+    _wait_for_no_long_job()
     calls = []
     app = SimpleNamespace(rpc_service=None)
 
@@ -39,6 +47,7 @@ def service(monkeypatch):
     assert rpc.start()
     yield SimpleNamespace(port=rpc.port, calls=calls, fake=fake, rpc=rpc)
     rpc.stop()
+    _wait_for_no_long_job()
 
 
 def _ctl(capsys, *argv):
