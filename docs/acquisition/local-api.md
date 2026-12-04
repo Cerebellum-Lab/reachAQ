@@ -37,7 +37,7 @@ on stop:
 
 The directory is `$XDG_RUNTIME_DIR/reachaq/api`, or
 `<tmp>/reachaq-runtime-<uid>/reachaq/api` without one (beside the application
-lock), and `%LOCALAPPDATA%eachAQpi` on Windows. A record whose process has
+lock), and `%LOCALAPPDATA%\reachAQ\api` on Windows. A record whose process has
 ended, or whose pid now belongs to another process, is ignored and removed by the
 next reader. `reachaq.core.api.discovery.list_api_instances()` lists the live
 ones. The log line "Local API listening on ..." names the port and the record.
@@ -58,11 +58,11 @@ line, at most 1 MiB. Every connected client receives every event.
 | Command | Id | Result |
 |---|---:|---|
 | `NONE` | 0 | `success`, no data. |
-| `START_ACQUISITION` | 1 | `pending_with_notification`, then a second response with the outcome. |
+| `START_ACQUISITION` | 1 | Needs `"data": {"confirm": ["motion"]}`: starting acquisition connects the pellet board, which homes the stage. Without it, `failed` / `command_error`, and nothing starts. With it, `pending_with_notification`, then a second response with the outcome. |
 | `STOP_ACQUISITION` | 2 | As for start, but refused (`failed`, `command_error`) while a session is arming, recording, stopping, analyzing or aborting, as the GUI disables System Mode then. It once aborted the recording and deleted the session. Stop the recording and wait for the session to be saved first. |
 | `GET_STATUS` | 3 | `data` is the reachAQ status (`ReachAQSystemStatus`, the same payload as the `systemStatus` event). |
 | `GET_CONFIGURATION` | 4 | `data` has `application_version`, `device_id`, `configuration_location`, `data_location`, `animal_location`, `log_location`, `inference_model`. |
-| `USER_DEFINED` | 100 | Accepted, not yet acted on. |
+| `USER_DEFINED` | 100 | The operator commands, named by `customCommand`: capture, Record, live 3D, the calibration library, DCS, Make 3D calibration, Refresh Hardware and the pellet stage. Commands that move the stage or can fire the laser need `data.confirm`. See [remote control](remote-control.md); `reachaq-ctl` is their client. |
 
 `nonce` is echoed on every response to the request. Choose a unique one per
 request; the final response of a pending command goes to the connection that
@@ -105,7 +105,7 @@ from reachaq.core.api.client import ApiClient
 
 with ApiClient() as client:
     print(client.request("GET_STATUS")["data"]["acquisition_state"])
-    pending = client.request("START_ACQUISITION", nonce="start-1")
+    pending = client.request("START_ACQUISITION", {"confirm": ["motion"]}, nonce="start-1")
     final = client.wait_response("start-1", timeout=30)
     event = client.events.get(timeout=5)
 ```

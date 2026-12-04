@@ -43,6 +43,7 @@ def _window(calls):
     window._on_capture_start_stop = start_stop
     window._stop_capture_thread = None
     window._timer_calibrate_diamond_triangle = mock.Mock()
+    window._on_any_hardware_refresh = lambda running: None
     window._finish_close = lambda: calls.append(("finish", threading.current_thread()))
     window._start_capture_stop_on_gui_thread = (
         lambda **kwargs: MainWindow._start_capture_stop_on_gui_thread(window, **kwargs))

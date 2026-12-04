@@ -50,6 +50,11 @@ class ApiClient:
     def __exit__(self, *exc):
         self.close()
 
+    @property
+    def connected(self) -> bool:
+        """False once the app closed the connection (the reader reached its end)."""
+        return self._reader.is_alive()
+
     def close(self):
         try:
             self._sock.shutdown(socket.SHUT_RDWR)

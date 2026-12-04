@@ -16,6 +16,7 @@ from reachaq.pyside.content_widget import ContentWidget, invoke_method
 from reachaq.app.model.app_model import AppModel
 
 from reachaq.app.model.hardware_model import HardwareModel, OPERATOR_STOP_REASON
+from reachaq.app.model.operator_actions import stage_home
 
 
 logger = get_verbose_logger(__name__)
@@ -194,10 +195,8 @@ class HardwareControlContent(ContentWidget):
         button_layout.addWidget(self._stop_button)
         #
         def home():
-            # After a stop only the operator's home releases the board's latch.
-            if self._hardware_model.estop_active:
-                return self._hardware_model.home_after_estop()
-            return pellet_machine.move_home(force=True)
+            # After a stop only the operator's home releases the board's latch (stage_home).
+            return stage_home(app_model)
 
         button = QPushButton("Home")
         add_cmd_widget(button)

@@ -6,6 +6,57 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-03
+
+### Added
+
+- **`reachaq-ctl`** runs the operator's features on the running app from a shell, without
+  the display, and prints JSON. It drives the open GUI or a
+  `reachaq-headless --start-mode idle` host. The features are:
+  - capture start and stop, Record, live 3D, and the calibration library;
+  - Calibrate Coordinate System and Make 3D calibration;
+  - Refresh Hardware, pellet stage STOP, Home and Set, and the pellet buttons.
+
+  Each command runs in the app under the GUI's own guards:
+  - **Confirmations.** Commands that can move the stage need `--confirm-motion`, and Record
+    with a stimulus protocol also needs `--confirm-laser`. The app enforces both.
+  - **Record** refuses a camera-setup difference unless it is accepted.
+  - **The rig lock.** Commands that change anything take the rig exclusive lock.
+
+  The local API's `USER_DEFINED` command carries them. Calibrate Coordinate System's capture
+  and save now live in the model, and the GUI calls them there. See
+  docs/acquisition/remote-control.md.
+
+### Changed
+
+- **Breaking (local API): `START_ACQUISITION` needs the motion confirmation.** A request
+  must carry `"data": {"confirm": ["motion"]}`, because starting acquisition connects the
+  pellet board, which homes the stage. Without it the request fails and nothing starts. A
+  client that sent it bare must add the confirmation. `STOP_ACQUISITION` is unchanged.
+- **Calibrate Coordinate System judges the averages it saves, not each frame.** Steady
+  keypoint jitter (0.2-0.7 mm per frame on christielab10) made the old gate, every per-frame
+  stdev under 0.2 mm, refuse every capture, although the mean was good to about 0.03 mm.
+  The new checks:
+  - each saved average must have a standard error of at most 0.05 mm;
+  - the stage must stand still;
+  - nothing may drift across the capture;
+  - no frame may be far off (2 mm);
+  - the markers must be seen in at least half of the frames;
+  - the cameras must agree on where each marker is (ViewDisagreement): the median per-frame
+    reprojection residual must be at most 2 px, and a frame above 5 px is a miss. This catches
+    a model that puts the markers in the wrong place with confidence.
+
+  A refusal says which check failed, with the numbers. See
+  docs/acquisition/remote-control.md.
+- **Calibrate Coordinate System measures the markers in the camera frames.** With a format-3
+  calibration it no longer uses the pose model, which on christielab10 put the Diamond and
+  Triangle 30-50 px off the markers. A classical locator finds them as bright shapes and
+  keeps the candidates every live camera agrees on (residual 0.5-0.8 px, 2-8 µm frame to
+  frame). A marker one camera cannot see properly is reported missing, not guessed. Legacy
+  and format-2 calibrations still use live pose. See docs/acquisition/remote-control.md.
+- `reachaq-headless` stops cleanly on SIGTERM and SIGHUP, as on Ctrl-C. Its camera, pose and
+  NI-DAQ processes no longer outlive it.
+
 ## [4.2.0] - 2026-12-02
 
 ### Changed

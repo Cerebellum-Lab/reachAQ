@@ -12,6 +12,19 @@ _INFERENCE_TESTS = str(Path(__file__).resolve().parents[1] / "tests" / "inferenc
 if _INFERENCE_TESTS not in sys.path:
     sys.path.append(_INFERENCE_TESTS)
 
+# The suite's Qt, thread and socket fixtures leave file descriptors open (about 1050 by the end
+# on christielab10 at 4.3.0), past the default soft limit of 1024: a full run then fails late
+# with EMFILE in unrelated tests. Raise the soft limit (up to 65536) for the test process.
+try:
+    import resource
+
+    _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    _want = 65536 if _hard == resource.RLIM_INFINITY else min(_hard, 65536)
+    if _soft != resource.RLIM_INFINITY and _soft < _want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (_want, _hard))
+except (ImportError, ValueError, OSError):  # Windows has no resource module
+    pass
+
 from reachaq.behavior import BehaviorAlgorithm
 from reachaq.core.configuration import DEFAULT_3D_CALIB_DIR_NAME
 from reachaq.core.diamond_triangle_config import DiamondTriangleOffsetConfig
