@@ -517,6 +517,18 @@ def _wait(predicate, timeout=3.0):
     return predicate()
 
 
+def _wait_for_stop_reported(board):
+    """Wait until the command loop has finished recording a stop it decided on.
+
+    The loop writes the frame first, then sets last_stop_frame, then tells the
+    listener (_write_estop, then _notify_estop): stopping the stage comes before
+    the bookkeeping. A test that waits only for the frame and then reads the
+    bookkeeping races the loop; under full-suite load it lost about 2 runs in 3.
+    The listener is the last of the three, so once it has the report, all are set.
+    """
+    return _wait(lambda: board.reported)
+
+
 def _pending_move(board):
     board.device.default_command_ack_timeout_duration = 30.0
     board.device._motor_configs[Motor.PELLET_Z_MOTOR].uuid_ack_timeout = 30.0  # explicit: stays pending
@@ -575,7 +587,8 @@ def test_a_command_loop_crash_during_a_move_sends_an_estop(board):
 
     board.device.notify_message("not a command kind", None, context="crash")
 
-    assert _wait(lambda: board.interface.estop_frames == [True])
+    assert _wait_for_stop_reported(board)
+    assert board.interface.estop_frames == [True]
     assert "command loop failed" in board.reported[0][0]
 
 
@@ -789,7 +802,7 @@ def test_on_a_2_4_0_board_every_trigger_sends_one_all_axes_stop_and_no_estop(saf
 
 def test_a_2_3_1_board_still_gets_estop_and_never_stop(board):
     _lost_move(board)
-    assert _wait(lambda: board.interface.estop_frames)
+    assert _wait_for_stop_reported(board)
 
     assert board.interface.estop_frames == [True]
     assert board.interface.stop_frames == []
