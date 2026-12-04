@@ -6,6 +6,15 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **DCS finds the Triangle after a Send.** At the delivery spoon angle christielab10's camera2
+  sees the Triangle edge-on, so DCS, which needs every camera, got no Triangle and refused
+  with `MissingData`. The Triangle is now also found when two cameras see its face and every
+  other camera shows an edge-on blob where it projects; the point comes from the face-on
+  cameras only. A round blob such as the pellet never confirms it. See
+  `docs/acquisition/remote-control.md`, "How DCS finds the markers".
+
 ## [4.3.0] - 2026-12-03
 
 ### Added

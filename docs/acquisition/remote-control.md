@@ -166,12 +166,24 @@ frames (`src/reachaq/inference/marker_locator.py`, `marker_triangulation.py`):
    reprojected. A combination passes when it reprojects within 3 px (1 px for two cameras).
    Of those, the brightest is the marker: the markers are the brightest objects in view.
    A combination must also have the marker's physical size (blob area at its depth): Diamond
-   8-16 mm², Triangle 2.5-6.5 mm² (measured 11.2-12.6 and 3.8-5.4 on christielab10). The
-   presented pellet, about 9-10 mm², is not the Triangle's size, and a round object is not
-   the Diamond's shape: a square fits a 4-gon and a triangle a 3-gon at about 1.0 of its area,
-   a disc at 1.23 and 1.53 or more.
+   8-16 mm², Triangle 2.5-6.5 mm² (measured 11.2-12.6 and 3.8-5.4 on christielab10). A pellet
+   on the spoon measures 4-6 mm², inside the Triangle's range, so shape is what keeps it out:
+   a square fits a 4-gon and a triangle a 3-gon at about 1.0 of its area, a disc at 1.23 and
+   1.53 or more.
 3. Every live camera must agree. With one view unusable the marker is absent for that frame,
    because two views alone can agree on the wrong blobs.
+
+   One exception, for the Triangle only: it rides the spoon, and at the delivery angle a camera
+   can see its face edge-on. On christielab10 camera2 sees it as a sliver (aspect 3.0, solidity
+   0.52) that no triangle rule accepts, so DCS got no Triangle in any frame after a Send. When
+   every camera cannot agree, the Triangle is still found if two cameras see its face (within
+   1 px, at its size) and each other camera shows an edge-on-looking blob (aspect at least 1.8
+   or solidity at most 0.7) within 6 px of where that point projects. The confirming camera only
+   says the Triangle is there: the point, residual and size come from the face-on cameras,
+   because the sliver's centroid is not the face's (triangulating it moved the Triangle 0.34 mm).
+   A round blob never confirms: the pellet passed the triangle rules in two views and was
+   rejected only by this. After a Send on christielab10 the Triangle is then found in every
+   frame, from camera3 and camera4 at 0.58 px, confirmed by camera2.
 
 On christielab10 (calibration 64ad82d7) both markers are found in all three cameras at
 0.45/0.77 px residual and 2-8 µm frame to frame; dimming the frames to a third moves them by
