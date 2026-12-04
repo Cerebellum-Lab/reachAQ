@@ -187,6 +187,13 @@ frames (`src/reachaq/inference/marker_locator.py`, `marker_triangulation.py`):
    rejected only by this. After a Send on christielab10 the Triangle is then found in every
    frame, from camera3 and camera4 at 0.58 px, confirmed by camera2.
 
+   Between the face-on and edge-on angles a camera can see the Triangle obliquely and still
+   pass the shape test; its centroid is then off the face's and pulls the point. So a Triangle
+   seen by three or more cameras must reproject within 1.3 px, not 3 px. Above that, the same
+   blobs are kept, the two cameras that agree best give the point and the third confirms it.
+   On christielab10 (calibration 64ad82d7) face-on 3-camera Triangles reproject at 0.81-1.13 px
+   (the Diamond at 0.45-1.05 px) and oblique ones at 1.42-1.93 px.
+
 On christielab10 (calibration 64ad82d7) both markers are found in all three cameras at
 0.45/0.77 px residual and 2-8 µm frame to frame; dimming the frames to a third moves them by
 less than 0.05 mm. At four times the live exposure the triangle saturates and blooms into

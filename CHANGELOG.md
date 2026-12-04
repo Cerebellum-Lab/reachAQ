@@ -13,6 +13,12 @@ All notable changes to reachAQ are recorded here. The format follows
   pellet as the Triangle in camera2 on christielab10 and gave a wrong 3-view fix at 2.9 px
   (12-03 pellet grid, position 08). Such a fit is now replaced by the smallest enclosing
   triangle's.
+- **An oblique view no longer pulls the Triangle's point.** At some spoon angles christielab10's
+  camera2 sees the Triangle obliquely yet still as a triangle, and it joined 3-view fixes at
+  1.42-1.93 px that moved the point 0.32-0.47 mm (12-03 pellet grid, 21 of 135 frame sets). A
+  Triangle over three or more cameras must now reproject within 1.3 px (face-on fixes measure
+  0.81-1.13 px); above that the two cameras that agree best give the point and the third
+  confirms it.
 
 ## [4.3.1] - 2026-12-04
 
