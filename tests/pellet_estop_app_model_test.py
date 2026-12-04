@@ -172,6 +172,7 @@ def test_closing_the_window_stops_a_moving_stage_before_the_capture_stop(monkeyp
         _on_capture_start_stop=lambda started: order.append(("capture_stop",)),
         _stop_capture_thread=None,
         _timer_calibrate_diamond_triangle=SimpleNamespace(cancel=lambda: None),
+        _on_any_hardware_refresh=lambda running: None,
         _finish_close=lambda: None,
     )
     window._execute_close = lambda: MainWindow._execute_close(window)

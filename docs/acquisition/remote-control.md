@@ -166,15 +166,15 @@ frames (`src/reachaq/inference/marker_locator.py`, `marker_triangulation.py`):
    reprojected. A combination passes when it reprojects within 3 px (1 px for two cameras).
    Of those, the brightest is the marker: the markers are the brightest objects in view.
    A combination must also have the marker's physical size (blob area at its depth): Diamond
-   8-16 mm², Triangle 2.5-6.5 mm² (measured 11.2-12.6 and 3.8-5.4 on christielab10). The
-   presented pellet, about 9-10 mm², is not the Triangle's size, and a round object is not
+   8-16 mmÂ², Triangle 2.5-6.5 mmÂ² (measured 11.2-12.6 and 3.8-5.4 on christielab10). The
+   presented pellet, about 9-10 mmÂ², is not the Triangle's size, and a round object is not
    the Diamond's shape: a square fits a 4-gon and a triangle a 3-gon at about 1.0 of its area,
    a disc at 1.23 and 1.53 or more.
 3. Every live camera must agree. With one view unusable the marker is absent for that frame,
    because two views alone can agree on the wrong blobs.
 
 On christielab10 (calibration 64ad82d7) both markers are found in all three cameras at
-0.45/0.77 px residual and 2-8 µm frame to frame; dimming the frames to a third moves them by
+0.45/0.77 px residual and 2-8 Âµm frame to frame; dimming the frames to a third moves them by
 less than 0.05 mm. At four times the live exposure the triangle saturates and blooms into
 the pellet arm in two views, and it is reported missing (so DCS refuses with `LowDetection`)
 rather than measured wrong; the diamond shifts by 0.08 mm. Run DCS at the live exposure.

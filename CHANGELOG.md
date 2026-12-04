@@ -51,7 +51,7 @@ All notable changes to reachAQ are recorded here. The format follows
 - **Calibrate Coordinate System measures the markers in the camera frames.** With a format-3
   calibration it no longer uses the pose model, which on christielab10 put the Diamond and
   Triangle 30-50 px off the markers. A classical locator finds them as bright shapes and
-  keeps the candidates every live camera agrees on (residual 0.5-0.8 px, 2-8 µm frame to
+  keeps the candidates every live camera agrees on (residual 0.5-0.8 px, 2-8 Âµm frame to
   frame). A marker one camera cannot see properly is reported missing, not guessed. Legacy
   and format-2 calibrations still use live pose. See docs/acquisition/remote-control.md.
 - `reachaq-headless` stops cleanly on SIGTERM and SIGHUP, as on Ctrl-C. Its camera, pose and
