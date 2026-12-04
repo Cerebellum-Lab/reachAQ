@@ -72,9 +72,13 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    in the camera frames with a classical locator, gated on view agreement, marker size and
    shape (`docs/acquisition/remote-control.md`, "How DCS finds the markers", which also gives
    the rollout order: drift actions off, live 3D on, a Send, then the DCS). It is done as a step
-   of its own, after the z homing fault found on 2026-12-02 (z lands at a different height after
-   each home) is fixed: switch live 3D on, Send, and run Tools → Calibrate Coordinate System or
-   `reachaq-ctl calib dcs`. The current `diamond_triangle_offset.yaml` (written by v4.1.0 on 2026-12-02) records
+   of its own: switch live 3D on, Send, and run Tools → Calibrate Coordinate System or
+   `reachaq-ctl calib dcs`. (A "z homing fault" reported on 2026-12-02 was a misreading: the
+   Triangle it was measured by rides the spoon and moves with the servo angle, so it is no
+   gauge of stage z. Four Load Z-limit trips between 2026-12-02 and 12-03 remain unexplained;
+   none in 43 Loads since.) A redo on v4.3.0 (2026-12-03) refused with `MissingData`, because
+   camera2 sees the Triangle edge-on after a Send; it needs the Triangle confirmation described
+   in "How DCS finds the markers". The current `diamond_triangle_offset.yaml` (written by v4.1.0 on 2026-12-02) records
    calibration id 64ad82d7 but no frame, and its raw 3D is in v4.1.0's left-right frame, so under
    64ad82d7 it is out of date ("measured by an earlier version, in a different 3D frame"); while
    live 3D is on, Record stays blocked until the redo. With the stage-scale correction deployed, add
