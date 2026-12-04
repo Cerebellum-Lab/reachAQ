@@ -787,6 +787,7 @@ def set_log_location(log_file: Path):
         logging.root.addHandler(file_handler)
         if _prev_file_handler is not None:
             logging.root.removeHandler(_prev_file_handler)
+            _prev_file_handler.close()  # as the listener's switch does: removing it leaves its file open
         _prev_file_handler = file_handler
 
 
