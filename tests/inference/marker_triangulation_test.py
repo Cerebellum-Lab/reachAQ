@@ -182,6 +182,56 @@ def test_a_round_object_alone_is_found_as_no_marker(cameras):
     assert locate_markers(frames, cameras) == {}
 
 
+def _triangle_with_third_view(cameras, third):
+    """The Triangle face-on in left and right; in camera4 `third(x, y)` draws what is there."""
+    frames = rendered_views(cameras, [(TRIANGLE, TRIANGLE_REFERENCE, 220)], skip={("camera4", TRIANGLE)})
+    camera = next(c for c in cameras if c.name == "camera4")
+    x, y = reproject(TRIANGLE_REFERENCE, camera)
+    frames["camera4"] = np.maximum(frames["camera4"], third(x, y))
+    return frames
+
+
+def _sliver(x, y):
+    """The Triangle seen edge-on: a thin bright strip whose centroid is off the face's (3 px)."""
+    image = np.zeros((256, 256), np.uint8)
+    cv2.ellipse(image, (int(round(x + 3)), int(round(y))), (2, 7), 0, 0, 360, 210, -1)
+    return cv2.GaussianBlur(image, (3, 3), 0)
+
+
+def test_a_triangle_seen_edge_on_in_one_view_is_confirmed_there_not_triangulated(cameras):
+    """christielab10 camera2 at the delivery spoon angle: the Triangle is a sliver no triangle
+    rule accepts. Two face-on views give the point; the sliver confirms it is there and takes no
+    part in the point (triangulating it moved the real one 0.34 mm)."""
+    fix = locate_markers(_triangle_with_third_view(cameras, _sliver), cameras, markers=(TRIANGLE,))[TRIANGLE]
+    assert fix.views == ("left", "right") and fix.confirmed_views == ("camera4",)
+    assert np.linalg.norm(fix.point - TRIANGLE_REFERENCE) < 0.05
+    assert fix.residual_px < 1.0
+
+
+def test_a_round_blob_where_the_triangle_projects_does_not_confirm_it(cameras):
+    """A pellet is round: it never stands in for an edge-on Triangle, so the marker stays absent."""
+    camera = next(c for c in cameras if c.name == "camera4")
+
+    def pellet(x, y):
+        return disc((x, y), radius_px("pellet", TRIANGLE_REFERENCE, camera), value=250, seed=7)
+    assert TRIANGLE not in locate_markers(_triangle_with_third_view(cameras, pellet), cameras, markers=(TRIANGLE,))
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_christielab10_after_a_send_the_triangle_is_measured_from_its_face_on_views(cameras, index):
+    """christielab10, 2026-12-03, stage at park after Load + Send, pellet on the spoon: camera4
+    (camera2 by id) sees the Triangle edge-on and the left/right pair gives it, confirmed there.
+    Before CONFIRM_BY_3D, DCS got no Triangle in 31 of 31 frames here."""
+    folder = Path(__file__).parent / "data" / "markers_christielab10_20261203"
+    frames = {name: cv2.imread(str(folder / f"{name}_sent_{index}.png"), cv2.IMREAD_GRAYSCALE) for name in NAMES}
+    fixes = locate_markers(frames, cameras)
+    triangle = fixes[TRIANGLE]
+    assert triangle.views == ("left", "right") and triangle.confirmed_views == ("camera4",)
+    assert triangle.residual_px < 1.0
+    assert 2.5 <= triangle.area_mm2 <= 6.5
+    assert fixes[DIAMOND].views == NAMES
+
+
 @pytest.mark.parametrize("tag", ["175us_000"])
 def test_christielab10_markers_have_their_physical_size(cameras, tag):
     fixes = locate_markers(real_frames(tag), cameras)

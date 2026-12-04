@@ -31,12 +31,28 @@ MAX_ASSOCIATION_RESIDUAL_PX = 3.0
 MAX_PAIR_RESIDUAL_PX = 1.0
 #: Each marker's physical area (mm^2, physical_area_mm2): a combination outside its range is not that
 #: marker, whatever its 2D shape. Measured on christielab10 (2026-12-02, live exposure, fixture and
-#: all 27 grid positions): Diamond 11.2-12.6, Triangle 3.75-5.4, Star 2.0-6.7. A 45 mg pellet
-#: (about 3.5 mm across) is 9-10 mm^2, outside the Triangle's range; it is inside the Diamond's,
-#: which its round shape keeps out (marker_locator.MAX_DIAMOND_QUAD_FIT).
+#: all 27 grid positions): Diamond 11.2-12.6, Triangle 3.75-5.4, Star 2.0-6.7. Pellets on the
+#: spoon measured 4-6 mm^2 (christielab10, 2026-12-03, 20 grid positions), inside the Triangle's
+#: range: only their round shape keeps them out of the Triangle and the Diamond
+#: (marker_locator.MAX_DIAMOND_QUAD_FIT, MAX_TRIANGLE_TRI_FIT).
 MARKER_AREA_MM2 = {DIAMOND: (8.0, 16.0), TRIANGLE: (2.5, 6.5), STAR: (1.5, 9.0)}
 #: Candidates per view considered for one marker, brightest first.
 MAX_CANDIDATES_PER_VIEW = 6
+#: Markers that may be completed by 3D when one view sees them too obliquely for the shape test.
+#: The Triangle rides the spoon: at the delivery angle christielab10's camera2 sees it edge-on, a
+#: sliver (solidity 0.52, aspect 3.0 at live 256 px, 2026-12-03) that no triangle rule accepts,
+#: while camera3 and camera4 see its face and agree to 0.57 px.
+CONFIRM_BY_3D = frozenset({TRIANGLE})
+#: A view confirming by 3D must show a blob within this distance (px) of where the shape-matched
+#: views' point projects. The sliver's centroid is the visible strip, not the face's, and sat
+#: 3.8 px from the projection on christielab10.
+CONFIRM_RADIUS_PX = 6.0
+#: ... and that blob must look like a face seen edge-on: elongated or thin. A round blob is
+#: refused. On christielab10 the pellet passed the triangle rules in two views (area 4.8 mm^2) and
+#: its round blob in the third view lay 1.9 px from their point; the sliver measured aspect 3.0,
+#: solidity 0.52, and pellets aspect 1.0-1.5, solidity 0.8-0.97 (2026-12-03).
+MIN_OBLIQUE_ASPECT = 1.8
+MAX_OBLIQUE_SOLIDITY = 0.7
 
 
 @dataclass(frozen=True)
@@ -49,6 +65,10 @@ class MarkerFix:
     #: The marker's physical area (mm^2): each view's blob area scaled by (depth / focal)^2,
     #: the median over the views. Independent of the 2D shape cuts (marker_size_refusal).
     area_mm2: float = float("nan")
+    #: Views that saw the marker too obliquely for the shape test but show a blob where `point`
+    #: projects (CONFIRM_BY_3D). They count towards the views required; they are not in `views`
+    #: and take no part in `point` or `residual_px`.
+    confirmed_views: Tuple[str, ...] = ()
 
 
 def reproject(point: np.ndarray, camera: LiveCamera) -> np.ndarray:
@@ -153,9 +173,68 @@ def locate_markers(frames: Mapping[str, np.ndarray], cameras: Sequence[LiveCamer
             for blob in listed:
                 if id(blob) not in normalised:
                     normalised[id(blob)] = _normalised((blob.x, blob.y), by_name[name])
-        fix = _best_fix(candidates, by_name, max_residual_px, used, normalised,
-                        len(by_name) if min_views is None else min_views,
-                        MARKER_AREA_MM2.get(marker, (0.0, float("inf"))))
+        required = len(by_name) if min_views is None else min_views
+        area_range = MARKER_AREA_MM2.get(marker, (0.0, float("inf")))
+        fix = _best_fix(candidates, by_name, max_residual_px, used, normalised, required, area_range)
+        if fix is None and marker in CONFIRM_BY_3D and required > 2:
+            fix = _confirm_by_3d(candidates, blobs, by_name, max_residual_px, used, normalised, required,
+                                 area_range)
         if fix is not None:
             fixes[marker] = fix
     return fixes
+
+
+def _confirm_by_3d(candidates: Mapping[str, Sequence[MarkerBlob]], blobs: Mapping[str, Sequence[MarkerBlob]],
+                   cameras: Mapping[str, LiveCamera], max_residual_px: float, used: Dict[str, set],
+                   normalised: Dict[int, np.ndarray], required: int,
+                   area_range: Tuple[float, float]) -> Optional[MarkerFix]:
+    """A marker that too few views pass the shape test for, confirmed by 3D.
+
+    Every combination of at least two shape-matched views (within the pair limit for two, the
+    residual limit for more, and the marker's size) gives a point; each view it leaves out must
+    show an unused, edge-on-looking blob (MIN_OBLIQUE_ASPECT or MAX_OBLIQUE_SOLIDITY) within
+    CONFIRM_RADIUS_PX of where that point projects. Of the combinations confirmed up to `required`
+    views, the brightest wins (lowest brightness-rank sum, then residual), as in _best_fix.
+    The confirming views take no part in the point, residual or size: an oblique sliver's
+    centroid is not the face's (3.8 px off on christielab10), and triangulating it moved the
+    Triangle 0.34 mm. With no combination confirmed, the marker stays absent."""
+    names = [name for name in cameras if candidates.get(name)]
+    best = None
+    for size in range(2, len(cameras)):
+        for subset in itertools.combinations(names, size):
+            others = [name for name in cameras if name not in subset]
+            if size + len(others) < required:
+                continue
+            options = [[(rank, blob) for rank, blob in enumerate(candidates[name])
+                        if id(blob) not in used.get(name, ())] for name in subset]
+            views = [cameras[name] for name in subset]
+            for choice in itertools.product(*options):
+                pixels = tuple((blob.x, blob.y) for _, blob in choice)
+                point, residual = _solve([normalised[id(blob)] for _, blob in choice], pixels, views)
+                if residual > (max_residual_px if size > 2 else min(max_residual_px, MAX_PAIR_RESIDUAL_PX)):
+                    continue
+                area = physical_area_mm2(point, [blob for _, blob in choice], views)
+                if not area_range[0] <= area <= area_range[1]:
+                    continue
+                confirmed = []
+                for name in others:
+                    x, y = reproject(point, cameras[name])
+                    near = [blob for blob in blobs[name]
+                            if id(blob) not in used.get(name, ()) and not blob.touches_edge
+                            and (blob.aspect >= MIN_OBLIQUE_ASPECT or blob.solidity <= MAX_OBLIQUE_SOLIDITY)
+                            and np.hypot(blob.x - x, blob.y - y) <= CONFIRM_RADIUS_PX]
+                    if near:
+                        confirmed.append((name, max(near, key=lambda b: b.peak)))
+                if size + len(confirmed) < required:
+                    continue
+                key = (sum(rank for rank, _ in choice), residual)
+                if best is None or key < best[0]:
+                    best = (key, MarkerFix(point, subset, pixels, residual, area,
+                                           tuple(name for name, _ in confirmed)),
+                            [(name, blob) for name, (_, blob) in zip(subset, choice)] + confirmed)
+    if best is None:
+        return None
+    _, fix, taken = best
+    for name, blob in taken:
+        used.setdefault(name, set()).add(id(blob))
+    return fix
