@@ -6,6 +6,8 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.3.1] - 2026-12-04
+
 ### Fixed
 
 - **DCS finds the Triangle after a Send.** At the delivery spoon angle christielab10's camera2
