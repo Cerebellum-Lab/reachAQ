@@ -4,6 +4,7 @@ import contextlib
 import logging
 import math
 import multiprocessing
+import multiprocessing.managers
 import os
 import queue
 import shutil
@@ -24,8 +25,8 @@ import verboselogs
 import reachaq.core
 from reachaq.behavior.behavior_algorithm import BehaviorAlgoStatus
 
-from reachaq.core import EventManager, MessageHandler, SystemMessageHandler, ProjectInfo, \
-    PersistenceConfiguration
+from reachaq.core import EventManager, MessageHandler, NotificationCenter, SystemMessageHandler, \
+    ProjectInfo, PersistenceConfiguration, TriggerNotification
 from reachaq.core.analysis import ReachAnalysis
 from reachaq.core.multiproc import make_daemon_timer, DaemonTimer
 from reachaq.device import MotorConfigurationFile, CompoundMovements
@@ -420,6 +421,22 @@ def release_multiprocessing_resources(app):
     Cleanup failures are swallowed: this runs in fixture teardown, where raising
     would replace the real test result with a teardown error.
     """
+    # The intertrial worker thread holds the coordinator, whose result callback is
+    # a bound method of the AppModel. While it runs, the whole AppModel graph stays
+    # reachable and nothing it owns is ever collected.
+    coordinator = getattr(app, "_intertrial_analysis", None)
+    if coordinator is not None:
+        try:
+            coordinator.close()
+        except Exception:
+            pass
+    # The session recorder's log handler sits on the root logger, which pins the
+    # recorder, and through its observers the AppModel, for the rest of the run.
+    recorder = getattr(app, "_session_data_recorder", None)
+    log_handler = getattr(recorder, "_log_handler", None)
+    if log_handler is not None:
+        logging.getLogger().removeHandler(log_handler)
+
     message_queue = getattr(app, "_multiproc_msg_queue", None)
     thread = getattr(app, "_handle_proc_msg_thread", None)
     if message_queue is not None and thread is not None and thread.is_alive():
@@ -443,6 +460,14 @@ def release_multiprocessing_resources(app):
     ]
     for camera in getattr(app, "_cameras", None) or ():
         queues.append(getattr(camera, "_video_command_queue", None))
+        # The process-wide NotificationCenter holds each camera's trigger observer,
+        # and the camera holds the AppModel's preferences; on_close() removes it.
+        try:
+            NotificationCenter.default_center().remove_observer(
+                TriggerNotification.CAPTURE_ID, camera._on_trigger,
+            )
+        except Exception:
+            pass
 
     for mp_queue in queues:
         if mp_queue is None:
@@ -480,6 +505,18 @@ def release_multiprocessing_resources(app):
             process.close()
         except Exception:
             pass
+    # Every proxy of this manager shares one client socket per thread, cached in a
+    # thread-local that outlives the shutdown. The fixture's own thread made it.
+    local_and_ids = multiprocessing.managers.BaseProxy._address_to_local.pop(
+        getattr(manager, "address", None), None,
+    )
+    connection = getattr(local_and_ids[0], "connection", None) if local_and_ids else None
+    if connection is not None:
+        del local_and_ids[0].connection
+        try:
+            connection.close()
+        except Exception:
+            pass
 
 
 @pytest.fixture
@@ -487,6 +524,33 @@ def mock_get_perf_now(monkeypatch):
     global fake_perf_now
     fake_perf_now = 0
     monkeypatch.setattr(reachaq.core, "_get_perf_now", simulate_get_perf_now)
+
+
+@pytest.fixture(autouse=True)
+def auto_close_plot_processes(monkeypatch):
+    """Close every analysis and laser plot worker a test started.
+
+    The panels start one per view and only their on_close() stops it; a test that
+    drops a panel without it left the worker spinning on its 1 ms poll for the rest
+    of the run. A full run collected dozens, enough CPU load to starve the CAN
+    command thread in timing-sensitive tests.
+    """
+    from reachaq.app.model.analysis_plot_process import AnalysisPlotProcess
+    from reachaq.app.model.laser_plot_process import LaserPlotProcess
+
+    started = []
+    for facade_class in (AnalysisPlotProcess, LaserPlotProcess):
+        def tracking_init(self, *args, _original=facade_class.__init__, **kwargs):
+            _original(self, *args, **kwargs)
+            started.append(self)
+
+        monkeypatch.setattr(facade_class, "__init__", tracking_init)
+    yield
+    for facade in started:
+        try:
+            facade.close()  # idempotent: a closed facade returns at once
+        except Exception:
+            logger.exception("closing a plot process left by the test failed")
 
 
 @pytest.fixture(autouse=True)
