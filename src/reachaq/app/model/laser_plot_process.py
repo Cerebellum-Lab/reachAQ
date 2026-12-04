@@ -583,3 +583,10 @@ class LaserPlotProcess:
         if process.is_alive():
             process.terminate()
             process.join(timeout=0.5)
+        # Release the descriptors too: the process sentinel pipes and the control
+        # queue's pipe stay open until closed, and a panel makes a new facade
+        # each time its sample ring is replaced.
+        if not process.is_alive():
+            process.close()
+        self._control_queue.close()
+        self._control_queue.join_thread()
