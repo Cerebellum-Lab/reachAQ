@@ -6,6 +6,14 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The pellet is no longer taken for the Triangle when its 3-gon fit collapses.** On a round
+  blob OpenCV's polygon fit could shrink to a few percent of the blob's area, which passed the
+  pellet as the Triangle in camera2 on christielab10 and gave a wrong 3-view fix at 2.9 px
+  (12-03 pellet grid, position 08). Such a fit is now replaced by the smallest enclosing
+  triangle's.
+
 ## [4.3.1] - 2026-12-04
 
 ### Fixed

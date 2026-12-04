@@ -169,7 +169,9 @@ frames (`src/reachaq/inference/marker_locator.py`, `marker_triangulation.py`):
    8-16 mm², Triangle 2.5-6.5 mm² (measured 11.2-12.6 and 3.8-5.4 on christielab10). A pellet
    on the spoon measures 4-6 mm², inside the Triangle's range, so shape is what keeps it out:
    a square fits a 4-gon and a triangle a 3-gon at about 1.0 of its area, a disc at 1.23 and
-   1.53 or more.
+   1.53 or more. The 3-gon fit can collapse on a round blob (0.03-0.08 of its area, which let
+   the pellet pass as the Triangle on christielab10); a fit below 1 is replaced by the smallest
+   enclosing triangle's, about 1.65 for a disc.
 3. Every live camera must agree. With one view unusable the marker is absent for that frame,
    because two views alone can agree on the wrong blobs.
 
