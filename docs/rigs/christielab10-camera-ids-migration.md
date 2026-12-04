@@ -95,6 +95,14 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    - **Gate:** since feature-dev cc270168 DCS judges the saved averages by their standard error
      and refuses on view disagreement, a moved stage, drift, or a capture not presented by a
      Send (NotPresented); the old 0.2 mm per-frame limit is gone.
+
+   **Done 2026-12-04** on v4.3.1 against 64ad82d7, with the stage parked at (0.47, 19.0, 5.98):
+   offset [20.865, 29.097, -1.393] mm (standard error 0.016 / 0.032 / 0.005 mm), view agreement
+   median 1.10 px, p95 1.64 px (limit 2.0), detection rate 1.0, all gates passed. The Triangle took
+   the strict 3-view path in every camera. `settings.yaml` now has `live3d: true` and
+   `stage_axis_scale: [0.9853, 0.9986, 0.9873]`. Drift actions are still off. Backups are in
+   `~/deploy-backups/20261204-dcs-redo-v431`; to roll back, close the app and copy the backed-up
+   `settings.yaml` and `diamond_triangle_offset.yaml` back into place.
 6. If a stimulation camera with a serial is attached to slot 3 later, its key changes from `slot3`
    to the serial: the app then warns that the order changed; confirm it again in Preferences.
 
