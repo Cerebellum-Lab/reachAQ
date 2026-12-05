@@ -111,3 +111,16 @@ def test_a_bright_disc_is_neither_a_diamond_nor_a_triangle(radius):
     fits keep it out of both classes at every size."""
     blob = blob_at(disc((120.3, 130.6), radius), (120.3, 130.6))
     assert not blob.classes & {DIAMOND, TRIANGLE}
+
+
+def test_christielab10_pellet_with_a_collapsed_three_gon_fit_is_no_triangle():
+    """christielab10 camera2 (calibration name camera4), 2026-12-03 pellet grid, position 08: the
+    pellet's approxPolyN 3-gon collapsed to 0.044 of its hull, which passed it as the Triangle. The
+    smallest enclosing triangle stands in for such a fit."""
+    from pathlib import Path
+    frame = cv2.imread(str(Path(__file__).parent / "data" / "markers_christielab10_grids"
+                           / "camera4_grid03_pos08.png"), cv2.IMREAD_GRAYSCALE)
+    pellet = blob_at(frame, (139.7, 135.5))
+    assert pellet.aspect < 1.1 and pellet.area > 140
+    assert pellet.tri_fit >= 1.0
+    assert TRIANGLE not in pellet.classes
