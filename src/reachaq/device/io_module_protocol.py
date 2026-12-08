@@ -4,7 +4,7 @@ No state and no I/O. The translator, the control path and the monitors read thei
 from here so that they cannot disagree about what a number on the wire means.
 
 The facts come from the IO module firmware (README and ``gpio.c`` at reachAQ-hardware
-d9d4a02).
+0b366a7).
 """
 
 from __future__ import annotations

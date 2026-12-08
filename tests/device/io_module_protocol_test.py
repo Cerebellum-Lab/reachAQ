@@ -1,7 +1,7 @@
 """The IO module's wire facts: firmware errno, refusals, analog flags, channel map.
 
 The firmware numbers and the README tables below are from the IO module firmware at
-reachAQ-hardware d9d4a02 (firmware/io_module/README.md and
+reachAQ-hardware 0b366a7 (firmware/io_module/README.md and
 firmware/lib/jerrycan/modules/gpio.c). The Linux ``errno`` module is not the firmware's.
 """
 

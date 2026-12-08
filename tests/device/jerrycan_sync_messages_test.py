@@ -122,7 +122,7 @@ def test_encode_pwm_set():
 
 
 def _stopped_payload(flags):
-    # README d9d4a02: the one frame sent when the analog stream stops itself. 38 B payload with
+    # README 0b366a7: the one frame sent when the analog stream stops itself. 38 B payload with
     # instance 0, channel_count 8, scan_count 0, scan_period_us 1000 and all 16 slots 0, then uuid
     # and a TX_QUEUE trailer, padded by the board to DLC 64.
     payload = struct.pack("<BBBBH16H", 0, 8, 0, flags, 1000, *([0] * 16))

@@ -1740,7 +1740,7 @@ def test_an_off_issued_during_a_send_reaches_the_socket_after_it():
 
 
 def test_an_on_whose_ack_lapsed_during_its_send_cannot_land_after_the_off():
-    # The trace from the Task 7 review: without the order, this off is acked and clears the deadline,
+    # Without the send order, this off is acked and clears the deadline,
     # and then the on lands, with nothing left to end it.
     module = _power_module()
     entered, unblock = _stall_a_frame(module)

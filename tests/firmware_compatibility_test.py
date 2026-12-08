@@ -314,7 +314,7 @@ def test_io_policy_is_an_exact_mask(address, capabilities, allowed, reason_part)
     if allowed:
         assert result.missing_capabilities == ()
         assert result.qualification_status == "hardware_pending"
-        assert result.hardware_release == "feat/io-module-firmware d9d4a02 (unreleased)"
+        assert result.hardware_release == "feat/io-module-firmware 0b366a7 (unreleased)"
         assert result.limitations
 
 

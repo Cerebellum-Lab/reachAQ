@@ -506,8 +506,8 @@ def validate_usv_configuration(stream) -> Tuple[str, ...]:
     lines stay on the card, clocked from its counter ctr0 at the stream's own
     rate; that rate must still be enough to read the barcode.
 
-    Nothing calls this at runtime yet: the capture that needs it (Task 18) is
-    not written, and wiring it in is that task's step.
+    Nothing calls this at runtime yet: the USV capture that needs it is
+    not written yet.
     """
     usv = getattr(stream, "usv", None)
     if usv is None:

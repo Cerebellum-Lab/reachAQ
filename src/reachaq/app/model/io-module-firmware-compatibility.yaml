@@ -7,7 +7,7 @@ images:
     timekeeper_node: 8
     timekeeper_capabilities: 0x37
     listener_capabilities: 0x17
-    hardware_release: feat/io-module-firmware d9d4a02 (unreleased)
+    hardware_release: feat/io-module-firmware 0b366a7 (unreleased)
     qualification_status: hardware_pending
     limitations:
-      - Nothing has run on a board yet; H1 Tasks 9-11 and this plan's Task 19 qualify it.
+      - Nothing has run on a board yet. The firmware's hardware checks and a rig run with the module qualify it.
