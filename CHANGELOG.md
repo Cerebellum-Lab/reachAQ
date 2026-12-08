@@ -8,6 +8,18 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Fixed
 
+- **The laser's shutter closes when the NI input stream ends under a pulse.** A
+  board-triggered pulse (Board STIM) runs on that stream's sample clock. If the stream
+  failed while the laser was on, nothing ended the pulse, and the shutter could stay open
+  for the 120 s arm window and more. The laser process now watches the stream itself: the
+  shutter closes about 10 ms after a stream that died or was stopped, and within about
+  0.5 s of one that stalls without an error. Recording goes on without the laser. The
+  current trial is recorded as a hardware error, later board-triggered trials are held
+  until the stream runs again, and the Laser status says why. Once triggered, an output
+  must also end within its waveform plus 0.25 s. See
+  `docs/acquisition/laser-process-safety.md`; the rig still needs
+  `docs/rigs/christielab10-laser-stream-loss-bench.md`.
+- **Test stim no longer reports a failed pulse as completed.**
 - **The pellet is no longer taken for the Triangle when its 3-gon fit collapses.** On a round
   blob OpenCV's polygon fit could shrink to a few percent of the blob's area, which passed the
   pellet as the Triangle in camera2 on christielab10 and gave a wrong 3-view fix at 2.9 px

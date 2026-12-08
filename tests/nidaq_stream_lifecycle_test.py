@@ -525,7 +525,7 @@ def _monitor_thread_log(caplog, process, messages, *, current, **settings):
     # A newer worker, or this one.
     monitor._process = process if current else object()
     with caplog.at_level("WARNING"):
-        monitor._run(process, messages, threading.Event(), time.perf_counter())
+        monitor._run(process, messages, threading.Event(), time.perf_counter(), 0)
     return monitor
 
 
@@ -1286,11 +1286,11 @@ def _hold_the_next_workers_ready(monitor):
     run = monitor._run
     gated = []
 
-    def run_with_its_ready_held(process, message_queue, stop_event, started):
+    def run_with_its_ready_held(process, message_queue, *args):
         if not gated:
             gated.append(process)
             message_queue = _ReadyHeldBack(message_queue, held, release, dropped)
-        return run(process, message_queue, stop_event, started)
+        return run(process, message_queue, *args)
 
     monitor._run = run_with_its_ready_held
     return held, release, dropped

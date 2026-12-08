@@ -52,7 +52,26 @@ def read_log(path):
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def open_fake_controller(configuration, *, log_path, block_wait=True):
+def timing_plan():
+    """A plan that clocks a triggered output from the input stream."""
+    from reachaq.core import NidaqTimingPlan
+    return NidaqTimingPlan(
+        requested_mode="auto", resolved_mode="backplane", is_valid=True,
+        master_device="PXI1Slot5", sample_clock_source="/PXI1Slot5/ai/SampleClock",
+        sample_clock_rate_hz=10_000.0, hardware_output_devices=("PXI1Slot4",))
+
+
+def stream_clocked_pulse(duration_ms=400.0):
+    """A trial's board-triggered pulse on laser 1, with a trial's arm window."""
+    from reachaq.device import LaserChannelId, LaserPulseTrain, LaserSynchronizedPulseTrain
+    return LaserSynchronizedPulseTrain(
+        pulse_trains=(LaserPulseTrain(
+            channel_id=LaserChannelId.LASER_1, amplitude_volts=2.5,
+            duration_ms=duration_ms),),
+        trigger_source="/PXI1Slot4/PXI_Trig0", wait=False, timeout_seconds=125.0)
+
+
+def open_fake_controller(configuration, *, log_path, block_wait=True, stream_clock=None):
     """NidaqLaserController over a FakeDaqmx whose writes and aborts go to `log_path`."""
     fake = _fake_daqmx_module()
     daq = fake.FakeDaqmx(block_wait=block_wait)
@@ -77,7 +96,13 @@ def open_fake_controller(configuration, *, log_path, block_wait=True):
     fake.FakeTask.control = logged_control
     from reachaq.device import nidaq_laser
     nidaq_laser._load_nidaqmx = lambda: daq
-    controller = nidaq_laser.NidaqLaserController(configuration)
+    if stream_clock is None:
+        controller = nidaq_laser.NidaqLaserController(configuration)
+    else:
+        nidaq_laser.apply_reference_clock = lambda *args, **kwargs: None
+        controller = nidaq_laser.NidaqLaserController(
+            configuration, timing_plan=timing_plan(), feedback_reader=lambda channel: 0.0,
+            stream_clock=stream_clock)
     set_command_voltage = controller.set_command_voltage
 
     def set_command_voltage_or_raise(channel_id, volts):

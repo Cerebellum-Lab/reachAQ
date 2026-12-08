@@ -28,6 +28,12 @@ from reachaq.core.multiproc import get_nidaq_mp_ctx
 from reachaq.core.project import ProjectDependentProtocol
 from reachaq.device import NidaqSignalStreamController
 from reachaq.device.nidaq_input_backend import make_nidaq_input_backend
+from reachaq.device.nidaq_stream_clock import (
+    DIED,
+    STOPPED,
+    NidaqStreamClock,
+    NidaqStreamClockStamps,
+)
 from reachaq.app.model.nidaq_sample_ring import SharedNidaqSampleRing
 from reachaq.app.model.nidaq_channel_plan import with_display_channels
 from reachaq.app.model.nidaq_discovery import discover_nidaq_devices
@@ -96,15 +102,17 @@ def _nidaq_signal_stream_worker(
     message_queue,
     sample_ring,
     stop_event,
-    log_dict_config,
+    stamps,
 ) -> None:
     """Own every NI-DAQmx call in a disposable process.
 
     Loading the NI Linux runtime can hang or terminate the interpreter.  Keeping
     that native boundary out of the Qt process ensures either failure is reported
     without taking the application UI with it.
+
+    `stamps` (NidaqStreamClockStamps) tells the laser, whichever process it is
+    in, that the sample clock runs: a board-triggered pulse is clocked by it.
     """
-    del log_dict_config  # retained in the worker signature for injected test workers
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     root_logger = logging.getLogger()
     root_logger.handlers = [_NidaqWorkerLogHandler(message_queue)]
@@ -119,12 +127,17 @@ def _nidaq_signal_stream_worker(
             hardware_class=NidaqSignalStreamController,
         )
         controller.start()
+        stamps.read()
         _put_worker_message(message_queue, (_WORKER_READY, None))
         while not stop_event.is_set():
             block = controller.read_chunk()
+            stamps.read()
             if block.sample_count > 0:
                 sample_ring.write_block(block)
     except BaseException as exc:
+        # First: the laser's shutter waits for this, and the messages and the
+        # close below can each take long.
+        stamps.failed()
         message = str(exc) or exc.__class__.__name__
         logger.exception("NI-DAQ signal stream worker failed")
         _put_worker_message(message_queue, (_WORKER_ERROR, message))
@@ -178,8 +191,13 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
         self._process = None
         self._message_queue = None
         self._process_stop_event = None
+        #: The stream_clock generation of the worker held.
+        self._stream_generation = 0
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
+        #: Whether the stream's sample clock runs, for the laser, whose
+        #: board-triggered pulses run on it; one for every start.
+        self.stream_clock = NidaqStreamClock(self._mp_ctx)
         self._is_starting = False
         self._is_running = False
         self._status_message = "NI-DAQ signal stream disabled"
@@ -542,6 +560,8 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                 stop_event = self._mp_ctx.Event()
                 sample_ring = self.sample_ring
                 sample_ring.reset()
+                generation = self.stream_clock.begin(
+                    configuration.read_chunk_size / configuration.sample_rate_hz)
                 process = self._mp_ctx.Process(
                     target=self._worker_target,
                     name="nidaq-signal-stream",
@@ -551,7 +571,7 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                         message_queue,
                         sample_ring,
                         stop_event,
-                        None,
+                        NidaqStreamClockStamps(self.stream_clock, generation),
                     ),
                     daemon=True,
                 )
@@ -577,12 +597,13 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
             self._process = process
             self._message_queue = message_queue
             self._process_stop_event = stop_event
+            self._stream_generation = generation
             self._set_error("")
             self._set_status("Starting NI-DAQ signal stream...")
             self._set_starting(True)
             thread = threading.Thread(
                 target=self._run,
-                args=(process, message_queue, stop_event, started),
+                args=(process, message_queue, stop_event, started, generation),
                 name="nidaq_signal_monitor",
                 daemon=True,
             )
@@ -600,6 +621,9 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                 self._set_starting(False)
                 self._set_running(False)
                 return
+            # Before the worker is asked to: a laser pulse running on the
+            # stream's clock is ended as the clock goes, not after it.
+            self.stream_clock.mark_ended(self._stream_generation, STOPPED)
             self._set_status("Stopping NI-DAQ signal stream...")
             if stop_event is not None:
                 stop_event.set()
@@ -661,7 +685,9 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
             if self._process is None and reason:
                 self._set_status(reason)
 
-    def _run(self, process, message_queue, stop_event, started: float) -> None:
+    def _run(
+        self, process, message_queue, stop_event, started: float, generation: int,
+    ) -> None:
         worker_error = ""
         ready = False
         unexpected_exit = False
@@ -720,6 +746,11 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                         worker_error = message
                     self._log_worker_message(
                         process, "NI-DAQ signal stream worker error: %s", message)
+                    # Told now: the worker goes on to close its tasks, and a
+                    # driver hung in that left the stream reading "running".
+                    with self._lock:
+                        if process is self._process:
+                            self._set_error(worker_error)
                 elif kind == _WORKER_LOG:
                     level, logger_name, message, always_console = payload
                     extra = {ALWAYS_CONSOLE_LOG_ATTRIBUTE: True} if always_console else None
@@ -741,12 +772,16 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                         extra=extra,
                     )
                 elif kind == _WORKER_STOPPED:
+                    self.stream_clock.mark_ended(generation, STOPPED)
                     process.join(timeout=0.5)
                     break
         except Exception as exc:
             worker_error = str(exc) or exc.__class__.__name__
             logger.exception("Failed while monitoring NI-DAQ signal stream worker")
         finally:
+            # A worker that crashed or was killed could not mark it itself.
+            self.stream_clock.mark_ended(
+                generation, STOPPED if stop_event.is_set() else DIED)
             if process.is_alive():
                 stop_event.set()
                 process.terminate()

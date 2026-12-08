@@ -1117,7 +1117,7 @@ def test_a_line_started_before_a_cancel_is_logged_as_running(held, caplog):
 def test_the_aborts_filter_is_not_shadowed_by_a_later_catch_all(held):
     # The filter was added only when absent: a catch-all set after it, in
     # front of it, then showed 200010 again, whatever controller came next.
-    NidaqLaserController(_routed())
+    NidaqLaserController(_routed()).close()
 
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")

@@ -447,6 +447,10 @@ opened, as Run Pulse's does even with **Close shutter** unticked.
   *"Stim test stim-a on laser 1: STIM3 pulse 1000 us started the waveform on
   /PXI1Slot4/PXI_Trig0, arm to terminal 5003.42 ms"*, the interval running to
   the end of the waveform.
+  This route runs on the NI-DAQ input stream's clock. It is refused while the
+  stream does not run, and a pulse is ended, its shutter closed first, if the
+  stream ends under it; see
+  [laser-process-safety.md](laser-process-safety.md).
 - **Software start:** arms the output, then starts it from the host. Success
   reads *"Stim test stim-s on laser 2: software start, waveform finished
   5002.10 ms after the start request"*.

@@ -7,6 +7,9 @@ reach one function, and a slow import there reads as a worker that never
 became ready.
 """
 
+import os
+import time
+
 from reachaq.app.model.nidaq_discovery import NidaqDevicePorts
 
 
@@ -24,6 +27,42 @@ def idle_worker(_configuration, _timing_plan, message_queue, _sample_ring,
     message_queue.put(("ready", None))
     stop_event.wait(60.0)
     message_queue.put(("stopped", None))
+
+
+def reading_worker(_configuration, _timing_plan, message_queue, _sample_ring,
+                   stop_event, stamps):
+    """Read until asked to stop, stamping each read as the real worker does."""
+    stamps.read()
+    message_queue.put(("ready", None))
+    while not stop_event.wait(0.01):
+        stamps.read()
+    message_queue.put(("stopped", None))
+
+
+def read_error_then_hung_close_worker(_configuration, _timing_plan, message_queue, _sample_ring,
+                                      stop_event, stamps):
+    """Read for 0.5 s, fail, and then hang closing the tasks."""
+    stamps.read()
+    message_queue.put(("ready", None))
+    ends = time.monotonic() + 0.5
+    while time.monotonic() < ends:
+        stamps.read()
+        time.sleep(0.01)
+    stamps.failed()
+    message_queue.put(("error", "the read failed"))
+    time.sleep(60.0)
+
+
+def crashing_worker(_configuration, _timing_plan, message_queue, _sample_ring,
+                    stop_event, stamps):
+    """Read for 0.5 s, then die without a word, as a driver crash does."""
+    stamps.read()
+    message_queue.put(("ready", None))
+    ends = time.monotonic() + 0.5
+    while time.monotonic() < ends:
+        stamps.read()
+        time.sleep(0.01)
+    os._exit(23)
 
 
 def silent_worker(_configuration, _timing_plan, _message_queue, _sample_ring,
