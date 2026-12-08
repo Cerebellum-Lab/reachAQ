@@ -181,3 +181,32 @@ def test_one_failed_write_of_a_sequences_first_frame_is_tried_again(board, kind,
 
     assert _run(board, kind) == complete
     assert _alive(board)
+
+
+# -- B1-07: where a refused move leaves the axis ------------------------------------------------
+
+@pytest.mark.parametrize("kind, data, name, axes", [
+    (SystemCommandKind.MOVE_Z, 30.0, "move_motor_z", "Z"),
+    (SystemCommandKind.SEND_FIXED_XYZ, None, "fixed_position", "XYZ"),
+    (SystemCommandKind.LOAD_PELLET, None, "move_motor_x", "X"),
+])
+def test_after_a_refused_move_the_next_one_is_given_the_full_travel(board, kind, data, name, axes):
+    device = board.device
+    board.answer(name, -34)  # ERANGE: refused, nothing moved, no stop
+
+    board.refusal_of(board.send(kind, data))
+
+    for axis, motor in zip("XYZ", (Motor.PELLET_X_MOTOR, Motor.PELLET_Y_MOTOR, Motor.PELLET_Z_MOTOR)):
+        assert math.isnan(device._commanded_pos[motor]) == (axis in axes)
+    motor = {"X": Motor.PELLET_X_MOTOR, "Z": Motor.PELLET_Z_MOTOR, "XYZ": Motor.PELLET_Z_MOTOR}[axes]
+    deadline, _end = device._move_deadline(motor, 30.0)
+    assert deadline > device._profile(motor, 30.0)
+    assert "STOP" not in _names(board)
+
+
+def test_a_refused_set_does_not_forget_where_the_axis_is(board):
+    board.answer("set_motor_x", -34)
+
+    board.refusal_of(board.send(SystemCommandKind.SET_X, 30.0))
+
+    assert board.device._commanded_pos[Motor.PELLET_X_MOTOR] == 0.0

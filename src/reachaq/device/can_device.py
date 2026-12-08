@@ -1989,6 +1989,10 @@ class CanDevice(Device):
         not run: nothing moves on its own after a refusal.
         """
         dropped = board_ctx.compound_steps or []
+        if refusal.command_class in _STEPPER_FRAME_CLASSES and refusal.command not in _SET_COMMANDS:
+            # The axes did not reach the target noted when the frame was sent. Where they are is
+            # unknown, so the next move's deadline allows the full travel, as after a stop.
+            self._commanded_pos.update({motor: math.nan for motor in refusal.motors})
         logger.error(
             "board refused %s with %s (%s); context=%s ; resent=%s ; dropping %s remaining step(s): %s",
             refusal.step, refusal.error_name, refusal.error, refusal.token, refusal.resent,
