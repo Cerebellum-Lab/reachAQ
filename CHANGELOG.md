@@ -15,6 +15,27 @@ All notable changes to reachAQ are recorded here. The format follows
   itself, so **the stage can move with nobody asking for it**. Off, it stays stopped until Refresh
   Hardware. An operator's STOP, every other stop, and pellet 2.3.1 always stay stopped. See
   `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
+- **Host support for the CAN IO module**, off by default (`hardware.ioModuleEnabled`,
+  SocketCAN only). It has not run against a real module yet, and the app has no controls for
+  the outputs: they are reached through `HardwareModel.io_outputs`.
+  - **Inputs.** A session records the module's digital reads (`streams/io_digital.csv`) and
+    its 1 kHz analog inputs (`streams/io_analog.h5`). The new `io_module.streams` rule
+    checks both. An enabled module that is missing or failed blocks Record. One that fails
+    during a session does not stop it, but marks it incomplete.
+  - **Outputs.** Every power output needs a maximum on-time, capped by
+    `hardware.ioModulePowerMaxOnSeconds` (10 s). A heartbeat lease that the kernel sends and
+    reachAQ renews keeps outputs on, so they go off by themselves if the app stalls or dies.
+    They are also turned off when a session, System Mode or the CAN connection ends.
+  - **ESTOP.** The module's ESTOP is addressed to it alone, so it never stops or releases the
+    pellet stage. A pellet ESTOP is a broadcast and also turns the module's outputs off.
+  - **Event times.** With a module enabled, device events move to the NI-DAQ timeline where
+    the board clock chain covers them, and the captured times stay. `alignment.json` is then
+    schema 5, and `device.csv` and `pressure.csv` gain `board_ni_seconds` (`pressure.csv` also
+    `board_boot_id`). Without a module these files keep schema 4 and their columns.
+
+  See `docs/acquisition/session-recording-and-synchronization.md`.
+- **A USV microphone channel can be validated** against the PXI-6221's single 250 kS/s analog
+  input (`nidaqStream.usv`). Nothing records it yet.
 
 ### Changed
 

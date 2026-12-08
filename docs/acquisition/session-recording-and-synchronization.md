@@ -364,8 +364,9 @@ rows out of order, and fail `events.alignment` and `events.frames` with
 `event_timing_confidence` says which it is: `board_clock_chain` with `nidaq_chain`
 where the clock chain covers the row, `board_clock_affine` with `board_timestamp`
 for a board-aligned row, else `host_receive_perf_time` with `host_timestamp` (see
-Event-time tiers, under Board clock chain). `board_ni_seconds`, the last column, is
-the row's NI time on the chain, and is blank otherwise. `perf_time` stays as it was
+Event-time tiers, under Board clock chain). Only a session with IO modules uses the
+chain's tier or has the `board_ni_seconds` column, which comes last: the row's NI
+time on the chain, blank otherwise. `perf_time` stays as it was
 captured, so the file's order does not depend on the chain, and a moved
 `event_perf_time` can be out of order by the difference between the tiers.
 
@@ -1337,8 +1338,11 @@ whether there were 100, so a handful of tones that all land is not a pass of the
 acceptance. `p95AbsResidualSeconds` is `null` when the 95th percentile is itself
 a failure. The mean, median and maximum residuals are over the tones that matched.
 
-**Event-time tiers.** Where a board's link is valid and covers a row, the row's
-event time moves to the chain. The tiers, best first:
+**Event-time tiers.** In a session with IO modules, where a board's link is valid and
+covers a row, the row's event time moves to the chain. In any other session no event
+time is rewritten: `boardClockChain` is still recorded when a timekeeper is on the bus,
+without `applied`, and `device.csv` and `pressure.csv` have none of the columns below.
+The tiers, best first:
 
 1. An NI physical edge, for a tone wired to the NI-DAQ: `toneConfirmation`, as it
    always was, read before anything moves.
@@ -1385,9 +1389,11 @@ when `applied` is true. `rows` is the `device.csv` rows moved; `skippedNoLink` a
 reasons. All three are 0 when nothing was applied, and none counts the IO or pressure
 streams, whose own `board_ni_seconds` columns show row by row what happened.
 `crossChecked` is true when at least one board's tones were judged and met the
-target; `enoughTonesForAcceptance` on that board says whether there were enough. The
-field is additive. `schemaVersion` is still 4 here: whether moved event times
-need schema 5 is an open decision (trial rebase, 2026-11-19).
+target; `enoughTonesForAcceptance` on that board says whether there were enough. 
+
+`alignment.json` has `schemaVersion` 5 in a session with IO modules and 4 in any other.
+Schema 5 is schema 4 with `applied`, `ioModule` and `streams.io_digital`, and it tells a
+reader that `event_perf_time` can be the chain's.
 
 `status` is `fitted` when the timekeeper-to-NI link was made, and `unavailable`
 with a `reason` when it was not. It says nothing about a board: a board is usable
@@ -1609,8 +1615,9 @@ off by itself.
 |---|---|---|---|
 | Per-call deadline passes (protocol hung, UI wedged) | Supervisor | Send duty 0, up to 3 tries at 0.25 s; if none is acked, stop the lease, go FAILED, and refuse non-zero (`no_echo`, no lease started) until an off is acked or the boot changes | At the ack; else 0.75 s of tries, then the lease stops, then 2 s: 2.75 s |
 | Caller turns everything to 0 | Ack | Stop the lease after 30 s idle | At the ack |
-| `estop()` from any thread | Caller | Latch, stop the lease, send `ESTOP(1)` 3 times, refuse arming and read FAILED "IO module in ESTOP" until `release_estop()` | About 30 ms if a frame lands; else 2 s |
-| CAN failure, safety shutdown | `HardwareModel._on_can_failure` | `all_power_off`, stop the lease | 2 s |
+| `estop()` from any thread | Caller | Latch, stop the lease, send `ESTOP(1)` 3 times to the module's own address, refuse arming and read FAILED "IO module in ESTOP" until `release_estop()` | About 30 ms if a frame lands; else 2 s |
+| CAN failure, safety shutdown | `HardwareModel._on_can_failure` | Stop a moving pellet stage first, then `all_power_off`, stop the lease | 2 s |
+| System Mode stops | `AppModel.capture_stop` | `all_power_off`, stop the lease. The CAN connection stays open in Idle | At the ack; else 2 s |
 | `disconnect()` or `close()` | `CanDevice` | `all_power_off`, stop the lease, read every duty as 0, then close. Commands end as `disconnected` until the next connect; duty 0 still goes | 2 s |
 | Reader or command thread stale 2 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED | About 4.2 s |
 | No frame from the module for 1 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED "module silent" | Board state unknown; 2 s after its last heartbeat |
@@ -1622,6 +1629,19 @@ off by itself.
 | Bus off | Firmware | Frames cannot arrive | 2 s |
 
 A UI stall or a slow recorder appears nowhere above: neither is in the control path. A whole-process Python stall under about 5 s changes nothing on the board. A longer one switches the outputs off, and when Python resumes, the echo gap reports it.
+
+**ESTOP on a shared bus.** Every board obeys a broadcast `ESTOP`: the pellet stops and
+latches its steppers, and an IO module switches its power outputs off and refuses new
+ones. So the two stops are kept apart:
+
+- An IO module's `ESTOP` and its release go to that module's address, or to each of
+  addresses 8 to 11 when no module has been heard from. They never reach the pellet, so
+  they cannot stop its stage or release one the host has stopped.
+- The pellet's `ESTOP` and its release are still broadcasts. Pellet 2.4.0 is normally
+  stopped with `STEPPER_STOP`, which an IO module does not handle. With older pellet
+  firmware, or when `ESTOP` is the fallback, a pellet stop also turns the IO modules'
+  power outputs off. The host learns of it from the next refused `PWM_SET` (`-EPERM`),
+  and until then it can report a duty that is already off.
 
 Four details behind the table:
 
