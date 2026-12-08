@@ -64,7 +64,8 @@ FAILURES = {
     "in ESTOP": (
         dict(estop_latched=True),
         "IO module in ESTOP",
-        "Module 8 is in ESTOP. Power outputs stay off until the ESTOP is released.",
+        "Module 8 is in ESTOP. Power outputs stay off until the ESTOP is released. "
+        "If the pellet stage was stopped, homing it releases the module too.",
     ),
     "outputs may be off": (
         dict(detail="outputs may be off: 2.50 s between the board's heartbeat answers"),
@@ -196,6 +197,8 @@ def test_the_configuration_reaches_the_can_device_and_the_reader_stamp_is_wired(
     names = [call[0] for call in calls.mock_calls]
     assert names.index("device.set_reader_watchdog") < names.index("connection.request_connect")
     assert device.set_reader_watchdog.call_args.args[0]() == 123.0
+    # A recovery makes a new device: a pellet ESTOP still in force must reach its modules.
+    assert device.io_modules.broadcast_estop is hardware_model._io_broadcast_estop
 
 
 def test_a_pellet_only_configuration_builds_no_io_modules(hardware_model, monkeypatch):

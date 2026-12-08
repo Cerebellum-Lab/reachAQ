@@ -296,6 +296,9 @@ class IoModuleControl:
         self._period_us: Optional[int] = None
         self._board_fault = False
         self._estop_latched = False
+        #: The latch is from this host's ``estop``, so only ``release_estop`` takes it off. Otherwise it
+        #: came with a broadcast, the pellet's, and the pellet's release takes it off.
+        self._estop_ordered = False
         # No supervisor is left to end a command: see end_pending.
         self._closed = False
         #: When each of the last new boots was seen, as far back as ``RESET_WINDOW_S``.
@@ -365,6 +368,7 @@ class IoModuleControl:
         The frame is addressed to this module. A broadcast would also stop and latch the pellet's
         steppers, and only ``CanDevice`` may do that.
         """
+        self._estop_ordered = True
         self._estop_latched = True
         self.lease.stop()
         self._duties = [0] * len(self._duties)  # one assignment, so it needs no lock
@@ -386,16 +390,60 @@ class IoModuleControl:
         """
         waiting = []
         with self._send_lock:
-            was_latched = self._estop_latched
+            was_latched, was_ordered = self._estop_latched, self._estop_ordered
             if was_latched:
                 with self._lock:
                     waiting = list(self._awaiting_echo)
                     self._awaiting_echo.clear()
-            self._estop_latched = False
+            self._estop_latched = self._estop_ordered = False
             if not self._send_estop(False) and was_latched:
                 self._estop_latched = True
+                self._estop_ordered = self._estop_ordered or was_ordered
         for order in waiting:
             self._refuse(order.command, order.channel, order.request, IoRefusal.ESTOP_LATCHED, future=order.future)
+
+    def note_broadcast_estop(self) -> None:
+        """A broadcast ESTOP, the pellet's, has gone out. This board obeys it too: every power output
+        goes off, and a non-zero duty is refused until a release. So the host holds it as stopped from
+        now on, and its lease stops, in case this board missed the frame. Nothing is sent.
+
+        Called on the thread that stopped the pellet. It takes neither of the control's locks.
+        """
+        self._estop_latched = True
+        self.lease.stop()
+        self._duties = [0] * len(self._duties)  # one assignment, so it needs no lock
+        logger.warning("IO module %d: stopped by the pellet's ESTOP, which is a broadcast. Its power outputs "
+                       "are off, and stay off after the release until a caller asks", self.board.address)
+        self.wake_supervisor()
+
+    def note_broadcast_release(self) -> None:
+        """The pellet's ESTOP release has gone out. It is a broadcast too, so this board has come out of
+        ESTOP. Its outputs stay off (README), no lease starts, and what was asked for before ends refused.
+
+        A module this host stopped with ``estop`` stays stopped: the board is told again at once. Until
+        that frame lands the host's latch refuses every non-zero duty, and no lease runs.
+
+        Called on the CAN command thread, which must not wait on a blocked send, so the send lock is not
+        taken, as ``release_estop`` does. A non-zero decided before the stop can then still reach the
+        board after the release. Its output is due off now, and the supervisor sends that behind it.
+        """
+        if self._estop_ordered:
+            self._start_estop_frames()
+            return
+        with self._lock:
+            waiting = list(self._awaiting_echo) if self._estop_latched else []
+            if self._estop_latched:
+                self._awaiting_echo.clear()
+                now = self._now()
+                for pwm_channel, in_flight in enumerate(self._nonzero_in_flight):
+                    if in_flight:
+                        self._deadlines[pwm_channel] = _Deadline(now)
+            self._estop_latched = False
+        for order in waiting:
+            self._refuse(order.command, order.channel, order.request, IoRefusal.ESTOP_LATCHED, future=order.future)
+        if self._estop_ordered:  # an estop came meanwhile
+            self._estop_latched = True
+        self.wake_supervisor()
 
     def on_board_reset(self, boot_id: int) -> None:
         """The board has reset (to ``boot_id``). It boots with every output off and has forgotten

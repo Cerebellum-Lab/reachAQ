@@ -175,6 +175,9 @@ class IoModuleBank:
         self.jc = jc
         self.channel_map = channel_map
         self.max_on_cap_s = max_on_cap_s
+        #: Set while a broadcast ESTOP, the pellet's, is in force, for a module not yet heard from. The
+        #: owner can replace it with one that outlives the connection.
+        self.broadcast_estop = threading.Event()
         self._boards: Dict[int, IoModule] = {}
         self._boards_lock = threading.Lock()
         self._handlers: Dict[int, Callable[[IoModule, JerryCANMsg], Optional[Source]]] = {
@@ -196,6 +199,8 @@ class IoModuleBank:
                 board = self._boards.setdefault(
                     address, IoModule(address, self.jc, self.channel_map, self.max_on_cap_s)
                 )
+            if self.broadcast_estop.is_set():
+                board.control.note_broadcast_estop()
         return board
 
     def boards(self) -> Tuple[IoModule, ...]:
@@ -239,7 +244,26 @@ class IoModuleBank:
                 board.control.release_estop()
             except Exception:  # the other modules must not depend on this one
                 logger.exception("IO module %d: could not release its ESTOP", board.address)
-        return sent and not any(board.control.estop_latched for board in boards)
+        done = sent and not any(board.control.estop_latched for board in boards)
+        if done:
+            self.broadcast_estop.clear()
+        return done
+
+    def note_broadcast(self, asserted: bool) -> None:
+        """The pellet's ESTOP, or its release, has gone out as a broadcast, so every module got it too.
+        It sends no broadcast of its own, and never raises: the pellet's stop must not depend on it."""
+        if asserted:
+            self.broadcast_estop.set()
+        else:
+            self.broadcast_estop.clear()
+        for board in self.boards():
+            try:
+                if asserted:
+                    board.control.note_broadcast_estop()
+                else:
+                    board.control.note_broadcast_release()
+            except Exception:  # the other modules must not depend on this one
+                logger.exception("IO module %d: could not follow the pellet's ESTOP(%d)", board.address, asserted)
 
     def _estop_every_address(self, enable: bool) -> bool:
         """One ESTOP frame to each address an IO module can have. Whether all went: it has no ACK, so nothing

@@ -1640,8 +1640,16 @@ ones. So the two stops are kept apart:
 - The pellet's `ESTOP` and its release are still broadcasts. Pellet 2.4.0 is normally
   stopped with `STEPPER_STOP`, which an IO module does not handle. With older pellet
   firmware, or when `ESTOP` is the fallback, a pellet stop also turns the IO modules'
-  power outputs off. The host learns of it from the next refused `PWM_SET` (`-EPERM`),
-  and until then it can report a duty that is already off.
+  power outputs off. The host follows it as the frame goes out: every module reads
+  "IO module in ESTOP" with its duties 0 and its lease stopped. That includes a module
+  first heard from later, or on a new connection after a CAN recovery.
+- The pellet's release, sent before the operator's Home and before the home of a new
+  connection, takes a module out of that ESTOP. Nothing comes back on: the firmware
+  keeps every duty at 0, and the host starts no lease and drops what was asked for
+  before. An output needs a new command.
+- A module stopped with the host's own `io_estop` stays stopped through a pellet
+  release. The host keeps its latch and sends the module its `ESTOP` again. Only
+  `io_release_estop` releases it.
 
 Four details behind the table:
 

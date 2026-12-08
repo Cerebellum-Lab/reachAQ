@@ -95,7 +95,8 @@ def _io_module_faults(state: IoModuleState, verdict: Optional[FirmwareCompatibil
     if state.estop_latched:
         faults.append(IoModuleFault(
             address, "estop_latched", "IO module in ESTOP",
-            f"Module {address} is in ESTOP. Power outputs stay off until the ESTOP is released.",
+            f"Module {address} is in ESTOP. Power outputs stay off until the ESTOP is released. "
+            "If the pellet stage was stopped, homing it releases the module too.",
         ))
     if _OUTPUTS_MAY_BE_OFF in state.detail:
         faults.append(IoModuleFault(
@@ -407,6 +408,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._io_module_verdicts: Dict[int, FirmwareCompatibility] = {}
         # An ESTOP in force, for a module not yet seen when it came: see io_outputs.
         self._io_estop_latched = False
+        # The pellet's ESTOP is in force, and so the modules' too. Outlives a connection, as the boards' latch does.
+        self._io_broadcast_estop = threading.Event()
         self._color_led: Optional[ColorLed] = None
 
         self._device_ack_timeout_engaged = False
@@ -1433,6 +1436,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         if self._io_module_enabled:
             # Only the IO modules' supervisor reads it.
             can_device.set_reader_watchdog(lambda: device_conn.watchdog_reader_perf_c)
+            if can_device.io_modules is not None:
+                can_device.io_modules.broadcast_estop = self._io_broadcast_estop
         self._can_is_emulation = isinstance(
             can_device.device_interface, EmulationInterface,
         )

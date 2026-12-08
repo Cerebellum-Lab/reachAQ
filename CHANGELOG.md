@@ -27,7 +27,9 @@ All notable changes to reachAQ are recorded here. The format follows
     reachAQ renews keeps outputs on, so they go off by themselves if the app stalls or dies.
     They are also turned off when a session, System Mode or the CAN connection ends.
   - **ESTOP.** The module's ESTOP is addressed to it alone, so it never stops or releases the
-    pellet stage. A pellet ESTOP is a broadcast and also turns the module's outputs off.
+    pellet stage. A pellet ESTOP is a broadcast and also turns the module's outputs off. The
+    module then shows as in ESTOP until the pellet's release, and no output comes back on
+    without a new command.
   - **Event times.** With a module enabled, device events move to the NI-DAQ timeline where
     the board clock chain covers them, and the captured times stay. `alignment.json` is then
     schema 5, and `device.csv` and `pressure.csv` gain `board_ni_seconds` (`pressure.csv` also
