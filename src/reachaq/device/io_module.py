@@ -22,8 +22,8 @@ from .device_interface import (IoAnalogBlock, IoAnalogStopped, IoCommandResult, 
 from .io_module_control import IoModuleControl
 from .io_module_heartbeat import HeartbeatLease
 from .io_module_monitors import AnalogStop, AnalogStreamMonitor, PulseTracker
-from .io_module_protocol import (IO_MODULE_BOARD_TYPE, NUCLEO_H1_CHANNEL_MAP, IoChannelMap,
-                                 decode_analog_flags)
+from .io_module_protocol import (IO_MODULE_ADDRESSES, IO_MODULE_BOARD_TYPE, NUCLEO_H1_CHANNEL_MAP,
+                                 IoChannelMap, decode_analog_flags)
 from .socketcan_jerrycan import JerryCANCmdType, JerryCANMsg, JerryCANTimestampKind
 
 logger = logging.getLogger(__name__)
@@ -214,11 +214,12 @@ class IoModuleBank:
 
     def estop_all(self, reason: str) -> None:
         """Stop every module's power outputs, and refuse non-zero duties until ``release_estop_all``.
-        The frame is a broadcast, but the latch and the lease are each module's, so each is told.
-        With none seen one frame still goes, for a module on the bus not yet heard from."""
+        Each is sent its own frame, never a broadcast, which would also stop the pellet's steppers.
+        With none seen one frame still goes to each address a module can have, for one on the bus
+        not yet heard from."""
         boards = self.boards()
         if not boards:
-            self._broadcast_estop(True)
+            self._estop_every_address(True)
         for board in boards:
             try:
                 board.control.estop(reason)
@@ -228,11 +229,11 @@ class IoModuleBank:
     def release_estop_all(self) -> bool:
         """Tell every module it may accept a non-zero duty again. This turns nothing on. Whether it is
         done: no module is left latched (a frame that could not go leaves its latch), or, with none seen,
-        the one frame went."""
+        the frame to each address went."""
         boards = self.boards()
         sent = True
         if not boards:
-            sent = self._broadcast_estop(False)
+            sent = self._estop_every_address(False)
         for board in boards:
             try:
                 board.control.release_estop()
@@ -240,16 +241,21 @@ class IoModuleBank:
                 logger.exception("IO module %d: could not release its ESTOP", board.address)
         return sent and not any(board.control.estop_latched for board in boards)
 
-    def _broadcast_estop(self, enable: bool) -> bool:
-        """One ESTOP frame, for no module in particular. Whether it went: it has no ACK, so nothing else will say."""
-        try:
-            rc = self.jc.EStop(enable)
-        except Exception:  # the transport returns -errno, but python-can raises its own
-            logger.exception("ESTOP(%d) was not sent", enable)
-            return False
-        if rc != 0:
-            logger.error("ESTOP(%d) was not sent (error %d)", enable, rc)
-        return rc == 0
+    def _estop_every_address(self, enable: bool) -> bool:
+        """One ESTOP frame to each address an IO module can have. Whether all went: it has no ACK, so nothing
+        else will say."""
+        sent = True
+        for address in IO_MODULE_ADDRESSES:
+            try:
+                rc = self.jc.EStop(enable, address)
+            except Exception:  # the transport returns -errno, but python-can raises its own
+                logger.exception("ESTOP(%d) was not sent to address %d", enable, address)
+                sent = False
+                continue
+            if rc != 0:
+                logger.error("ESTOP(%d) was not sent to address %d (error %d)", enable, address, rc)
+                sent = False
+        return sent
 
     def translate(self, message: JerryCANMsg) -> Optional[Source]:
         """Read one frame from an IO module. Returns its Source, or None when it is consumed or ignored."""

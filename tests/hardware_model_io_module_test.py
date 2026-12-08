@@ -644,16 +644,17 @@ def test_estop_acts_on_every_seen_module(hardware):
     for board in device.io_modules.boards():
         assert board.control.estop_latched
         board.control.lease.stop.assert_called()
-    assert device.jc.EStop.call_args_list == [mock.call(True)] * 6
+    # Two threads send, so in no set order.
+    assert sorted(call.args for call in device.jc.EStop.call_args_list) == [(True, 8)] * 3 + [(True, 9)] * 3
     device.jc.PwmSet.assert_not_called()
 
 
-def test_estop_with_no_module_seen_sends_one_broadcast(hardware):
+def test_estop_with_no_module_seen_goes_to_each_module_address_and_never_to_the_pellet(hardware):
     hardware._can_device = _Device()
 
     hardware.io_estop("operator")
 
-    hardware._can_device.jc.EStop.assert_called_once_with(True)
+    assert hardware._can_device.jc.EStop.call_args_list == [mock.call(True, address) for address in range(8, 12)]
 
 
 def test_estop_with_no_bus_never_raises_and_is_remembered(hardware_model):
@@ -664,7 +665,7 @@ def test_estop_with_no_bus_never_raises_and_is_remembered(hardware_model):
     device = hardware_model._can_device = _Device(8)
     assert hardware_model.io_outputs().estop_latched
     _estop_frames_done()
-    device.jc.EStop.assert_called_with(True)
+    device.jc.EStop.assert_called_with(True, 8)
 
 
 def test_estop_never_raises(hardware, caplog):
@@ -709,7 +710,7 @@ def test_release_acts_on_every_module_and_turns_nothing_on(hardware):
 
     hardware.io_release_estop()
 
-    assert device.jc.EStop.call_args_list == [mock.call(False)] * 2
+    assert device.jc.EStop.call_args_list == [mock.call(False, 8), mock.call(False, 9)]
     assert not hardware.io_outputs(8).estop_latched
     assert not hardware.io_outputs(9).estop_latched
     device.jc.PwmSet.assert_not_called()
@@ -717,14 +718,14 @@ def test_release_acts_on_every_module_and_turns_nothing_on(hardware):
     assert not hardware.io_outputs(10).estop_latched
 
 
-def test_release_with_no_module_seen_sends_one_broadcast(hardware):
+def test_release_with_no_module_seen_goes_to_each_module_address_and_never_to_the_pellet(hardware):
     hardware._can_device = _Device()
     hardware.io_estop("operator")
     hardware._can_device.jc.EStop.reset_mock()
 
     hardware.io_release_estop()
 
-    hardware._can_device.jc.EStop.assert_called_once_with(False)
+    assert hardware._can_device.jc.EStop.call_args_list == [mock.call(False, address) for address in range(8, 12)]
     hardware._can_device.io_modules.board(8)
     assert not hardware.io_outputs().estop_latched
 
@@ -756,7 +757,7 @@ def test_release_with_no_bank_to_carry_it_stays_latched(hardware_model, modules)
     device = hardware_model._can_device = _Device(8)
     assert hardware_model.io_outputs().estop_latched
     _estop_frames_done()
-    device.jc.EStop.assert_called_with(True)
+    device.jc.EStop.assert_called_with(True, 8)
 
 
 def test_release_with_no_module_seen_stays_latched_if_its_frame_cannot_go(hardware):
@@ -773,6 +774,33 @@ def test_release_with_no_module_seen_stays_latched_if_its_frame_cannot_go(hardwa
 
 
 # --- What turns the outputs off ------------------------------------------------------------------
+
+@pytest.mark.parametrize("path", ["failure", "shutdown"])
+def test_a_moving_stage_is_stopped_before_the_outputs_go_off(hardware, monkeypatch, path):
+    # The offs can wait on a blocked socket, and nothing on an older pellet board stops a stepper by itself.
+    order = []
+    hardware._run_can_recovery = mock.Mock()
+    hardware._disconnect_transport = mock.Mock()
+    hardware._reset_socketcan = mock.Mock()
+    monkeypatch.setattr(hardware, "estop_if_moving", lambda reason: order.append("pellet stop"))
+    monkeypatch.setattr(hardware._can_device.io_modules, "stop_all", lambda reason: order.append("IO off"))
+
+    if path == "failure":
+        hardware._on_can_failure(CanFailure(CanFailureKind.COMMAND, "test"))
+    else:
+        hardware._run_safety_shutdown("test")
+
+    assert order == ["pellet stop", "IO off"]
+
+
+def test_without_io_modules_a_failure_adds_no_pellet_stop(hardware_model, monkeypatch):
+    stopped = []
+    monkeypatch.setattr(hardware_model, "estop_if_moving", stopped.append)
+
+    hardware_model._io_power_off_after_pellet_stop("test")
+
+    assert stopped == []
+
 
 def test_can_failure_turns_outputs_off(hardware, monkeypatch):
     device = hardware._can_device
@@ -1243,10 +1271,17 @@ def test_the_real_start_and_stop_of_system_mode_set_the_status(rig):
     assert rig.status().state is SubsystemState.READY
     assert rig.status().required_for_recording is True
 
+    stop_all = rig.device.io_modules.stop_all = mock.Mock(wraps=rig.device.io_modules.stop_all)
     rig.app.capture_stop()
 
+    # The board stays connected in Idle, so no disconnect turns the outputs off: the stop does.
+    stop_all.assert_called_once_with("System Mode stopped")
     assert rig.status().state is SubsystemState.STOPPED
-    assert rig.status().reason == "CAN connection stopped"
+    assert rig.status().reason == "CAN connection stopped"  # the fixture has no connection
+    assert set(rig.hardware.io_module_states) == {8}
+
+    rig.hardware.disconnect()
+
     assert rig.hardware.io_module_states == {}
 
 

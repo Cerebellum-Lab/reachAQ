@@ -2234,7 +2234,10 @@ class CanDevice(Device):
         # Next, with the bus and both CAN threads still up: every IO output off, every lease stopped.
         supervisor, self._io_supervisor = self._io_supervisor, None
         if supervisor is not None:
-            supervisor.stop("disconnect")
+            try:
+                supervisor.stop("disconnect")
+            except Exception:  # the pellet's teardown below must not depend on the IO modules
+                logger.exception("Could not stop the IO module supervisor")
         with self._disconnect_lock:
             self._want_exit.set()
             with self._command_execution_lock:

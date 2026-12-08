@@ -1793,7 +1793,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     def _run_safety_shutdown(self, reason: str) -> None:
         logger.critical("Starting CAN safety shutdown: %s", reason)
         # Before anything that can wait: closing the transport needs the lifecycle lock.
-        self.io_all_power_off(f"CAN safety shutdown: {reason}")
+        self._io_power_off_after_pellet_stop(f"CAN safety shutdown: {reason}")
         self._emit_device_event(
             "state",
             "safety_shutdown_start",
@@ -2160,6 +2160,22 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         except Exception:
             logger.exception("Could not turn the IO modules' outputs off (%s)", reason)
 
+    def _io_power_off_after_pellet_stop(self, reason: str) -> None:
+        """io_all_power_off on a failure path, with the pellet's stop first when the stage may be moving.
+
+        The offs can wait on a blocked socket, and a failure's teardown stops the stage only after
+        this returns. An IO output goes off by itself when its lease runs out. A stepper on an
+        older pellet board does not stop by itself. With no IO modules this does nothing, and the
+        teardown's own stop is the only one, as before.
+        """
+        if self._io_module_bank() is None:
+            return
+        try:
+            self.estop_if_moving(reason)
+        except Exception:
+            logger.exception("Pellet stop before the IO modules' outputs went off failed")
+        self.io_all_power_off(reason)
+
     def io_estop(self, reason: str) -> None:
         """Stop every IO module's power outputs, and refuse non-zero duties until ``io_release_estop``,
         on modules not seen yet and connections not made yet too. TTL outputs are not touched: a
@@ -2306,7 +2322,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
     def _on_can_failure(self, failure: CanFailure) -> None:
         # First: the diagnostics below run a subprocess, and an output must not wait for them.
-        self.io_all_power_off(f"CAN failure: {failure.error}")
+        self._io_power_off_after_pellet_stop(f"CAN failure: {failure.error}")
         if (
             failure.kind in {
                 CanFailureKind.TRANSPORT,

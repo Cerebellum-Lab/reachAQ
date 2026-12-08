@@ -221,8 +221,8 @@ class FakeJc:
         self.estops = []
         self.on_estop = None
 
-    def EStop(self, enable):
-        return SocketCanJerryCAN.EStop(self, enable)  # the real one says where the frame goes
+    def EStop(self, enable, dst_id):
+        return SocketCanJerryCAN.EStop(self, enable, dst_id)  # the real one says where the frame goes
 
     def SendMessage(self, message, dst_id):
         self.estops.append((dst_id, message.type, message.estop.rsvd))
@@ -2070,8 +2070,9 @@ def test_no_send_can_land_between_the_quiet_check_and_the_stop():
 
 # --- ESTOP --------------------------------------------------------------------------------------
 
-ESTOP_ON = (0x1F, JerryCANCmdType.ESTOP, 1)
-ESTOP_OFF = (0x1F, JerryCANCmdType.ESTOP, 0)
+# To the module alone: the pellet obeys a broadcast one too, and would stop and latch its stage.
+ESTOP_ON = (8, JerryCANCmdType.ESTOP, 1)
+ESTOP_OFF = (8, JerryCANCmdType.ESTOP, 0)
 
 
 def _estop_frames_done():
@@ -2116,7 +2117,7 @@ def test_estop_does_not_wait_for_a_blocked_send():
     entered, unblock = threading.Event(), threading.Event()
     senders = []
 
-    def blocked(enable):
+    def blocked(enable, dst_id):
         senders.append(threading.current_thread())
         entered.set()
         unblock.wait(5.0)
@@ -2207,7 +2208,7 @@ def test_estop_frames_that_fail_do_not_stop_the_rest_and_are_logged(caplog):
     module = _power_module()
     tries = []
 
-    def failing(enable):
+    def failing(enable, dst_id):
         tries.append(enable)
         if len(tries) == 1:
             return -105
@@ -2247,7 +2248,7 @@ def test_a_request_from_before_a_stop_is_never_sent_after_the_release():
 
 
 def test_a_release_with_no_latch_leaves_a_request_waiting():
-    # ESTOP is a broadcast, so a module can be released that was never stopped. Nothing refused this one.
+    # The release goes to every module, so one can be released that was never stopped. Nothing refused this one.
     module = _power_module(armed=False)
     waiting = module.control.set_power("PWR1", 2500, max_on_s=5.0)
 
@@ -2295,7 +2296,7 @@ def test_a_stop_wakes_the_supervisor():
 def test_a_release_that_cannot_be_sent_makes_no_latch_that_was_not_there(caplog):
     module = _power_module()
     _turned_on(module)
-    module.jc.EStop = lambda enable: -105
+    module.jc.EStop = lambda enable, dst_id: -105
 
     with caplog.at_level(logging.ERROR):
         module.control.release_estop()
@@ -2310,7 +2311,7 @@ def test_a_release_that_cannot_be_sent_does_not_clear_a_stop_that_came_during_it
     module = _power_module()
     sends = []
 
-    def fails_with_a_stop_arriving(enable):
+    def fails_with_a_stop_arriving(enable, dst_id):
         sends.append(enable)
         if len(sends) == 1:
             module.control.estop("operator")
@@ -2329,7 +2330,7 @@ def test_a_release_that_cannot_be_sent_keeps_the_latch(caplog):
     module = _power_module()
     module.control.estop("operator")
     _estop_frames_done()
-    module.jc.EStop = lambda enable: -105
+    module.jc.EStop = lambda enable, dst_id: -105
 
     with caplog.at_level(logging.ERROR):
         module.control.release_estop()

@@ -2495,8 +2495,8 @@ class AppModel(ObservableObject):
         return self._stop_recording(RecordingEndingReason.MANUAL_STOP)
 
     def _turn_io_module_outputs_off(self, reason: str) -> None:
-        """Every IO module power output off as a session ends. Its TTL outputs keep their state.
-        Nothing here may get in the way of what is ending the session."""
+        """Every IO module power output off as a session or System Mode ends. Its TTL outputs keep
+        their state. Nothing here may get in the way of what is ending it."""
         try:
             self._hardware.io_all_power_off(reason)
         except Exception:
@@ -11089,6 +11089,9 @@ class AppModel(ObservableObject):
                 else "CAN/pellet controller stopped"
             ),
         )
+        # The IO modules are on that connection, so nothing above has turned their outputs off.
+        if self._hardware.io_module_enabled:
+            self._turn_io_module_outputs_off("System Mode stopped")
         self._set_subsystem_status(
             SubsystemId.CAN_IO_MODULE,
             (
@@ -11096,7 +11099,11 @@ class AppModel(ObservableObject):
                 if self._hardware.io_module_enabled
                 else SubsystemState.DISABLED
             ),
-            reason="CAN connection stopped",
+            reason=(
+                "System Mode stopped; power outputs off"
+                if self._hardware.connected
+                else "CAN connection stopped"
+            ),
         )
 
         for camera in self._cameras:

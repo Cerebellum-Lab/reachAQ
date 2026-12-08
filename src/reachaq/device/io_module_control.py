@@ -362,7 +362,8 @@ class IoModuleControl:
         caller or the others. The supervisor then refuses what is waiting for the echo, without waiting
         for its tick.
 
-        ESTOP is a broadcast. Every IO module on the bus gets it, and the pellet ignores it.
+        The frame is addressed to this module. A broadcast would also stop and latch the pellet's
+        steppers, and only ``CanDevice`` may do that.
         """
         self._estop_latched = True
         self.lease.stop()
@@ -375,7 +376,8 @@ class IoModuleControl:
     def release_estop(self) -> None:
         """Tell the board it may accept a non-zero duty again, once. This turns nothing on and starts
         no lease: the outputs stay off until a caller asks. A latch stays if the frame cannot go, and a
-        module that had none does not get one: ESTOP is a broadcast, so this is also called for those.
+        module that had none does not get one: every module is released, stopped or not. Like the stop,
+        it is addressed to this module, so it cannot release a pellet stage the host has stopped.
 
         What is still waiting for the echo was asked for before the stop, and no tick may have come
         since to refuse it, so it ends here: it must not go out after this. A frame already on its way
@@ -680,7 +682,7 @@ class IoModuleControl:
     def _send_estop(self, enable: bool) -> bool:
         """One ESTOP frame. Whether it went: it has no ACK, so nothing else will ever say."""
         try:
-            rc = self._jc.EStop(enable)
+            rc = self._jc.EStop(enable, self.board.address)
         except Exception as exc:  # the transport returns -errno, but python-can raises its own
             rc = _send_error(exc)
         if rc != 0:

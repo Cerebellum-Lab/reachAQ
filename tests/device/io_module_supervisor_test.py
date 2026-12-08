@@ -55,8 +55,8 @@ class FakeJc:
         self.time_syncs = []
         self.estops = []
 
-    def EStop(self, enable):
-        self.estops.append(enable)
+    def EStop(self, enable, dst_id):
+        self.estops.append((enable, dst_id))
         return 0
 
     def PwmSet(self, dst_id, channel, duty_permyriad, period_us, uuid):
@@ -1651,12 +1651,12 @@ def test_estop_all_latches_every_board_and_one_failing_does_not_stop_the_rest(ca
     assert "IO module 8" in caplog.text
 
 
-def test_estop_all_with_no_board_seen_sends_one_frame():
+def test_estop_all_with_no_board_seen_sends_a_frame_to_each_address_a_module_can_have():
     jc = FakeJc()
 
     IoModuleBank(jc).estop_all("test")
 
-    assert jc.estops == [True]
+    assert jc.estops == [(True, 8), (True, 9), (True, 10), (True, 11)]
 
 
 def test_estop_all_with_no_board_seen_says_if_the_frame_did_not_go(caplog):
@@ -1687,15 +1687,15 @@ def test_release_estop_all_releases_every_board():
     rig.bank.release_estop_all()
 
     assert not rig.control.estop_latched and not other.control.estop_latched
-    assert rig.jc.estops == [False, False]
+    assert rig.jc.estops == [(False, 8), (False, 9)]
 
 
-def test_release_estop_all_with_no_board_seen_sends_one_frame():
+def test_release_estop_all_with_no_board_seen_sends_a_frame_to_each_address():
     jc = FakeJc()
 
     IoModuleBank(jc).release_estop_all()
 
-    assert jc.estops == [False]
+    assert jc.estops == [(False, 8), (False, 9), (False, 10), (False, 11)]
 
 
 def test_release_estop_all_with_no_board_seen_says_if_the_frame_went():

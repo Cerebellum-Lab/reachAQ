@@ -1229,11 +1229,13 @@ class SocketCanJerryCAN:
         return self._bus.send_periodic(
             self._can_message(can_id, payload), period_s, duration=lease_s, store_task=False)
 
-    def EStop(self, enable: bool) -> int:
+    def EStop(self, enable: bool, dst_id: int = 0x1F) -> int:
+        """ESTOP, or its release. Every board on the bus obeys the broadcast (0x1F): the pellet stops
+        and latches its steppers, an IO module switches its power outputs off."""
         msg = JerryCANMsg()
         msg.type = JerryCANCmdType.ESTOP
         msg.estop.rsvd = int(enable)
-        return self.SendMessage(msg, 0x1F)
+        return self.SendMessage(msg, dst_id)
 
     def StepperMove(self, dst_id: int, motor_id: int, position: float, max_velocity: float,
                     max_acceleration: float, abs_or_rel: AbsOrRel, save: bool, uuid: int) -> int:
