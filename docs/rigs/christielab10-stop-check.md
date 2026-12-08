@@ -1,0 +1,34 @@
+# christielab10: checking the pellet STOP on the real board
+
+What the emulated tests cannot show: that the real 2.4.0 board behaves as they assume. Run this
+once after deploying the release that contains "A pellet STOP holds through a CAN recovery and a
+connect" (CHANGELOG). It moves the stage.
+
+## Before you start
+
+- No animal, no pellets, and the laser off.
+- Nobody's hands near the stage. Keep the stage's power switch in reach: **if anything moves after
+  a STOP, cut the power**, and note the time.
+- The rig lock held, and no other reachAQ process running.
+- Pellet firmware 2.4.0 (Hardware Control shows it). Open the app log beside the app.
+
+In every check, "no home" means no axis moves and the log has no `START | pellet XYZ home` after
+the STOP.
+
+## Checks
+
+| # | Do | Expect |
+|---|---|---|
+| 1 | Idle, connected. Press Home, then Load, with no STOP. | Both finish as before the update. |
+| 2 | Press Load, and STOP while an axis moves. Repeat 5 times, at different moments, and Home after each. | The steppers stop at once and no later step runs. A servo already turning may finish. The log has `Pellet STOP (all axes) sent: operator STOP`. Home works each time. |
+| 3 | Press STOP. Then drop the bus: `sudo ip link set can0 down`. Wait 10 s. | **No home.** The log has `CAN recovery stopped: the pellet stage is stopped (operator STOP)`, or `CAN recovery exhausted` if the interface did not come back. The stop alert stays. |
+| 4 | After check 3, bring the interface back as after a boot if it is still down, then Refresh Hardware. | It connects, homes Y, Z and X, and the alert clears. |
+| 5 | With no stop active and nothing moving, drop the bus as in check 3. | The recovery reconnects and homes by itself, as before. If it is exhausted, Refresh Hardware. |
+| 6 | Refresh Hardware, and press STOP while the connect home runs. | The home stops and the next axis does not start. Refresh reports the stage stopped. A second Refresh homes it. |
+| 7 | Refresh Hardware, and press STOP at once, before the pellet board reconnects. | **No home.** Refresh reports the stage stopped. A second Refresh homes it. |
+| 8 | A protocol row with a 3500 ms pre-reveal and the laser off, one trial. | The cover opens 3.5 s after the STIM edge on the NI recording, not at about 3.1 s. The log has no `timeout waiting ack` line. |
+
+## If a check fails
+
+Cut the stage power, keep the app log and the session folder, and go back to the previous release.
+Until checks 2, 3, 6 and 7 pass, cut the stage power before reaching in.

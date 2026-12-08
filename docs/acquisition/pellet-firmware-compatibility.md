@@ -89,7 +89,9 @@ shutdown starts, and the log names the reason:
   refusal comes while reachAQ is reconnecting by itself after a CAN fault, the
   log reads `CAN recovery stopped: <reason>` instead, and recovery makes no
   further attempt and closes the connection; Refresh Hardware connects and
-  homes again, and if that is refused too, act on its code as below. What to
+  homes again, and if that is refused too, act on its code as below. The same
+  message follows when the stage was stopped, which a recovery never homes
+  (`docs/linux-install/runtime-configuration.md`, Pellet stage stop). What to
   do for a refused startup depends on the code:
   - `EPERM -1`: E-stop asserted by another CAN client (reachAQ never sends
     one). Stop that client, or reboot the pellet board, which releases it;

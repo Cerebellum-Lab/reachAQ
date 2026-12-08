@@ -296,13 +296,16 @@ frame with no acknowledgement. ReachAQ sends it (since v3.2.3):
   `SEND_TO_FIXED_XYZ`, standalone or a step of a sequence. "In time" is the
   move's own deadline (below), not the fixed 3 s. That frame is **not re-sent**
   any more (a re-sent move is what the running axis answers with `-EBUSY`). A
-  sequence's servo, delay and tone frames and a lost SET are still re-sent with
-  the fixed timeout, and a lost stimulus-pulse acknowledgement is still skipped;
+  sequence's servo, delay and tone frames and a lost SET are still re-sent, and
+  a lost stimulus-pulse acknowledgement is still skipped. A re-sent step goes out
+  before the steps after it, which wait for its acknowledgement; after the third
+  miss the sequence ends and a CAN recovery starts;
 - when the board answers `-EBUSY` to a move, a home, a sequence or
   `SEND_TO_FIXED_XYZ`. A busy SET (which moves nothing) is logged and sent again
   every 0.25 s, up to 12 times, before it is refused;
 - when a command's waiter gives up on a move that is still awaiting its
-  acknowledgement (3 s by default, the 30 s give-up);
+  acknowledgement (3 s by default; the give-up after 30 s plus the delays and
+  tones the command contains);
 - when a calibration capture or scout fails, before its cameras stop, and at
   its teardown if a move is still in flight; when a scout waypoint is not
   reached;
@@ -322,6 +325,15 @@ written to the session's metadata as `recording.estops` (`wallTime`,
 `sent`). A failed write is tried once more at once. The command it stopped
 ends as `stopped`, never acknowledged.
 
+**Nothing accepted before a stop is sent after it.** The stop is marked before
+its frame is written, and every move, home, servo and sequence step checks that
+mark under the lock its frame is written under. A stop waits for at most one
+motion frame that is already being written, for at most 20 ms, and for nothing
+else: not for an acknowledgement, a delay or the session recorder. If that write
+takes longer, the stop goes out first and a second one follows the late frame
+(`a motion frame followed the stop`). Servos are not part of a pellet 2.4.0 STOP:
+a servo already turning finishes its move.
+
 **Per-move deadline.** The board acknowledges a move on its 100 ms status tick
 once the move is done, so each stepper frame's acknowledgement is due a known
 time after it is sent:
@@ -337,8 +349,12 @@ time after it is sent:
 - `SEND_TO_FIXED_XYZ`: `1.1 × Σt + 0.6 s + 0.4 s` over the three axes, which the
   board moves one after another, one state per status tick (2.61 s for the trial
   send (25, 0, 10) → (0, 20, 0) at 120/600);
-- a sequence's stepper steps each get their own; its servo, delay and tone
-  frames keep the fixed timeout.
+- a sequence's stepper steps each get their own; its servo frames keep the fixed
+  timeout. The board acknowledges a delay or a tone when it ends, so those get
+  their duration plus the fixed timeout, also when sent on their own. A shorter
+  `uuid_ack_timeout` on such a step is ignored.
+
+After a move the board refuses, the axis's position counts as unknown.
 
 A deadline fires only once the CAN reader has completed a read that began after
 it (the board sends status every 100 ms), so frames received before a stall of
@@ -391,9 +407,24 @@ only while the pellet board is connected and acquisition is started. Refresh
 Hardware (a connect) releases and homes as well, since the latch outlives the
 app. After a failure stop the session-end home may run too: it releases the
 latch, homes, and on its acknowledgement clears the stop (logged). After the
-operator's STOP it is skipped. The pellet machine's re-homes and an automatic
-CAN recovery never release a stop this app made: they are refused until an
-operator Home or a reconnect.
+operator's STOP it is skipped. The pellet machine's re-homes never release a stop
+this app made: they are refused until an operator Home or a reconnect.
+
+**Only a home or reconnect the operator starts after a stop clears it**, on every
+firmware:
+
+- **An automatic CAN recovery while the stage is stopped sends no home.** It ends
+  with `CAN recovery stopped: the pellet stage is stopped (<reason>) and was not
+  homed. Check nothing blocks the axes, then Refresh Hardware to reconnect and home
+  it`, and the connection is closed. This includes a connection lost during a move,
+  which stops the stage as it is closed. If the stop could not be written to the
+  failed bus, the recovery writes it once the bus is back.
+- **A STOP pressed during a connect** ends it with the same message. Nothing moves
+  after the STOP, and the connect does not clear it.
+- **A STOP pressed after Refresh Hardware, a System Mode start or a 3D calibration
+  was started** is not cleared when that action connects the board.
+- **A STOP pressed while a changed motion configuration is being applied** leaves the
+  board connected and stopped: use Hardware Control ▸ Home.
 
 The maintenance tools (`src/reachaq/pellet_delivery`, `scripts/can_console.py`,
 `src/reachaq/hardware/validate_can_hardware.py`) do not send ESTOP.

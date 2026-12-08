@@ -28,6 +28,23 @@ All notable changes to reachAQ are recorded here. The format follows
 - **One failed laser command reset no longer blocks every later one.** A task whose channel
   could not be added stayed open and kept its name, so NI-DAQmx refused each later reset,
   the one at close included. Such a task is now closed.
+- **A pellet STOP holds through a CAN recovery and a connect.** On pellet 2.4.0 an automatic
+  recovery homed a stopped stage and cleared the stop, and on every firmware a STOP pressed
+  during a connect was undone by it. Only a home or reconnect the operator starts after the stop
+  now clears it. A recovery with the stage stopped, which includes a connection lost during a
+  move, sends no home: check the stage, then Refresh Hardware. See
+  `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
+- **No motion frame follows a STOP.** A sequence's next step could go out just after the STOP,
+  which pellet 2.4.0 then ran, and the host forgot it.
+- **A lost acknowledgement no longer reorders a pellet sequence.** When the ack of a servo, delay
+  or tone step was lost, the remaining steps ran before it was sent again, and the command was
+  reported as done.
+- **Pre-reveal intervals, delays and tones longer than 3 s work.** The host took their ack for
+  lost while they ran: the pellet was revealed early, then the CAN connection failed. The limits
+  on a pending command and on a protocol's tone now allow for their length too.
+- **One failed CAN write no longer ends the command loop** when it was a sequence's first frame.
+- **A move the board refused no longer shortens the next one's deadline**, which could stop a
+  good move.
 - **The pellet is no longer taken for the Triangle when its 3-gon fit collapses.** On a round
   blob OpenCV's polygon fit could shrink to a few percent of the blob's area, which passed the
   pellet as the Triangle in camera2 on christielab10 and gave a wrong 3-view fix at 2.9 px
