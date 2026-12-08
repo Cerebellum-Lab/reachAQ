@@ -323,6 +323,8 @@ def _delivery_calibration_fields(calibration) -> dict:
         "deliveryFloorMinSeconds": None if floor_min is None else float(floor_min),
         "deliveryFloorMaxSeconds": None if floor_max is None else float(floor_max),
     }
+
+
 def _finite_or(value, fallback):
     """`value` as a float when it is a finite number, else `fallback`."""
     try:
@@ -411,10 +413,8 @@ class SessionDataRecorder:
         hardware_model=None,
         event_manager=None,
         nidaq_tone_edge_callback=None,
-        # An IO module adds its commands, results and clock-sync exchanges to
-        # this ring: at that traffic 100,000 rows last about 3.6 hours and
-        # 200,000 about seven.
-        device_event_capacity: int = 200_000,
+        # A session with an IO module gets twice this (see _size_device_ring).
+        device_event_capacity: int = 100_000,
         # Five hours of both FSR sensors at the board's ~83 Hz each, so a
         # long session keeps every sample it acquired.
         pressure_sample_capacity: int = 3_000_000,
@@ -435,6 +435,7 @@ class SessionDataRecorder:
         self._boundary: Optional[SessionBoundary] = None
         self._device_rows = deque(maxlen=device_event_capacity)
         self._device_event_capacity = int(device_event_capacity)
+        self._base_device_event_capacity = int(device_event_capacity)
         self._device_event_overruns = 0
         self._device_events_since_start = 0
         # Per board boot: [first, latest] gap_total the live sequence tracker
@@ -561,6 +562,7 @@ class SessionDataRecorder:
             self._io_digital.clear()
             self._io_digital_samples_since_start = 0
             self._io_channel_map = io_channel_map
+            self._size_device_ring(io_session=io_channel_map is not None)
             self._laser_rows = []
             self._log_rows = []
             self._nidaq_chunks = []
@@ -1461,6 +1463,18 @@ class SessionDataRecorder:
             context,
             None,
         )
+
+    def _size_device_ring(self, *, io_session: bool) -> None:
+        """Give the device ring the capacity this session needs, under the lock.
+
+        An IO module adds its commands, results and clock-sync exchanges to the
+        ring: at that traffic 100,000 rows last about 3.6 hours and 200,000 about
+        seven. Without one the ring is as it was constructed.
+        """
+        capacity = self._base_device_event_capacity * (2 if io_session else 1)
+        if capacity != self._device_event_capacity:
+            self._device_event_capacity = capacity
+            self._device_rows = deque(self._device_rows, maxlen=capacity)
 
     @staticmethod
     def _event_times(data, perf_time, wall_time):
@@ -2387,6 +2401,9 @@ class SessionDataRecorder:
             io_digital_columns is not None
             and len(io_digital_columns["perf_time"]) > 0
         )
+        # Only a session with an IO module gets the chain's event times, the columns that
+        # say so and alignment.json schema 5. Any other session is written as it always was.
+        io_session = io_digital_written or io_analog_snapshot is not None
         nidaq_perf = SessionDataRecorder._nidaq_perf_values(
             nidaq_chunks, start_perf, end_perf,
         )
@@ -2442,8 +2459,9 @@ class SessionDataRecorder:
         # Everything above read the rows as they were captured. From here on, a
         # row the chain covers has the chain's event time. Which rows the session
         # holds and their order are settled by the captured times, which stay.
-        chain_mapper, chain_refusal = SessionDataRecorder._chain_event_mapper(
-            board_clock_chain_record, ni_fit,
+        chain_mapper, chain_refusal = (
+            SessionDataRecorder._chain_event_mapper(board_clock_chain_record, ni_fit)
+            if io_session else (None, "")
         )
         # Each stream is moved into a copy first, so that a mapper that fails part way leaves no
         # stream moved and the others not: finalization never fails on the chain, and the rows
@@ -2465,7 +2483,8 @@ class SessionDataRecorder:
             moved_io_digital = SessionDataRecorder._with_chain_times(io_digital, None)
             chain_applied = board_clock_chain.not_applied(chain_refusal)
         device_rows, pressure_columns, io_digital = moved_device_rows, moved_pressure, moved_io_digital
-        board_clock_chain_record = {**board_clock_chain_record, "applied": chain_applied}
+        if io_session:
+            board_clock_chain_record = {**board_clock_chain_record, "applied": chain_applied}
         trial_records = tuple(
             dict(record)
             for record in trial_records
@@ -2526,7 +2545,7 @@ class SessionDataRecorder:
                 "event_to_frame_start_seconds",
                 "alignment_method",
                 "alignment_confidence",
-                "board_ni_seconds",
+                *(("board_ni_seconds",) if io_session else ()),
             ),
             (
                 (
@@ -2580,7 +2599,7 @@ class SessionDataRecorder:
                             ),
                         )
                     ),
-                    board_ni_seconds,
+                    *((board_ni_seconds,) if io_session else ()),
                 )
                 for (
                     perf,
@@ -2761,7 +2780,7 @@ class SessionDataRecorder:
              "counts", "volts", "event_perf_time",
              "event_offset_seconds", "board_aligned_perf_time",
              "board_sequence", "board_time_us", "nidaq_sample_index",
-             "board_ni_seconds", "board_boot_id"),
+             *(("board_ni_seconds", "board_boot_id") if io_session else ())),
             (
                 (
                     float(perf),
@@ -2779,8 +2798,10 @@ class SessionDataRecorder:
                     None if sequence < 0 else int(sequence),
                     None if board_us < 0 else int(board_us),
                     None if nidaq_index < 0 else int(nidaq_index),
-                    None if math.isnan(ni_seconds) else float(ni_seconds),
-                    None if boot_id < 0 else int(boot_id),
+                    *((
+                        None if math.isnan(ni_seconds) else float(ni_seconds),
+                        None if boot_id < 0 else int(boot_id),
+                    ) if io_session else ()),
                 )
                 for perf, wall, instance, counts, event_perf, board_perf,
                     sequence, board_us, nidaq_index, ni_seconds, boot_id in zip(
@@ -3080,7 +3101,8 @@ class SessionDataRecorder:
             incomplete_reasons.append(
                 f"streams/latency/events.h5 not written: {latency_events_failure}")
         alignment = {
-            "schemaVersion": 4,
+            # 5 is 4 with the chain's event times in the streams, and only an IO session has those.
+            "schemaVersion": 5 if io_session else 4,
             "metadataGenerationId": metadata_generation_id,
             "canonicalBoundary": {
                 "source": "primary_camera_recorded_frames",

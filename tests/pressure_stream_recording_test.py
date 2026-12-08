@@ -219,8 +219,8 @@ def test_pressure_csv_carries_the_master_clock_and_the_nidaq_index(tmp_path):
     # Each sample names the NI-DAQ sample it landed within.
     assert rows[0]["nidaq_sample_index"] == "1"
     assert rows[1]["nidaq_sample_index"] == "2"
-    # And the board boot its board time is of, blank for a sample with none.
-    assert [row["board_boot_id"] for row in rows] == ["", "4660"]
+    # Only a session with an IO module has the clock chain's columns.
+    assert "board_boot_id" not in rows[0] and "board_ni_seconds" not in rows[0]
 
 
 def test_a_pressure_sample_after_the_last_nidaq_sample_has_no_index(tmp_path):

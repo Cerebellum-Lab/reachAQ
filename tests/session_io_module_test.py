@@ -481,11 +481,16 @@ def test_io_digital_rows_are_converted_to_python_a_chunk_at_a_time():
     assert sum(converted) == count * (len(_IO_DIGITAL_FIELDS) + 2)
 
 
-def test_ring_holds_two_hundred_thousand_rows_by_default():
+def test_the_device_ring_is_twice_as_long_only_for_a_session_with_an_io_module():
     recorder = _recorder()
     try:
-        assert recorder._device_rows.maxlen == 200_000
-        assert recorder._device_event_capacity == 200_000
+        assert recorder._device_rows.maxlen == recorder._device_event_capacity == 100_000
+        recorder._device_rows.append("kept")
+        recorder._size_device_ring(io_session=True)
+        assert recorder._device_rows.maxlen == recorder._device_event_capacity == 200_000
+        recorder._size_device_ring(io_session=False)
+        assert recorder._device_rows.maxlen == recorder._device_event_capacity == 100_000
+        assert list(recorder._device_rows) == ["kept"]
         assert recorder._io_digital.capacity == 3_000_000
         assert recorder._pressure.capacity == 3_000_000
     finally:
@@ -558,12 +563,12 @@ def test_pellet_only_session_writes_no_io_files(tmp_path):
     assert not any("io_" in source.get("id", "") for source in result["enabledSources"])
     device_header, device_rows = _csv_rows(streams / "device.csv")
     pressure_header, pressure_rows = _csv_rows(streams / "pressure.csv")
-    # Every column in the place it has always had, and the chain's one after them, blank with no chain.
-    assert device_header == [*DEVICE_HEADER, "board_ni_seconds"]
-    assert pressure_header == [*PRESSURE_HEADER, "board_ni_seconds", "board_boot_id"]
+    # The files are what they were before there were IO modules: no column of theirs, and schema 4.
+    assert device_header == DEVICE_HEADER
+    assert pressure_header == PRESSURE_HEADER
+    assert alignment["schemaVersion"] == 4
     assert [row["kind"] for row in device_rows] == ["TONE_STATUS"]
     assert len(pressure_rows) == 1
-    assert device_rows[0]["board_ni_seconds"] == "" and pressure_rows[0]["board_ni_seconds"] == ""
 
 
 # --- alignment.json --------------------------------------------------------------------------
@@ -584,7 +589,7 @@ def test_alignment_json_records_the_channel_map(tmp_path):
     assert channel_map["di"]["DI1"] == 2
     assert channel_map["power"]["PWR1"] == 0
     assert channel_map["analog"]["AI1"] == 0
-    assert alignment["schemaVersion"] == 3
+    assert alignment["schemaVersion"] == 5
     # An IO session with nothing digital in it still has the file, so an empty stream is told from a missing one.
     header, rows = _csv_rows(session_dir / "streams" / "io_digital.csv")
     assert header == IO_DIGITAL_HEADER and rows == []
@@ -1220,14 +1225,15 @@ def test_a_failed_finalization_keeps_the_analog_capture_and_the_retry_publishes_
         recorder.close()
 
 
-def test_aborting_a_failed_finalization_removes_its_analog_capture(tmp_path, monkeypatch):
+def test_aborting_a_failed_finalization_keeps_its_analog_capture(tmp_path, monkeypatch):
+    # As the NI spool is kept: an abort as the app closes must not delete the session's only copy.
     recorder, _, _, capture, _ = _recorder_whose_finalization_fails(tmp_path, monkeypatch, 38)
     try:
         assert capture.is_file()
 
         recorder.abort()
 
-        assert not capture.exists()
+        assert capture.is_file()
     finally:
         recorder.close()
 
@@ -2216,7 +2222,9 @@ def _frames_around(host_perf, *, spacing=0.001, each_side=50):
 
 
 def _chain_session(tmp_path, session, rows, channels, *, frames=None, end=CHAIN_END, block=100, **writer_kwargs):
-    """The real writer over a capture the chain can fit. Returns (its result, the session directory)."""
+    """The real writer over a capture the chain can fit, with an IO module unless told otherwise.
+    Returns (its result, the session directory)."""
+    writer_kwargs.setdefault("io_channel_map", NUCLEO_H1_CHANNEL_MAP.as_record())
     project = _project(tmp_path, session)
     session_dir = Path(project.get_session_path().location)
     if frames is not None:
@@ -2437,7 +2445,22 @@ def test_the_alignment_says_what_the_tier_did(tmp_path):
     }
     assert moved and left
     assert result["boardClockChain"]["applied"] == applied
-    assert _alignment(session_dir)["schemaVersion"] == 3
+    assert _alignment(session_dir)["schemaVersion"] == 5
+
+
+def test_a_fitted_chain_moves_nothing_in_a_session_with_no_io_module(tmp_path):
+    # A timekeeper can be on the bus with IO modules not enabled. Its chain is recorded, as it
+    # was before there was a tier, and no row, column or schema number changes.
+    rows, channels, _ = synthetic_rig()
+
+    result, session_dir = _chain_session(tmp_path, 97, rows, channels, io_channel_map=None)
+
+    assert result["boardClockChain"]["status"] == "fitted"
+    assert "applied" not in result["boardClockChain"]
+    assert _alignment(session_dir)["schemaVersion"] == 4
+    header, device_rows = _csv_rows(session_dir / "streams" / "device.csv")
+    assert header == DEVICE_HEADER
+    assert device_rows and not any(row["event_timestamp_method"] == "board_clock_chain" for row in device_rows)
 
 
 def test_row_of_the_other_timekeeper_boot_keeps_its_tier(tmp_path):
