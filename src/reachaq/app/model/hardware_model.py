@@ -1430,7 +1430,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             name="can-device",
             failure_callback=self._on_can_failure,
         )
-        can_device.set_reader_watchdog(lambda: device_conn.watchdog_reader_perf_c)
+        if self._io_module_enabled:
+            # Only the IO modules' supervisor reads it.
+            can_device.set_reader_watchdog(lambda: device_conn.watchdog_reader_perf_c)
         self._can_is_emulation = isinstance(
             can_device.device_interface, EmulationInterface,
         )
