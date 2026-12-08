@@ -159,3 +159,25 @@ def test_a_configured_sequence_with_a_long_delay_runs_in_order(board):
 
     assert [frame[0] for frame in _run(board, SystemCommandKind.LOAD_PELLET)] == [
         "move_motor_z", "delay", "move_motor_z"]
+
+
+# -- B1-06: a failed write of the first frame ---------------------------------------------------
+
+@pytest.mark.parametrize("kind, name", [
+    (SystemCommandKind.SEND_HOME, "stepper_home"),
+    (SystemCommandKind.SEND_PELLET, "fixed_position"),
+    (SystemCommandKind.LOAD_PELLET, "move_motor_x"),
+    (SystemCommandKind.RELEASE_PELLET, "release_pellet"),
+])
+def test_one_failed_write_of_a_sequences_first_frame_is_tried_again(board, kind, name):
+    complete = _run(board, kind, token="nothing failed")
+    real, calls = getattr(board.interface, name), []
+
+    def fails_once(*args, **kwargs):
+        calls.append(args)
+        return False if len(calls) == 1 else real(*args, **kwargs)
+
+    board._replace(name, fails_once)
+
+    assert _run(board, kind) == complete
+    assert _alive(board)

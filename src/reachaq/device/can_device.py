@@ -2166,6 +2166,8 @@ class CanDevice(Device):
         board = self._boards_pending_ctx[tgt]
         before_uuid = self._interface.uuid()
         success = self._perform_next_compound_step(board, move_steps)
+        if not success:
+            self._compound_movement = None  # the command loop starts the sequence again
         if success and self._can_carry_on_after_host_only_step(move_steps, before_uuid):
             # The command loop never sees this first step, so without this it
             # would wait its 50 ms before the next one, as after any other
