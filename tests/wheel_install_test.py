@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SMOKE = REPO_ROOT / "tests" / "wheel_smoke.py"
 #: Runtime data the app reads; each must be inside the wheel.
 PACKAGE_DATA = (
+    "reachaq/app/model/io-module-firmware-compatibility.yaml",
     "reachaq/app/model/pellet-firmware-compatibility.yaml",
     "reachaq/app/data/breakouts/bnc-2090a.yaml",
     "reachaq/app/data/breakouts/bnc-2110.yaml",

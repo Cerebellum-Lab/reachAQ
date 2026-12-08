@@ -15,6 +15,7 @@ import yaml
 #: a namespace package, and files() on one can raise NotADirectoryError under
 #: an editable install (see reachaq/version.py).
 POLICY_FILE = "pellet-firmware-compatibility.yaml"
+IO_MODULE_POLICY_FILE = "io-module-firmware-compatibility.yaml"
 
 
 CAPABILITY_BITS = {
@@ -184,10 +185,7 @@ class IoModuleCompatibilityPolicy:
 
     @classmethod
     def load(cls, path=None):
-        path = Path(path) if path else (
-            Path(__file__).resolve().parents[4]
-            / "config/io-module-firmware-compatibility.yaml"
-        )
+        path = Path(path) if path else Path(__file__).resolve().with_name(IO_MODULE_POLICY_FILE)
         with path.open("r", encoding="utf-8") as stream:
             record = yaml.safe_load(stream) or {}
         if record.get("schema_version") != 1:

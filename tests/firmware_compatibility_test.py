@@ -264,12 +264,14 @@ def test_bit_6_does_not_collide_with_the_bits_reserved_for_timing_and_io():
     assert CAPABILITY_BITS["stepper_motion_safety"] == 1 << 9
     assert not {1 << 7, 1 << 8} & set(CAPABILITY_BITS.values())
     assert len(set(CAPABILITY_BITS.values())) == len(CAPABILITY_BITS)
+
+
 # The IO module's allowlist. The image has no MCUboot, so BOOTLOADER_COMMAND VERSION gets
 # no answer and the policy keys on what the board does report: its node, the exact
 # capability mask and the wire schema. 0x37 and 0x17 are the firmware README's (section
 # Timekeeper): the timekeeper at node 8 reports 0x37, a node that only listens 0x17.
 
-CONFIG = Path(__file__).resolve().parents[1] / "config"
+CONFIG = Path(__file__).resolve().parents[1] / "src/reachaq/app/model"
 IO_POLICY_FILE = CONFIG / "io-module-firmware-compatibility.yaml"
 PELLET_POLICY_FILE = CONFIG / "pellet-firmware-compatibility.yaml"
 
@@ -438,3 +440,10 @@ def test_pellet_policy_is_untouched():
         FirmwareCompatibilityPolicy.load(IO_POLICY_FILE)
     with pytest.raises(ValueError):
         IoModuleCompatibilityPolicy.load(PELLET_POLICY_FILE)
+
+
+def test_the_policy_and_the_device_layer_name_the_same_io_module_addresses():
+    from reachaq.app.model import firmware_compatibility
+    from reachaq.device import io_module_protocol
+
+    assert firmware_compatibility.IO_MODULE_ADDRESSES == io_module_protocol.IO_MODULE_ADDRESSES

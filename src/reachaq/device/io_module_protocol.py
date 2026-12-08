@@ -28,6 +28,8 @@ BROADCAST_ADDRESS = 0x1F
 #: Board type, bits 2-3 of the 5-bit CAN address, of the IO modules (addresses 8-11). The
 #: pellet is 0.
 IO_MODULE_BOARD_TYPE = 2
+#: Every address an IO module can have.
+IO_MODULE_ADDRESSES = range(8, 12)
 #: The IO module that is also the timekeeper.
 TIMEKEEPER_ADDRESS = 8
 
