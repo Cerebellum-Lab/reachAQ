@@ -91,6 +91,34 @@ def test_the_current_trial_is_a_hardware_failure_that_says_why(app_model):
     assert app_model.behavior.algorithm.is_in_session, "the session goes on"
 
 
+def test_a_cycle_that_ends_as_the_trial_is_failed_still_records_the_failure(
+        app_model, monkeypatch):
+    """The laser's thread has failed the operation, and not yet the attempt."""
+    assert app_model.behavior.algorithm.start_session(reason="stream-loss-test")
+    app_model._on_pellet_sending(perf_c=10.0, context="send-1")
+    _trial(app_model, PreparedState.ACTIVE)
+    monkeypatch.setattr(
+        app_model, "_persist_protocol_operation",
+        lambda: app_model._on_pellet_cycle_completed(perf_c=11.0))
+
+    app_model._on_protocol_laser_ended(_EndedLaser(LOST))
+
+    (attempt,) = app_model._trial_ledger.attempts
+    assert attempt.outcome is TrialOutcome.HARDWARE_ERROR
+    assert "NI-DAQ input stream failed" in attempt.error
+
+
+def test_a_loss_between_the_send_and_its_attempt_still_records_the_failure(app_model):
+    """The SEND was bound and its attempt not yet begun: the laser's thread finds none."""
+    assert app_model.behavior.algorithm.start_session(reason="stream-loss-test")
+    _trial(app_model, PreparedState.SEND_ACCEPTED)
+    app_model._on_protocol_laser_ended(_EndedLaser(LOST))
+    app_model._on_pellet_sending(perf_c=10.0, context="send-1")
+    app_model._on_pellet_cycle_completed(perf_c=11.0)
+    (attempt,) = app_model._trial_ledger.attempts
+    assert attempt.outcome is TrialOutcome.HARDWARE_ERROR
+
+
 def test_a_trial_prepared_but_not_sent_is_not_sent(app_model):
     assert app_model.behavior.algorithm.start_session(reason="stream-loss-test")
     operation = _trial(app_model, PreparedState.PREPARED)

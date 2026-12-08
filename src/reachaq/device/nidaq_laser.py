@@ -1438,8 +1438,13 @@ class NidaqLaserController:
                     ao_task, operation, timeout_seconds, total_samples, sample_rate_hz)
             else:
                 ao_task.wait_until_done(timeout=timeout_seconds)
+            # A synchronized pulse's arm window is for its trigger, which has
+            # come: the lines run on the output's clock, and end with it.
+            lines_timeout = (
+                min(timeout_seconds, _OUTPUT_END_MARGIN_S) if synchronized
+                else timeout_seconds)
             for task in digital_tasks:
-                task.wait_until_done(timeout=timeout_seconds)
+                task.wait_until_done(timeout=lines_timeout)
             operation._mark_triggered()
             if not operation._mark_finishing():
                 raise RuntimeError("Laser operation was cancelled as it ended")
@@ -1514,15 +1519,18 @@ class NidaqLaserController:
         ends_by = None
         while True:
             limit = deadline if ends_by is None else min(deadline, ends_by)
+            remaining = limit - time.monotonic()
             try:
-                ao_task.wait_until_done(timeout=max(
-                    0.0, min(_OUTPUT_POSITION_POLL_S, limit - time.monotonic())))
+                ao_task.wait_until_done(
+                    timeout=max(0.0, min(_OUTPUT_POSITION_POLL_S, remaining)))
                 return
             except Exception as error:
                 if (getattr(error, "error_code", None) != _WAIT_RAN_OUT
                         or operation.was_cancelled):
                     raise
-                if time.monotonic() >= limit:
+                # Judged by a wait begun past the limit: the output may have
+                # ended while this process was paused after an earlier one.
+                if remaining <= 0.0:
                     if ends_by is None or ends_by > deadline:
                         raise
                     raise TimeoutError(
@@ -1534,13 +1542,13 @@ class NidaqLaserController:
             if ends_by is None:
                 position = self._output_position(ao_task)
                 if position:
-                    remaining = (
+                    allowed = (
                         (total_samples - position) / sample_rate_hz + _OUTPUT_END_MARGIN_S)
-                    ends_by = time.monotonic() + remaining
+                    ends_by = time.monotonic() + allowed
                     logger.info(
                         "Laser operation %s: trigger seen, %d of %d samples out; it has "
                         "%.2f s to end", operation.operation_id, position, total_samples,
-                        remaining)
+                        allowed)
 
     def _resolve_pulse_timing(self, channels, pulse_train):
         plan = self._timing_plan
@@ -2622,18 +2630,19 @@ class NidaqLaserController:
                 physical_channel, terminal_config=terminal_config)
 
     def _create_analog_output_task(self, channel: LaserChannelConfiguration, name: str):
-        return self._create_synchronized_analog_output_task([channel], name)
+        return self._create_task(name, lambda task: self._add_voltage_outputs(task, [channel]))
 
     def _create_synchronized_analog_output_task(self, channels: List[LaserChannelConfiguration], name: str):
-        def add_channels(task):
-            for channel in channels:
-                task.ao_channels.add_ao_voltage_chan(
-                    channel.analog_output,
-                    min_val=channel.minimum_command_volts,
-                    max_val=channel.maximum_command_volts,
-                )
+        return self._create_task(name, lambda task: self._add_voltage_outputs(task, channels))
 
-        return self._create_task(name, add_channels)
+    @staticmethod
+    def _add_voltage_outputs(task, channels: List[LaserChannelConfiguration]) -> None:
+        for channel in channels:
+            task.ao_channels.add_ao_voltage_chan(
+                channel.analog_output,
+                min_val=channel.minimum_command_volts,
+                max_val=channel.maximum_command_volts,
+            )
 
     def _create_calibration_input_task(self, channel: LaserChannelConfiguration, name: str):
         analog_input = self._nidaqmx.Task(name)

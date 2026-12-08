@@ -7739,23 +7739,45 @@ class AppModel(ObservableObject):
         error = getattr(handle, "error", None)
         if not isinstance(error, LaserStreamClockLost):
             return
+        operation_id = str(handle.context.get("trial_operation_id"))
         try:
-            operation = self._trial_action_executor.fail(
-                error, operation_id=str(handle.context.get("trial_operation_id")))
+            # Before the operation is failed: a cycle ending, or an attempt
+            # beginning, meanwhile on the behaviour thread finds it here, and
+            # ends the attempt the same way (_complete_pellet_trial_window).
+            self._protocol_laser_lost = (operation_id, f"laser stopped: {error}")
+            operation = self._trial_action_executor.fail(error, operation_id=operation_id)
             if operation is None:
                 return
             self._persist_protocol_operation()
-            attempt = self._pellet_cycles.active_attempt
-            if (attempt is not None
-                    and self._trial_action_executor.matches_send_context(attempt.operation_id)):
-                self._pellet_cycles.finalize_active_hardware_error(
-                    get_perf_now(), time.time(), error=f"laser stopped: {error}")
+            self._finalize_attempt_without_its_laser(get_perf_now())
             self._notify_trial_protocol_state()
             self.on_error("Laser stopped", f"{error}. {_BOARD_LASER_RECOVERY}")
             self._evaluate_automatic_stop_policy(
                 protocol_complete=self._protocol_runner.protocol_complete)
         except Exception:
             logger.exception("Could not end the trial whose laser lost the NI-DAQ stream's clock")
+
+    #: The trial operation whose laser lost the stream's clock, and why, as
+    #: (operation id, error); class-level so a bare instance has the default.
+    _protocol_laser_lost = (None, "")
+
+    def _finalize_attempt_without_its_laser(self, perf_c: float) -> bool:
+        """End the active attempt as a hardware error if its laser lost the stream's clock."""
+        lost_operation_id, error = self._protocol_laser_lost
+        if lost_operation_id is None:
+            return False
+        operation = self._trial_action_executor.operation
+        attempt = self._pellet_cycles.active_attempt
+        if (
+            operation is None
+            or attempt is None
+            or operation.state is not PreparedState.FAILED
+            or operation.recipe.operation_id != lost_operation_id
+            or not self._trial_action_executor.matches_send_context(attempt.operation_id)
+        ):
+            return False
+        self._pellet_cycles.finalize_active_hardware_error(perf_c, time.time(), error=error)
+        return True
 
     def _board_laser_refusal(self) -> str:
         """Why the NI-DAQ stream cannot clock a board-triggered laser pulse now, or ""."""
@@ -14277,7 +14299,13 @@ class AppModel(ObservableObject):
         active = self._pellet_cycles.active_attempt
         if active is None:
             return
+        if self._finalize_attempt_without_its_laser(perf_c):
+            self._notify_trial_protocol_state()
+            return
         closed = self._pellet_cycles.finish_active(perf_c, time.time())
+        if closed is None:
+            # Ended meanwhile by a hardware failure, on its own thread.
+            return
         with self._intertrial_lock:
             window_start = self._trial_window_start
             self._trial_window_start = None

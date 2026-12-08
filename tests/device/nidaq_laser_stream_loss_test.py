@@ -325,6 +325,52 @@ def test_waiting_for_the_trigger_is_not_bounded_by_the_waveform(
     assert "trigger seen" in caplog.text
 
 
+def test_an_output_that_ended_while_this_process_was_paused_is_not_overdue(
+        daq, stream, controller, monkeypatch):
+    """Past its limit, it is waited for once more before it is judged."""
+    operation = controller.run_synchronized_pulse_train(_train(duration_ms=200.0))
+    ao = daq.task("laser_sync_pulse_ao")
+    wait, running = ao.wait_until_done, []
+
+    def pausing(timeout):
+        try:
+            return wait(timeout=timeout)
+        except FakeDaqError:
+            if ao.generated():
+                running.append(True)
+                # By the third its trigger has been seen, and its limit set.
+                if len(running) == 3:
+                    time.sleep(0.3 + nidaq_laser._OUTPUT_END_MARGIN_S)
+            raise
+
+    monkeypatch.setattr(ao, "wait_until_done", pausing)
+    daq.external_clock.trigger()
+    assert operation.wait(3.0) is LaserOperationState.COMPLETED
+    assert len(running) == 3
+
+
+def test_a_line_that_does_not_end_with_its_output_holds_the_shutter_no_longer(
+        daq, stream, controller, monkeypatch):
+    make, waits = daq.Task, []
+
+    def making(name):
+        task = make(name)
+        if name == "laser_pmt_shutter_do":
+            def wait(timeout):
+                waits.append(timeout)
+                raise FakeDaqError(-200560, "Wait Until Done did not indicate done")
+            task.wait_until_done = wait
+        return task
+
+    monkeypatch.setattr(daq, "Task", making)
+    operation = controller.run_synchronized_pulse_train(
+        _train(duration_ms=20.0, enable_pmt_shutter=True))
+    daq.external_clock.trigger()
+    assert operation.wait_until_finished(2.0)
+    assert waits == [nidaq_laser._OUTPUT_END_MARGIN_S]
+    assert daq.level(SHUTTER) is False
+
+
 def test_an_unfired_pulse_still_ends_at_its_arm_window(daq, stream, controller):
     operation = controller.run_synchronized_pulse_train(
         _train(duration_ms=20.0, timeout_seconds=0.2))
