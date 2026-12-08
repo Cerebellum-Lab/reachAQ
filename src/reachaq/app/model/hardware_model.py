@@ -30,7 +30,7 @@ from reachaq.device.device_interface import (BOARD_STIM_LINE_OUTPUTS, CAPABILITY
                                              PelletBootChain, stepper_travel_refusal)
 from reachaq.device.can_device import (DISCONNECT_STOP_REASON, default_cover_pellet, default_load_pellet,
                                        default_move_retract, default_release_pellet, default_send_pellet,
-                                       sequence_stepper_targets)
+                                       sequence_stepper_targets, sequence_wait_s)
 from reachaq.device.compound_movement_file import CompoundMovements
 from reachaq.device.motor_configuration_file import MotorConfigurationFile
 from reachaq.device.motor_steps import MotorSteps
@@ -72,6 +72,15 @@ _TEARDOWN_STOP_REASONS = frozenset({_TEARDOWN_STOP_REASON, DISCONNECT_STOP_REASO
 
 #: HardwareModel._last_stop and _cleared_stop before any stop.
 _NO_STOP = object()
+
+
+# How long a command may stay pending, beyond the delays and tones it contains.
+_PENDING_COMMAND_LIMIT_S = 30.0
+_SEQUENCE_OF_COMMAND = {
+    SystemCommandKind.LOAD_PELLET: "load_pellet", SystemCommandKind.SEND_PELLET: "send_pellet",
+    SystemCommandKind.SEND_RETRACT: "move_retract", SystemCommandKind.RELEASE_PELLET: "release_pellet",
+    SystemCommandKind.COVER_PELLET: "cover_pellet",
+}
 
 
 class PelletStageStoppedError(RuntimeError):
@@ -228,6 +237,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._nidaq_enabled = False
 
         self._pending_tokens: Dict[UUID, Tuple[SystemCommandKind, float]] = {}
+        # token -> its limit, for the pending commands that wait out delays or tones.
+        self._pending_limits: Dict[UUID, float] = {}
         self._command_outcomes: Dict[UUID, Tuple[str, str]] = {}
         # Stepper axes the board will refuse to move until each is homed, as
         # its refusals said; cleared by an acknowledged home.
@@ -306,6 +317,23 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             return math.nan
         return dev.watchdog_writer_perf_c
 
+    def _pending_limit_s(self, cmd: SystemCommandKind, data) -> float:
+        """How long `cmd` may stay pending: a pre-reveal interval alone can be 60 s."""
+        wait = 0.0
+        if cmd is SystemCommandKind.DELAY:
+            wait = float(data)
+        elif cmd is SystemCommandKind.PLAY_TONE:
+            wait = data[1] / 1000.0
+        elif cmd in _SEQUENCE_OF_COMMAND:
+            sequence = self._pellet_sequences.get(_SEQUENCE_OF_COMMAND[cmd])
+            wait = 0.0 if sequence is None else sequence_wait_s(sequence.steps)
+            if isinstance(data, dict):
+                if data.get("pre_reveal_stimulus") is not None:
+                    wait += data["pre_reveal_stimulus"][0] / 1000.0
+                if data.get("embedded_tone") is not None:
+                    wait += data["embedded_tone"][1] / 1000.0
+        return _PENDING_COMMAND_LIMIT_S + wait
+
     def _check_timedout_commands_handler(self):
         while True:
             if self._disconnect_event.wait(1):
@@ -317,12 +345,14 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             perf_now = get_perf_now()
             expired_tokens = set()
             with self._lock:
+                self._pending_limits = {
+                    token: limit for token, limit in self._pending_limits.items() if token in self._pending_tokens}
                 for pending_token, (
                     pending_cmd,
                     pending_t_perf,
                 ) in self._pending_tokens.items():
                     age_second = perf_now - pending_t_perf
-                    if age_second > 30:
+                    if age_second > self._pending_limits.get(pending_token, _PENDING_COMMAND_LIMIT_S):
                         logger.warning(
                             "Giving up on pending cmd %s for too long ; token=%s age=%s seconds",
                             pending_cmd,
@@ -339,14 +369,14 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                     self._remember_command_outcome(
                         expired,
                         "timed_out",
-                        "command acknowledgement was not received within 30 seconds",
+                        "command acknowledgement was not received in time",
                     )
                 after_commands = list(self._pending_tokens.values())
             if len(expired_tokens) > 0:
                 self._refresh_cmd_in_progress(after_commands)
                 if expired_motion:
                     self.estop_if_moving(
-                        f"{expired_motion[0].name} was not acknowledged within 30 s", frame_only=True)
+                        f"{expired_motion[0].name} was not acknowledged in time", frame_only=True)
 
     @property
     def pending_tokens(self) -> List[str]:
@@ -2194,6 +2224,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         logger.debug("send_command cmd=%s token=%s nbr=%s", cmd, token, len(self._pending_tokens))
         if self._send_command(device, cmd, data, token):
             self._pending_tokens[token] = (cmd, perf_now)
+            limit = self._pending_limit_s(cmd, data)
+            if limit > _PENDING_COMMAND_LIMIT_S:
+                self._pending_limits[token] = limit
             self._remember_command_outcome(token, "pending", "")
             return token
         else:

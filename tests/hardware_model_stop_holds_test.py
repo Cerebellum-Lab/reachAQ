@@ -502,3 +502,35 @@ def test_a_stop_during_a_configuration_reload_holds_until_the_operators_home(
     # Still connected: Hardware Control's Home is the way on, and it works.
     hardware.wait_pending_command_acked(hardware.home_after_estop())
     _until(lambda: not hardware.estop_active)
+
+
+# -- the 30 s limit on a pending command (audit B1-05) -----------------------------------------
+
+@pytest.mark.parametrize("send, longest_s", [
+    (lambda hm: hm.send_pellet(pre_reveal_stimulus=(60_000, 1000, 3)), 60.0),
+    (lambda hm: hm.send_pellet(embedded_tone=(5000, 40_000)), 40.0),
+    (lambda hm: hm.play_tone(5000, 40.0), 40.0),
+    (lambda hm: hm.delay(40.0), 40.0),
+], ids=["pre-reveal", "embedded-tone", "tone", "delay"])
+def test_a_command_with_a_long_delay_is_not_given_up_while_it_runs(
+    hardware, queue_, rig, monkeypatch, send, longest_s,
+):
+    _connect(hardware, queue_, rig)
+    hardware._last_requested_set_coordinates = hardware._last_requested_set_coordinates.replace(x=1., y=1., z=1.)
+    monkeypatch.setattr(hardware, "_send_command", lambda *args, **kwargs: True)  # stays pending
+    token = send(hardware)
+    started = hardware._pending_tokens[token][1]
+
+    class _OnePass:
+        def __init__(self):
+            self.waits = iter((False, True))
+
+        def wait(self, _timeout):
+            return next(self.waits)
+
+    for age, pending in ((longest_s + 25.0, True), (longest_s + 35.0, False)):
+        monkeypatch.setattr(hardware_model_module, "get_perf_now", lambda age=age: started + age)
+        with monkeypatch.context() as patched:
+            patched.setattr(hardware, "_disconnect_event", _OnePass())
+            hardware._check_timedout_commands_handler()
+        assert (token in hardware._pending_tokens) is pending

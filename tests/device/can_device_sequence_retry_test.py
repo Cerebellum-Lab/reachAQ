@@ -99,3 +99,63 @@ def test_nothing_follows_a_step_that_is_never_acknowledged(board):
     sequence = [n for n in _names(board) if n != "STOP"]
     assert sequence == ["move_motor_x"] + ["retrieve_pellet"] * 3
     assert not board.acked("refusal-test")
+
+
+# -- B1-05: a delay or tone is acknowledged when it ends --------------------------------------
+
+def _board_takes_its_time(board, name, seconds_of):
+    """As the firmware: the ack of a DELAY or TONE comes when it ends."""
+    acked = []
+
+    def call(*args):
+        board.frames.append((name, args))
+        uuid = board.interface.next_uuid()
+
+        def ack():
+            acked.append(len(board.frames))  # how many frames had gone out by then
+            board.interface._messages.append(Acknowledge(uuid=uuid, error=0))
+
+        threading.Timer(seconds_of(*args), ack).start()
+        return True
+
+    board._replace(name, call)
+    return acked
+
+
+@pytest.mark.parametrize("kind, data, name", [
+    (SystemCommandKind.SEND_PELLET, {"pre_reveal_stimulus": (500, 1000, 3)}, "delay"),
+    (SystemCommandKind.SEND_PELLET, {"embedded_tone": (5000, 500)}, "emit_tone"),
+    (SystemCommandKind.DELAY, 0.5, "delay"),
+    (SystemCommandKind.PLAY_TONE, (5000, 500), "emit_tone"),
+], ids=["pre-reveal", "embedded-tone", "delay", "tone"])
+def test_a_delay_or_tone_longer_than_the_ack_timeout_is_waited_for(board, kind, data, name):
+    seconds = (lambda d: d) if name == "delay" else (lambda _hz, ms: ms / 1000.0)
+    acked = _board_takes_its_time(board, name, seconds)
+
+    frames = _run(board, kind, data)
+
+    names = [frame[0] for frame in frames]
+    assert names.count(name) == 1, "sent again while it was still running"
+    assert acked == [names.index(name) + 1], "a step after it went out before it ended"
+    assert _alive(board)
+
+
+def test_the_longest_pre_reveal_is_given_its_own_time(board):
+    board.answer("delay", None)
+
+    board.send(SystemCommandKind.SEND_PELLET, {"pre_reveal_stimulus": (60_000, 1000, 3)})
+    ctx = board.device._boards_pending_ctx[Target.PELLET_DEVICE]
+    deadline = time.monotonic() + 3
+    while not (ctx.prev_command and "delay" in str(ctx.prev_command[1])) and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+    assert ctx.ack_timeout_used == pytest.approx(60.0 + 0.15)
+
+
+def test_a_configured_sequence_with_a_long_delay_runs_in_order(board):
+    board.device.notify_message(SystemCommandKind.SET_LOAD_PELLET_PROCEDURE,
+                                MotorSteps("load", [{"z": 5.0}, {"delay": 0.5}, {"z": 0.0}]))
+    _board_takes_its_time(board, "delay", lambda d: d)
+
+    assert [frame[0] for frame in _run(board, SystemCommandKind.LOAD_PELLET)] == [
+        "move_motor_z", "delay", "move_motor_z"]

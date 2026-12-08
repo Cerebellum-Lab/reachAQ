@@ -7704,7 +7704,8 @@ class AppModel(ObservableObject):
         )
         if token is None:
             raise RuntimeError(f"Tone {profile.profile_id} was not queued at {phase}")
-        self._hardware.wait_pending_command_acked(token, timeout=5.0)
+        # The board acknowledges a tone when it ends.
+        self._hardware.wait_pending_command_acked(token, timeout=5.0 + profile.duration_ms / 1000.0)
 
     def _prepare_protocol_laser(self, profile, recipe):
         prepare = getattr(self._laser, "prepare_pulse_profile", None)

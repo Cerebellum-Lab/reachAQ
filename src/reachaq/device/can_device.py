@@ -592,6 +592,15 @@ class CanDevice(Device):
                 self._commanded_pos[motor] = end
             return result
 
+        def send_delay(duration):
+            self._prev_command_timeout = self._timed_ack_timeout(duration)
+            return self._interface.delay(duration)
+
+        def play_tone(data):
+            frequency, duration_ms = data if isinstance(data, tuple) else (data, 500)
+            self._prev_command_timeout = self._timed_ack_timeout(duration_ms / 1000.0)
+            return self._interface.emit_tone(frequency, duration_ms)
+
         def send_fixed_xyz(_):
             deadline, ends = self._fixed_xyz_deadline()
             if deadline is not None:
@@ -655,7 +664,7 @@ class CanDevice(Device):
 
             SystemCommandKind.SEND_RETRACT: lambda _: self._start_sequence(self._move_retract),
 
-            SystemCommandKind.DELAY: self._interface.delay,
+            SystemCommandKind.DELAY: send_delay,
 
             SystemCommandKind.READ_MOTOR_CONFIGURATION: self._interface.request_motor_config,
 
@@ -683,11 +692,7 @@ class CanDevice(Device):
             SystemCommandKind.SET_RGB_LED:
                 lambda data: self._interface.set_color_led(data[0], data[1], data[2]),
 
-            SystemCommandKind.PLAY_TONE:
-                lambda data: (
-                    self._interface.emit_tone(data[0], data[1]) if isinstance(data, tuple)
-                    else self._interface.emit_tone(data, 500)  # 500 millisecond
-                ),
+            SystemCommandKind.PLAY_TONE: play_tone,
 
             SystemCommandKind.SET_MOTOR_DRIFT: self._interface.set_motors_drift,
             SystemCommandKind.SET_AUTO_CORRECT_DRIFT: self._interface.set_auto_correct_motor_drift,
@@ -1056,6 +1061,11 @@ class CanDevice(Device):
             deadline, end = self._move_deadline(Motor.PELLET_Y_MOTOR, 0.0, home=True)
             return deadline, {Motor.PELLET_Y_MOTOR: end}
         return None, {}
+
+    def _timed_ack_timeout(self, duration_s) -> float:
+        """The ack timeout of a DELAY or TONE: the board acknowledges both when they end
+        (pellet 2.4.0, modules/status.c and tone.c), so their duration plus the usual timeout."""
+        return float(duration_s) + self.default_command_ack_timeout_duration
 
     def _log_ack_timing(self, outcome: str, board_ctx: _BoardPendingContext, p_now: float, level: int) -> None:
         """One parseable line per stepper frame, acked or past its deadline (documented in
@@ -2701,12 +2711,14 @@ class CanDevice(Device):
             motor = Motor.DELAY
             duration = step['delay']
             success = self._interface.delay(duration)
+            step_deadline = self._timed_ack_timeout(duration)
 
         elif 'tone' in step:
             motor = Motor.TONE
             freq, duration = step['tone'].split(',')  # noqa  # (hz), (sec)
             frequency_hz = int(freq)
             duration_ms = round(float(duration) * 1000)  # not int(): "1.001" * 1000 is 1000.999...
+            step_deadline = self._timed_ack_timeout(duration_ms / 1000.0)
             success = self._send_then_record(
                 board,
                 SystemCommandKind.PLAY_TONE,
@@ -2839,7 +2851,9 @@ class CanDevice(Device):
                         if motor_cfg is not None:
                             cmd_ack_timeout = motor_cfg.uuid_ack_timeout
                 if cmd_ack_timeout is None:
-                    cmd_ack_timeout = step_deadline  # a stepper step: its own profile
+                    cmd_ack_timeout = step_deadline  # a stepper step's profile, a delay's or tone's duration
+                elif 'delay' in step or 'tone' in step:
+                    cmd_ack_timeout = max(cmd_ack_timeout, step_deadline)  # never less than it takes
                 if cmd_ack_timeout is not None:
                     self._prev_command_timeout = cmd_ack_timeout
             self._commanded_pos.update(step_ends)
@@ -2900,6 +2914,17 @@ def sequence_stepper_targets(
             for idx, axis in enumerate("xyz"):
                 pos[idx] = send[idx]
                 yield axis, send[idx]
+
+
+def sequence_wait_s(steps: Iterable[Dict[str, Any]]) -> float:
+    """Seconds the delay and tone steps of `steps` take on the board."""
+    total = 0.0
+    for step in steps:
+        if 'delay' in step:
+            total += float(step['delay'])
+        elif 'tone' in step:
+            total += float(step['tone'].split(',')[1])
+    return total
 
 
 def default_load_pellet() -> MotorSteps:
