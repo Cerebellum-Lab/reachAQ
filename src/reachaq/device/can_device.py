@@ -105,9 +105,18 @@ _shutdown_requested = _Sentinel(role="shutdown_requested")
 # put the release on the bus in order, before the home queued after it.
 _estop_abort = _Sentinel(role="estop_abort")
 _estop_release = _Sentinel(role="estop_release")
+# What _execute_if_active returns for a command a stop ended before its frame was written.
+_stopped_before_send = _Sentinel(role="stopped_before_send")
 
+#: The stop of a disconnect that finds the stage moving (CanDevice.disconnect).
+DISCONNECT_STOP_REASON = "the CAN device disconnected during a move"
 # STEPPER_STOP's motor_mask for every stepper (pellet 2.4.0).
 _STOP_ALL_AXES = 0
+# The longest a stop waits for a motion frame already being written, so that it goes out
+# after it. A bus write does not block (python-can's SocketCAN send polls a full buffer
+# once), so this is normally well under a millisecond. Past it the stop is written anyway,
+# and the late frame is followed by another (CanDevice._write_motion).
+_STOP_WRITE_WAIT_S = 0.02
 # How long a stopped command's uuid, or a NEEDS_HOME fault's, is remembered: the board's
 # late ACK or fault for it is then recognised. uuids are 8 bits and wrap after 255
 # commands, so this stays well below the time that takes.
@@ -157,6 +166,10 @@ _MOTION_COMMANDS = _STEPPER_SEQUENCES | {
 _STEPPER_FRAME_CLASSES = frozenset({
     RefusedCommandClass.STEPPER_MOVE, RefusedCommandClass.STEPPER_HOME, RefusedCommandClass.FIXED_XYZ,
 })
+
+
+class _MotionHeld(Exception):
+    """A stop has begun: this step or command must not be written."""
 
 
 def _classify_sent_frame(prev_command) -> Tuple[RefusedCommandClass, Tuple[Motor, ...], str]:
@@ -339,7 +352,8 @@ class CanDevice(Device):
                  shutdown_callback: Optional[Callable[[str], None]] = None,
                  failure_callback: Optional[Callable[[CanFailure], None]] = None,
                  operation_callback: Optional[Callable[..., None]] = None,
-                 estop_callback: Optional[Callable[[str, Tuple[Motor, ...], bool], None]] = None):
+                 estop_callback: Optional[Callable[[str, Tuple[Motor, ...], bool], None]] = None,
+                 hold_until_release: bool = False):
         """
         Initialize the CANbus device interface.
 
@@ -351,6 +365,9 @@ class CanDevice(Device):
             required_targets: CAN boards that must be present for this runtime.
             estop_callback: Called as (reason, axes, sent) after every ESTOP this
                 device sends, or fails to send (sent False), from the thread that sent it.
+            hold_until_release: After a stop, refuse motion here until release_estop, on every
+                firmware (only 2.3.1's ESTOP latches on the board). False: only what was
+                accepted before the stop is refused.
         """
         self._can_transport_configuration = can_transport or CanTransportConfiguration.from_environment()
         self._required_targets = tuple(required_targets or (Target.PELLET_DEVICE,))
@@ -371,6 +388,22 @@ class CanDevice(Device):
         # Set by a written ESTOP, cleared by the next motion command or stepper frame:
         # nothing is in flight that the stop did not already stop.
         self._stopped_since_motion = False
+        # The order of stops and motion frames. _stop_generation counts the stops begun and is
+        # raised before the stop is written; motion may be written only while it equals
+        # _stop_released_generation, checked under _motion_write_lock (_write_motion).
+        # _stop_cleaned_generation is the last stop whose stopped commands the loop has ended.
+        # _stop_state_lock guards these and is never held across a write or a wait.
+        self.hold_until_release = bool(hold_until_release)
+        self._motion_write_lock = threading.Lock()
+        self._stop_state_lock = threading.Lock()
+        self._stop_generation = 0
+        self._stop_cleaned_generation = 0
+        self._stop_released_generation = 0
+        self._stop_reason = ""
+        # A stop was written without waiting for the motion frame being written, and a motion
+        # frame did go out after the last stop: it is stopped again, and not forgotten until then.
+        self._stop_overtook_write = False
+        self._motion_after_stop = False
         # The frame the last stop used: "STOP" (pellet 2.4.0, bit 9) or "ESTOP"; None before any.
         self.last_stop_frame: Optional[str] = None
         # STEPPER_STOPs written whose ACK (uuid STEPPER_STOP_UUID) has not arrived.
@@ -554,7 +587,7 @@ class CanDevice(Device):
                 elif deadline is not None:
                     self._prev_command_timeout = deadline
             self._prev_command_is_relative = is_relative
-            result = func(*args, **kwargs)
+            result = func(*args, **kwargs) if motor is None else self._write_motion(func, *args, **kwargs)
             if motor is not None and result:
                 self._commanded_pos[motor] = end
             return result
@@ -563,7 +596,7 @@ class CanDevice(Device):
             deadline, ends = self._fixed_xyz_deadline()
             if deadline is not None:
                 self._prev_command_timeout = deadline
-            result = self._interface.fixed_position()
+            result = self._write_motion(self._interface.fixed_position)
             if result:
                 self._commanded_pos.update(ends)
             return result
@@ -818,27 +851,111 @@ class CanDevice(Device):
         swallowed. Then the command loop ends what was stopped: the command in
         flight and every queued motion command are refused with the stop's
         reason, so their waiters and tokens end. Returns whether the frame reached the bus.
+
+        No motion accepted before this call is written after the frame (_begin_stop).
+        Before the write it waits for at most one motion frame already being written,
+        and no longer than _STOP_WRITE_WAIT_S; never for an ack, a delay or a recorder.
         """
+        generation = self._begin_stop(reason)
         sent = self._write_estop(True, reason)
         try:
             # Not _put_to_cmd_queue: no shutdown check and no liveness raise.
             # A disconnect clears what is pending anyway. Queued before the listeners
             # run, so the stopped move ends "stopped", not refused by the latched
             # board's -EPERM ack on its next status tick.
-            self._commands_queue.put((_estop_abort, str(reason), None))
+            self._commands_queue.put((_estop_abort, (generation, str(reason)), None))
         except Exception:
             logger.exception("Could not queue the ESTOP's clean-up")
         self._notify_estop(reason, sent)
         return sent
 
-    def release_estop(self) -> None:
-        """Queue the ESTOP release frame, so it goes out after everything queued before it.
+    @property
+    def stop_generation(self) -> int:
+        """Counts the stops begun. Read before deciding to release, and given to release_estop:
+        a stop made after it was read is then not released."""
+        return self._stop_generation
+
+    @property
+    def motion_held(self) -> bool:
+        """A stop was made and not released: no motion frame and no sequence step is written."""
+        return self._stop_generation != self._stop_released_generation
+
+    def release_estop(self, generation: Optional[int] = None) -> None:
+        """Queue the release of stop `generation` (the latest when not given), so it takes
+        effect after everything queued before it.
 
         The board refuses every move and home with -EPERM while latched, so a
         home must follow a release. Queued, not written at once: the loop has
-        then dropped what the ESTOP stopped before the latch comes off.
+        then dropped what the ESTOP stopped before the latch comes off. A stop made
+        since is not released: the loop drops the release, and refuses the home behind it.
         """
-        self._put_to_cmd_queue((_estop_release, None, None))
+        if generation is None:
+            generation = self._stop_generation
+        self._put_to_cmd_queue((_estop_release, int(generation), None))
+
+    def _begin_stop(self, reason: str) -> int:
+        """Hold all motion from here on, then let a motion frame being written finish.
+
+        Runs before the stop is written. Returns the stop's generation."""
+        with self._stop_state_lock:
+            self._stop_generation += 1
+            self._stop_reason = str(reason)
+            generation = self._stop_generation
+        if self._motion_write_lock.acquire(timeout=_STOP_WRITE_WAIT_S):
+            self._motion_write_lock.release()
+        else:
+            with self._stop_state_lock:
+                self._stop_overtook_write = True
+        return generation
+
+    def _finish_stop(self, generation: int) -> None:
+        """The loop has ended everything accepted before stop `generation`."""
+        with self._stop_state_lock:
+            self._stop_cleaned_generation = max(self._stop_cleaned_generation, generation)
+            if not self.hold_until_release and generation == self._stop_generation:
+                self._stop_released_generation = generation
+
+    def _write_motion(self, write: Callable[..., bool], *args, **kwargs) -> bool:
+        """Write one frame that can move something, unless a stop has begun (_MotionHeld).
+
+        The one way to write motion: first frames, next steps and retries. The check and the
+        write are under the lock a stop waits for, so the frame goes out before the stop or
+        not at all. Only when the write outlasts that wait can it follow the stop; it is then
+        stopped again at once, and kept awaited until a stop was written (_end_stopped_commands).
+        """
+        late = False
+        try:
+            with self._motion_write_lock:
+                with self._stop_state_lock:
+                    if self.motion_held:
+                        raise _MotionHeld(self._stop_reason)
+                    self._stop_overtook_write = False
+                try:
+                    return write(*args, **kwargs)
+                finally:
+                    with self._stop_state_lock:
+                        late = self._stop_overtook_write
+                        self._motion_after_stop = self._motion_after_stop or late
+        finally:
+            if late:
+                self._write_estop(True, f"a motion frame followed the stop ({self._stop_reason})")
+
+    def _release_stop(self, generation: int) -> None:
+        """Write the ESTOP release and allow motion, unless another stop was made since."""
+        with self._motion_write_lock:
+            with self._stop_state_lock:
+                current = generation == self._stop_generation and generation <= self._stop_cleaned_generation
+                self._stop_overtook_write = False
+            if current:
+                self._write_estop(False, "released before a home")
+            with self._stop_state_lock:
+                late = current and self._stop_overtook_write
+                if current and generation == self._stop_generation:
+                    self._stop_released_generation = generation
+        if late:
+            self._write_estop(True, f"a release followed the stop ({self._stop_reason})")
+        if not current:
+            logger.error("Pellet stop not released: the stage was stopped again (%s)", self._stop_reason)
 
     # -- per-move ack deadlines (motion_deadline) ------------------------------------
 
@@ -964,6 +1081,7 @@ class CanDevice(Device):
         """An all-axes STEPPER_STOP; one immediate retry of a failed write, as for ESTOP.
         quiet: a routine stop (teardown with nothing moving), logged below ERROR."""
         sent = False
+        after_motion = self._motion_after_stop  # this stop begins after that frame
         for attempt in (1, 2):
             try:
                 sent = bool(self._interface.stepper_stop(_STOP_ALL_AXES))
@@ -975,6 +1093,8 @@ class CanDevice(Device):
             self._stop_acks_outstanding += 1
             self.last_stop_frame = "STOP"
             self._stopped_since_motion = True
+            if after_motion:
+                self._motion_after_stop = False
             self._forget_commanded_positions()  # where a stop left the axes is not known
             (logger.info if quiet else logger.error)("Pellet STOP (all axes) sent: %s", reason)
         elif quiet:
@@ -993,6 +1113,7 @@ class CanDevice(Device):
             return True
         estop = getattr(self._interface, "estop", None)
         sent = False
+        after_motion = self._motion_after_stop
         # One immediate retry of a failed write: the frame latches and is idempotent.
         # This is not a re-send of a frame that went out.
         for attempt in (1, 2):
@@ -1008,6 +1129,8 @@ class CanDevice(Device):
         if asserted and sent:
             self.last_stop_frame = "ESTOP"
             self._stopped_since_motion = True
+            if after_motion:
+                self._motion_after_stop = False
             self._forget_commanded_positions()  # where a stop left the axes is not known
         if asserted:
             logger.error("Pellet ESTOP %s: %s", "sent" if sent else "NOT SENT (bus write failed)", reason)
@@ -1032,7 +1155,10 @@ class CanDevice(Device):
         before_clean_up runs after the frame and the listeners: a refusal that
         decided the stop reaches its waiters only once the stage is stopped.
         """
+        generation = self._begin_stop(reason)
         sent = self._write_estop(True, reason)
+        # Motion stays held until the loop has read what was queued before the stop.
+        self._commands_queue.put((_estop_abort, (generation, None), None))
         self._notify_estop(reason, sent)
         if before_clean_up is not None:
             before_clean_up()
@@ -1045,9 +1171,15 @@ class CanDevice(Device):
         (COMMAND_REFUSED, error -EPERM, estop_reason set): never acknowledged,
         never re-sent, its remaining steps dropped. Commands that move nothing
         (SETs, tones, LEDs) stay queued.
+
+        A stepper frame that went out after the stop, and that no later stop could be
+        written for, stays awaited: its deadline stops the stage again.
         """
         board = self._boards_pending_ctx[Target.PELLET_DEVICE]
-        if board.uuid is not None:
+        if self._motion_after_stop:
+            self._write_estop(True, f"a motion frame followed the stop ({reason})")
+        still_awaited = self._motion_after_stop and board.uuid is not None and board.stepper_motion
+        if board.uuid is not None and not still_awaited:
             self._remember_stopped_uuid(board.uuid)  # the board's late ACK for it is expected
         held_set = board.busy_set_entry  # a SET moves nothing: it stays queued
         token = None if held_set is not None else board.ctx
@@ -1057,18 +1189,19 @@ class CanDevice(Device):
         command_class, motors, step = _classify_sent_frame(board.prev_command)
         kind = board.kind
         dropped = len(board.compound_steps or [])
-        was_engaged = board.uuid_ack_timeout_engaged
+        was_engaged = board.uuid_ack_timeout_engaged and not still_awaited
         board.ctx = None
-        board.kind = None
-        board.uuid = None
-        board.prev_command = None
-        board.prev_command_relative = False
-        board.prev_command_skips_retry = False
-        board.last_stim_output = None
-        board.repeated_command_count = 0
         board.compound_steps = None
-        board.stepper_motion = False
-        board.uuid_ack_timeout_engaged = False
+        if not still_awaited:
+            board.kind = None
+            board.uuid = None
+            board.prev_command = None
+            board.prev_command_relative = False
+            board.prev_command_skips_retry = False
+            board.last_stim_output = None
+            board.repeated_command_count = 0
+            board.stepper_motion = False
+            board.uuid_ack_timeout_engaged = False
         if was_engaged and not any(b.uuid_ack_timeout_engaged for b in self._boards_pending_ctx.values()):
             self.property_changed(self.UUID_ACK_TIMEOUT_ENGAGED, False, True)
         if token is not None:
@@ -1086,16 +1219,27 @@ class CanDevice(Device):
             if not moves:
                 kept.append(entry)
                 continue
-            logger.error("ESTOP dropped queued %s (context=%s)", getattr(inner, "name", inner), ctx)
-            if ctx is not None:
-                self._refuse_command(CommandRefusal(
-                    token=ctx, error=EPERM, command=inner, step=getattr(inner, "name", str(inner)),
-                    command_class=RefusedCommandClass.OTHER, perf_c=get_perf_now(),
-                    estop_reason=str(reason), motion_safety=self.stepper_motion_safety,
-                ))
+            self._refuse_unsent_motion(inner, ctx, reason)
         if held_set is not None:
             kept.insert(0, held_set)
         cur_commands[:] = kept
+
+    def _refuse_unsent_motion(self, kind, ctx, reason: str) -> None:
+        logger.error("ESTOP dropped queued %s (context=%s)", getattr(kind, "name", kind), ctx)
+        if ctx is not None:
+            self._refuse_command(CommandRefusal(
+                token=ctx, error=EPERM, command=kind, step=getattr(kind, "name", str(kind)),
+                command_class=RefusedCommandClass.OTHER, perf_c=get_perf_now(),
+                estop_reason=str(reason), motion_safety=self.stepper_motion_safety,
+            ))
+
+    def _end_command_stopped_before_send(self, board: _BoardPendingContext, kind, ctx, cur_commands: list) -> None:
+        """A stop began after the loop took this command or step, before its frame was written."""
+        self._compound_movement = None
+        self._prev_command = None
+        board.kind = kind
+        board.ctx = ctx
+        self._end_stopped_commands(self._stop_reason, cur_commands)
 
     def _put_to_cmd_queue(self, obj):
         if self._want_exit.is_set():
@@ -1111,7 +1255,10 @@ class CanDevice(Device):
         with self._command_execution_lock:
             if self._want_exit.is_set():
                 return _shutdown_requested
-            return func(*args, **kwargs)
+            try:
+                return func(*args, **kwargs)
+            except _MotionHeld:
+                return _stopped_before_send
 
     def _check_pellet_status_age(self):
         logger.verbose("running")
@@ -1224,11 +1371,21 @@ class CanDevice(Device):
                 break
             kind, data, ctx = raw
             if kind is _estop_abort:
-                # The frame went out from the thread that called estop().
-                self._end_stopped_commands(data, cur_commands)
+                # The frame went out from the thread that called estop(). No reason: the loop
+                # made the stop itself and has ended what it stopped. An earlier stop's entry
+                # behind a later one's finds everything ended, and what followed is not its.
+                generation, reason = data
+                if generation > self._stop_cleaned_generation:
+                    if reason is not None:
+                        self._end_stopped_commands(reason, cur_commands)
+                    self._finish_stop(generation)
                 continue
             if kind is _estop_release:
-                self._write_estop(False, "released before a home")
+                self._release_stop(data)
+                continue
+            if kind in _MOTION_COMMANDS and self.motion_held:
+                # Refused as it is read, not kept waiting: it must not outlive the release.
+                self._refuse_unsent_motion(kind, ctx, self._stop_reason)
                 continue
             raw = kind, data, ctx, p_now
             if ctx is not None and p_now is not None:
@@ -1483,8 +1640,12 @@ class CanDevice(Device):
                 kind, steps = data
                 target_board.kind = kind
                 target_board.compound_steps = steps
-                if self._execute_if_active(self._perform_compound_until_sent, target_board, steps) is _shutdown_requested:
+                result = self._execute_if_active(self._perform_compound_until_sent, target_board, steps)
+                if result is _shutdown_requested:
                     break
+                if result is _stopped_before_send:
+                    self._end_command_stopped_before_send(target_board, kind, ctx, cur_commands)
+                    continue
 
             elif kind is _uuid_ack:
                 assert found_board_with_uuid_ack is not None
@@ -1504,8 +1665,12 @@ class CanDevice(Device):
                     if found_board_with_uuid_ack is not target_board:
                         found_board_with_uuid_ack.ctx = None
                         found_board_with_uuid_ack.kind = None
-                    if self._execute_if_active(self._perform_compound_until_sent, target_board, steps) is _shutdown_requested:
+                    result = self._execute_if_active(self._perform_compound_until_sent, target_board, steps)
+                    if result is _shutdown_requested:
                         break
+                    if result is _stopped_before_send:
+                        self._end_command_stopped_before_send(target_board, kind, ctx, cur_commands)
+                        continue
                 else:
                     assert target_board is found_board_with_uuid_ack
 
@@ -1526,7 +1691,7 @@ class CanDevice(Device):
                         result = self._execute_if_active(handler, *data.args, **data.kwargs)
                     else:
                         result = self._execute_if_active(handler, data)
-                    if result is _shutdown_requested:
+                    if result is _shutdown_requested or result is _stopped_before_send:
                         break
                     success = result
                     if success:
@@ -1534,6 +1699,9 @@ class CanDevice(Device):
                     logger.error("Failed sending %s to bus", kind)
                 if self._want_exit.is_set():
                     break
+                if result is _stopped_before_send:
+                    self._end_command_stopped_before_send(target_board, kind, ctx, cur_commands)
+                    continue
                 if not success:
                     err = RuntimeError(f"Failed writing too many consecutive times to the device/bus. kind={kind} ctx={ctx}")
                     err.can_failure = CanFailure(
@@ -1925,6 +2093,8 @@ class CanDevice(Device):
             board.busy_set_due = math.inf
             board.busy_set_retries = 0
         self._motion_tokens.clear()
+        self._motion_after_stop = False
+        self._finish_stop(self._stop_generation)  # its clean-up entry may have been drained above
 
     def disconnect(self):
         # The device-level choke point: HardwareModel's teardown, the transport worker's
@@ -1933,7 +2103,7 @@ class CanDevice(Device):
         try:
             if getattr(self._interface, "is_open", False):
                 if self.motion_possibly_in_flight:
-                    self.estop("the CAN device disconnected during a move")
+                    self.estop(DISCONNECT_STOP_REASON)
                 elif self.stepper_motion_safety:
                     # H1: a STOP on every teardown, before CAN closes. On a 2.4.0 board it
                     # needs no release and leaves an idle axis homed, so it costs nothing;
@@ -2366,7 +2536,7 @@ class CanDevice(Device):
             )
             # or should we move to 0 instead ?
             return motor, True
-        return motor, meth(new_pos)
+        return motor, self._write_motion(meth, new_pos)
 
     def _send_then_record(self, board: _BoardPendingContext, kind, data, send: Callable[[], bool]) -> bool:
         """
@@ -2463,7 +2633,12 @@ class CanDevice(Device):
     def _perform_next_compound_step(self, board: _BoardPendingContext, compound_movements: List[Dict[str, Any]]) -> bool:
         """
         Issue the next step in a multi-step motor sequence.
+
+        Raises _MotionHeld once a stop has begun: none of a stopped sequence's steps goes
+        out, its delays, tones and stimulus pulses included.
         """
+        if self.motion_held:
+            raise _MotionHeld(self._stop_reason)
         step = compound_movements[0]
         orig_step = step.copy()
         logger.debug("executing next compound step: %s (remains after=%s)",
@@ -2482,21 +2657,21 @@ class CanDevice(Device):
         if 'x' in step:
             motor = Motor.PELLET_X_MOTOR
             location = _to_tuple(step['x'])
-            success = self._interface.move_motor_x(location, save_as_fixed=save_as_fixed)
+            success = self._write_motion(self._interface.move_motor_x, location, save_as_fixed=save_as_fixed)
 
         elif 'y' in step:
             motor = Motor.PELLET_Y_MOTOR
             location = _to_tuple(step['y'])
-            success = self._interface.move_motor_y(location, save_as_fixed=save_as_fixed)
+            success = self._write_motion(self._interface.move_motor_y, location, save_as_fixed=save_as_fixed)
 
         elif 'z' in step:
             motor = Motor.PELLET_Z_MOTOR
             location = _to_tuple(step['z'])
-            success = self._interface.move_motor_z(location, save_as_fixed=save_as_fixed)
+            success = self._write_motion(self._interface.move_motor_z, location, save_as_fixed=save_as_fixed)
 
         elif '_servo_move' in step:  # should be internal only
             motor, position = step['_servo_move']  # noqa
-            success = self._interface.move_servo_motor(motor, position)
+            success = self._write_motion(self._interface.move_servo_motor, motor, position)
 
         elif 'load_arm' in step:
             motor = Motor.PELLET_LOAD_SERVO
@@ -2512,12 +2687,12 @@ class CanDevice(Device):
         elif '_servo_max_pos' in step:
             motor: Motor = step['_servo_max_pos']  # noqa
             cfg = self._motor_configs[motor]
-            success = self._interface.move_servo_motor(motor, cfg.maximum_position)
+            success = self._write_motion(self._interface.move_servo_motor, motor, cfg.maximum_position)
 
         elif '_servo_min_pos' in step:
             motor: Motor = step['_servo_min_pos']  # noqa
             cfg = self._motor_configs[motor]
-            success = self._interface.move_servo_motor(motor, cfg.minimum_position)
+            success = self._write_motion(self._interface.move_servo_motor, motor, cfg.minimum_position)
 
         elif 'delay' in step:
             motor = Motor.DELAY
@@ -2566,7 +2741,7 @@ class CanDevice(Device):
 
             if predefined == 'send':
                 motor = Motor.PELLET_X_MOTOR  # could choose Y or Z
-                success = self._interface.fixed_position()
+                success = self._write_motion(self._interface.fixed_position)
 
             elif predefined == 'cover':
                 motor = Motor.PELLET_COVER_SERVO
@@ -2595,14 +2770,14 @@ class CanDevice(Device):
                     for m in [Motor.PELLET_Z_MOTOR, Motor.PELLET_X_MOTOR]
                 ]
                 logger.debug("initiated home steps: %s", compound_movements)
-                success = self._interface.stepper_home(motor)
+                success = self._write_motion(self._interface.stepper_home, motor)
 
             else:
                 raise RuntimeError(f"Received unknown/unhandled compound step: {step}")
 
         elif 'servo_attach' in step:
             motor: Motor = step['servo_attach']  # noqa
-            success = self._interface.servo_attach(motor)
+            success = self._write_motion(self._interface.servo_attach, motor)
 
         elif 'servo_detach' in step:
             motor: Motor = step['servo_detach']  # noqa
@@ -2611,29 +2786,31 @@ class CanDevice(Device):
         elif 'home' in step:
             # NB: to not mix with predefined->home, which is 3 times this home but each with separate stepper.
             motor: Motor = step['home']  # noqa
-            success = self._interface.stepper_home(motor)
+            success = self._write_motion(self._interface.stepper_home, motor)
 
         elif '_internal_func' in step:
             func = step['_internal_func']
             motor: Motor = step['_internal_func_motor']  # noqa
-            success = func()  # noqa
             if func is _no_op:
+                success = True
                 self._compound_step_host_only = True
+            else:
+                success = self._write_motion(func)  # noqa
 
         elif 'send_x_rel' in step or 'send_y_rel' in step or 'send_z_rel' in step:
             motor, success = self._perform_send_rel_move(step)
 
         elif 'x_rel' in step:
             motor = Motor.PELLET_X_MOTOR
-            success = self._interface.move_motor_x(step['x_rel'], relative=True)
+            success = self._write_motion(self._interface.move_motor_x, step['x_rel'], relative=True)
 
         elif 'y_rel' in step:
             motor = Motor.PELLET_Y_MOTOR
-            success = self._interface.move_motor_y(step['y_rel'], relative=True)
+            success = self._write_motion(self._interface.move_motor_y, step['y_rel'], relative=True)
 
         elif 'z_rel' in step:
             motor = Motor.PELLET_Z_MOTOR
-            success = self._interface.move_motor_z(step['z_rel'], relative=True)
+            success = self._write_motion(self._interface.move_motor_z, step['z_rel'], relative=True)
 
         else:
             raise RuntimeError(f"Received unknown/unhandled compound step: {step}")
