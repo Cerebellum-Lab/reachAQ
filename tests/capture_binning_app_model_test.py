@@ -1,10 +1,11 @@
-import inspect
 import threading
 from types import SimpleNamespace
 
 import pytest
 
 from reachaq.app.model.app_model import AppModel, _camera_configured_metadata
+from reachaq.app.model.video_capture_model import VideoCaptureModel
+from reachaq.core import CameraId
 
 
 class _Camera:
@@ -120,10 +121,32 @@ def test_a_malformed_binning_is_logged_not_raised_so_the_camera_start_can_refuse
     assert _differs_warnings(caplog) == []
 
 
-def test_capture_start_checks_the_stereo_binning_before_it_starts_the_cameras():
-    source = inspect.getsource(AppModel.capture_start)
-    assert source.index("self._warn_if_stereo_capture_binning_differs()") < source.index(
-        "self._start_reach_camera_domains(")
+def test_capture_start_checks_the_stereo_binning_before_it_starts_the_cameras(
+        app_model, system_config, trainer_config_dir, monkeypatch, caplog):
+    for camera in system_config.cameras:
+        camera.is_enabled = camera.id in (CameraId.Left, CameraId.Right)
+        camera.params.update(hbin=4, vbin=4)
+        if camera.id == CameraId.Right:
+            camera.params["capture_binning"] = 2
+    system_config.save_default(trainer_config_dir)
+    assert app_model.load_configuration() is True
+    warned_at_camera_start = []
+
+    def prepare(self, *_args, **_kwargs):
+        # Where a camera's process starts; False starts none, and Start goes on without it.
+        warned_at_camera_start.append((self.name, len(_differs_warnings(caplog))))
+        return False
+
+    monkeypatch.setattr(VideoCaptureModel, "on_prepare_capture", prepare)
+    with caplog.at_level("WARNING"):
+        try:
+            # A difference is reported, not refused.
+            assert app_model.capture_start() is True
+        finally:
+            app_model.capture_stop()
+    # The first camera is the primary, which the other one waits for.
+    assert warned_at_camera_start[0] == (app_model.left_camera.name, 1)
+    assert len(_differs_warnings(caplog)) == 1
 
 
 def test_session_metadata_names_the_capture_and_inference_shapes():
