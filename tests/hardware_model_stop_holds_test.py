@@ -270,7 +270,24 @@ def _at_detach(monkeypatch, _rig, press):
     monkeypatch.setattr(HardwareModel, "_send_command", send)
 
 
+def _in_a_configuration_write(monkeypatch, _rig, press):
+    """The write is on the bus and not yet acknowledged as STOP is pressed."""
+    real = EmulationInterface.set_motor_configuration
+    pressed = []
+
+    def write(interface, *args, **kwargs):
+        if pressed:
+            return real(interface, *args, **kwargs)
+        pressed.append(threading.Timer(0.05, press))
+        EmulationInterface.next_uuid()  # no ack
+        pressed[0].start()
+        return True
+
+    monkeypatch.setattr(EmulationInterface, "set_motor_configuration", write)
+
+
 _BEFORE_THE_HOME = {
+    "configuration write in flight": _in_a_configuration_write,
     "no device yet": _hook_before(CanDevice, "__init__"),
     "transport not open": _hook_before(DeviceConnection, "request_connect"),
     "version request": _hook_after(HardwareModel, "_request_board_capabilities"),
@@ -502,6 +519,20 @@ def test_a_stop_during_a_configuration_reload_holds_until_the_operators_home(
     # Still connected: Hardware Control's Home is the way on, and it works.
     hardware.wait_pending_command_acked(hardware.home_after_estop())
     _until(lambda: not hardware.estop_active)
+
+
+def test_a_stop_that_cuts_the_reloads_writes_short_needs_a_reconnect(hardware, queue_, rig, monkeypatch):
+    # The board holds part of the new configuration: no home may run under it.
+    _connect(hardware, queue_, rig)
+    monkeypatch.setattr(hardware_model_module, "_motion_config_fingerprint", lambda: ("edited", None))
+    _in_a_configuration_write(monkeypatch, rig, _stop_once(hardware, rig))
+
+    with pytest.raises(PelletStageStoppedError, match="Refresh Hardware"):
+        hardware.reload_motion_configuration()
+
+    assert not hardware.pellet_ready and rig.homes() == []
+    assert hardware.home_after_estop() is None
+    _assert_still_stopped(hardware)
 
 
 # -- the 30 s limit on a pending command (audit B1-05) -----------------------------------------

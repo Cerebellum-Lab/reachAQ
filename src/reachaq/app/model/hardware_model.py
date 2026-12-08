@@ -92,6 +92,17 @@ class PelletStageStoppedError(RuntimeError):
         self.reason = reason
 
 
+@contextlib.contextmanager
+def _stopped_not_refused():
+    """A command that a stop ended, not the board, raises PelletStageStoppedError."""
+    try:
+        yield
+    except CommandRefusedError as exc:
+        if not exc.refusal.stopped_by_estop:
+            raise
+        raise PelletStageStoppedError(exc.refusal.estop_reason) from exc
+
+
 # What the stage refuses after an ESTOP until an operator's home succeeds: everything that
 # moves a stepper or a servo. SETs only store a position and are still sent.
 _REFUSED_WHILE_STOPPED = frozenset({
@@ -1169,7 +1180,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         _generation: Optional[int] = None,
     ):
         stop_seen = self._stop_known_to_operator()  # before the lock: a stop while it waits is later
-        with self._can_lifecycle_lock:
+        with self._can_lifecycle_lock, _stopped_not_refused():
             self._connect_stop_seen = stop_seen
             return self._connect_locked(
                 cmd_queue,
@@ -1448,7 +1459,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 return False
             log_hardware_initialization(logger, "START | pellet motion configuration reload and home")
             started = time.perf_counter()
-            self._motor_configurations = device_conn.load_default_motor_config()
+            with _stopped_not_refused():  # raised: part of the new configuration may be missing
+                self._motor_configurations = device_conn.load_default_motor_config()
             can_device.profile_ack_deadlines = bool(
                 getattr(self._motor_configurations, "profile_ack_deadlines", True))
             self._pellet_sequences = _pellet_sequences(device_conn.load_default_move_config())
@@ -1495,12 +1507,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         release = getattr(can_device, "release_estop", None)
         if release is not None:
             release(generation)
-        try:
+        with _stopped_not_refused():
             self._home_and_detach_pellet(send_acknowledged_command)
-        except CommandRefusedError as exc:
-            if not exc.refusal.stopped_by_estop:
-                raise
-            raise PelletStageStoppedError(exc.refusal.estop_reason) from exc
         if not self._clear_estop(why, stop_seen):
             raise PelletStageStoppedError(self._stop_reason())
 

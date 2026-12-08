@@ -424,7 +424,8 @@ firmware:
 - **A STOP pressed after Refresh Hardware, a System Mode start or a 3D calibration
   was started** is not cleared when that action connects the board.
 - **A STOP pressed while a changed motion configuration is being applied** leaves the
-  board connected and stopped: use Hardware Control ▸ Home.
+  board connected and stopped: use Hardware Control ▸ Home. If the STOP cut the writes
+  short, the connection is closed instead: use Refresh Hardware.
 
 The maintenance tools (`src/reachaq/pellet_delivery`, `scripts/can_console.py`,
 `src/reachaq/hardware/validate_can_hardware.py`) do not send ESTOP.
