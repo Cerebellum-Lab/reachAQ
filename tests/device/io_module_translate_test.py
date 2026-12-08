@@ -586,7 +586,7 @@ _IO_KINDS = [
 
 
 def test_io_message_kinds_have_their_numbers():
-    assert [int(kind) for _, kind in _IO_KINDS] == [313, 314, 315, 316, 317, 318]
+    assert [int(kind) for _, kind in _IO_KINDS] == [315, 316, 317, 318, 319, 320]
 
 
 @pytest.mark.parametrize("source,kind", _IO_KINDS)

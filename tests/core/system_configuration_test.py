@@ -277,6 +277,8 @@ def test_a_delivery_calibration_refuses_what_no_gate_can_use(overrides, field):
 def test_a_delivery_calibration_number_written_as_text_is_read_as_a_number():
     # YAML 1.1 reads 35e-6 (a float without a dot) as text; it is still the number meant.
     assert _calibration(offset_seconds="35e-6").offset_seconds == pytest.approx(35e-6)
+
+
 def test_config_round_trips_and_old_files_default_off():
     configuration = SystemConfiguration(
         hardware=HardwareConfiguration(
