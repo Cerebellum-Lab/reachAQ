@@ -1686,6 +1686,9 @@ class NidaqLaserController:
         # threads: a close() in between emptied it, and the ramp's own route,
         # added after, was never released.
         added_routes: List[Tuple[str, str]] = []
+        # Once the output has been let go of and the laser turned off, what
+        # failed of it; None until then, which leaves it to the cleanup.
+        output_errors = None
         with self._operation_lock:
             if self._closed:
                 raise RuntimeError(
@@ -1776,6 +1779,14 @@ class NidaqLaserController:
                 ao_task.wait_until_done(timeout=timeout_seconds)
                 # The lines run on the output's clock, for as many samples.
                 finished.update(id(task) for task in (ao_task, *digital_tasks))
+                # The laser off now, and not after the input: that one was
+                # waited for and read with the shutter open. It has had every
+                # edge of the clock the output has finished.
+                with self._operation_lock:
+                    # This thread's from here: close() leaves it alone.
+                    self._released_calibration_tasks.add(id(ao_task))
+                output_errors = []
+                self._end_ramp_output(ao_task, channel, ramp, output_errors)
                 ai_task.wait_until_done(timeout=timeout_seconds)
                 finished.add(id(ai_task))
                 raw_samples = ai_task.read(
@@ -1822,6 +1833,7 @@ class NidaqLaserController:
                     routes=added_routes,
                     owner=owner,
                     unfinished=unfinished,
+                    output_errors=output_errors,
                 )
             finally:
                 # After the tasks are stopped and closed, and after the
@@ -1926,6 +1938,35 @@ class NidaqLaserController:
                 logger.exception("Failed to close NI-DAQ PMT shutter output")
         self._raise_or_log_cleanup_errors("NI-DAQ laser pulse train", errors, run_error)
 
+    def _end_ramp_output(self, ao_task, channel, ramp, errors: list) -> None:
+        """The shutter closed, the output's task let go of, the command at its minimum.
+
+        In that order, as a pulse that did not run to its end is cleaned up:
+        the light goes out first, whatever the output holds until the reset.
+        With the controller closed the shutter is close()'s, which closed it
+        before it aborted the ramp. The command is still written here, with
+        this ramp's output task now closed: were close() to have gone on
+        without it, past its wait, its reset met that task on ao0 (-50103)
+        and the 6713 held the last ramp sample.
+        """
+        closed = self._closed
+        if ramp.close_shutter and not closed:
+            try:
+                self._close_shutter(channel)
+            except Exception as exc:
+                errors.append((f"channel {channel.channel_id.value} shutter close", exc))
+                logger.exception("Failed to close NI-DAQ laser shutter for channel %s", channel.channel_id.value)
+        # None when creating it is what failed.
+        if ao_task is not None:
+            self._stop_and_close_task("calibration analog output task", ao_task, errors)
+        try:
+            self._reset_command(channel)
+        except Exception as exc:
+            errors.append((f"channel {channel.channel_id.value} command reset", exc))
+            self._log_command_left_driven(
+                channel, "a closed calibration ramp" if closed else "its calibration ramp",
+                _ramp_holding(ramp))
+
     def _cleanup_calibration_ramp(
         self,
         ao_task: object,
@@ -1937,10 +1978,11 @@ class NidaqLaserController:
         routes: Sequence[Tuple[str, str]] = (),
         owner: str = "",
         unfinished: Optional[Dict[int, str]] = None,
+        output_errors: Optional[list] = None,
     ) -> None:
-        errors = []
+        errors = list(output_errors or ())
 
-        def stop_and_close(label, task):
+        def note_early_stop(task):
             # A finite task stopped before it finished warns (200010); the
             # filter keeps that off stderr, so this is its record.
             name = (unfinished or {}).get(id(task))
@@ -1948,11 +1990,16 @@ class NidaqLaserController:
                 logger.debug(
                     "%s: stopping its task %s before it finished (DAQmx may warn 200010)",
                     owner, name)
+
+        def stop_and_close(label, task):
+            note_early_stop(task)
             self._stop_and_close_task(label, task, errors)
 
-        # Either task is None when creating it is what failed.
-        if ao_task is not None:
-            stop_and_close("calibration analog output task", ao_task)
+        if output_errors is None:
+            # The ramp did not get to its output's end.
+            note_early_stop(ao_task)
+            self._end_ramp_output(ao_task, channel, ramp, errors)
+        # None when creating it is what failed.
         if ai_task is not None:
             stop_and_close("calibration analog input task", ai_task)
         for index, task in enumerate(digital_tasks):
@@ -1961,42 +2008,6 @@ class NidaqLaserController:
         # controller's trigger routes, connected before the ramp, stay until
         # close().
         errors.extend(self._release_routes(routes))
-        if self._closed:
-            # close() is waiting for this, and resets the laser after it with
-            # tasks of its own. The command is also written back here, with
-            # this ramp's output task now closed: were close() to have gone
-            # on without it, past its wait, its reset met that task on ao0
-            # (-50103) and the 6713 held the last ramp sample.
-            try:
-                self._write_transient_analog_sample(channel, channel.minimum_command_volts)
-            except Exception as exc:
-                errors.append((f"channel {channel.channel_id.value} command reset", exc))
-                self._log_command_left_driven(
-                    channel, "a closed calibration ramp", _ramp_holding(ramp))
-            if ramp.enable_pmt_shutter:
-                try:
-                    self._write_transient_digital_line(
-                        self._require_pmt_shutter_output(),
-                        False,
-                        "laser_pmt_shutter_calibration_reset",
-                    )
-                except Exception as exc:
-                    errors.append(("PMT shutter close", exc))
-                    logger.exception("Failed to close NI-DAQ PMT shutter output after calibration")
-            self._raise_or_log_cleanup_errors("NI-DAQ laser calibration ramp", errors, run_error)
-            return
-        try:
-            self.set_command_voltage(channel.channel_id, channel.minimum_command_volts)
-        except Exception as exc:
-            errors.append((f"channel {channel.channel_id.value} command reset", exc))
-            self._log_command_left_driven(
-                channel, "its calibration ramp", _ramp_holding(ramp))
-        if ramp.close_shutter:
-            try:
-                self.set_shutter_open(channel.channel_id, False)
-            except Exception as exc:
-                errors.append((f"channel {channel.channel_id.value} shutter close", exc))
-                logger.exception("Failed to close NI-DAQ laser shutter for channel %s", channel.channel_id.value)
         if ramp.enable_pmt_shutter:
             try:
                 self._write_transient_digital_line(
@@ -2725,14 +2736,17 @@ class NidaqLaserController:
             waveform.extend([command_volts] * ramp.samples_per_step)
         if not waveform:
             raise ValueError("laser calibration ramp waveform is empty")
+        # After the last step, at the laser's minimum: the points read only the
+        # steps' samples (_build_calibration_points).
+        if waveform[-1] != channel.minimum_command_volts:
+            # The 6713 holds its last sample after a finite generation: ended
+            # on the ramp's last level, the laser stayed on until its reset.
+            waveform.append(channel.minimum_command_volts)
         if len(waveform) % 2:
             # The 6713 refuses a timed write whose samples per channel times
             # channels is odd (-200692), as for a pulse train
             # (_pulse_train_samples); the ramp's one channel made 11 steps x
-            # 501 samples, which the panel allows, a refused ramp. One sample
-            # at the minimum after the last step: the points read only the
-            # steps' samples (_build_calibration_points), and the output ends
-            # off rather than on the ramp's last level.
+            # 501 samples, which the panel allows, a refused ramp.
             waveform.append(channel.minimum_command_volts)
         return waveform
 
