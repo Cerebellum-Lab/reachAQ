@@ -1554,6 +1554,9 @@ class CanDevice(Device):
                 board_ctx.prev_command = None
                 board_ctx.uuid = None
                 board_ctx.ctx = None  # it's also included in prev_command
+                # So are the steps after it. Left attached, the board does not count as available,
+                # and they would be sent ahead of the retry.
+                board_ctx.compound_steps = None
                 break  # only retry 1 board at a time
             # a busy SET whose wait is over goes out again, ahead of what queued behind it:
             if retrying_board is None and kind is None:
