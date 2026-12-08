@@ -25,6 +25,9 @@ All notable changes to reachAQ are recorded here. The format follows
   command up until the input had been read: over 5 s if the input stalled. Every ramp now
   ends on the laser's minimum, and the shutter closes and the command resets before the
   input is waited for. The calibration points are computed from the same samples as before.
+- **One failed laser command reset no longer blocks every later one.** A task whose channel
+  could not be added stayed open and kept its name, so NI-DAQmx refused each later reset,
+  the one at close included. Such a task is now closed.
 - **The pellet is no longer taken for the Triangle when its 3-gon fit collapses.** On a round
   blob OpenCV's polygon fit could shrink to a few percent of the blob's area, which passed the
   pellet as the Triangle in camera2 on christielab10 and gave a wrong 3-view fix at 2.9 px

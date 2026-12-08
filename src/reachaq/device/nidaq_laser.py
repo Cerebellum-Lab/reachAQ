@@ -565,7 +565,7 @@ class _NidaqLaserTasks:
     analog_output: Optional[object]
     diode_input: Optional[object]
     command_copy_input: Optional[object]
-    shutter_output: object
+    shutter_output: Optional[object]
     auxiliary_output: Optional[object]
 
     def close(self) -> None:
@@ -2559,34 +2559,52 @@ class NidaqLaserController:
         return errors
 
     def _create_channel_tasks(self, channel: LaserChannelConfiguration) -> _NidaqLaserTasks:
-        analog_output = None
-        if not self._configuration.hardware_timed:
-            analog_output = self._create_analog_output_task(channel, f"laser_{channel.channel_id.value}_ao")
-        diode_input = None
-        if self._feedback_reader is None:
-            diode_input = self._nidaqmx.Task(f"laser_{channel.channel_id.value}_ai")
-            self._add_voltage_input(diode_input, channel.diode_input)
+        laser = f"laser_{channel.channel_id.value}"
+        made = _NidaqLaserTasks(None, None, None, None, None)
+        try:
+            if not self._configuration.hardware_timed:
+                made.analog_output = self._create_analog_output_task(channel, f"{laser}_ao")
+            if self._feedback_reader is None:
+                made.diode_input = self._create_task(
+                    f"{laser}_ai",
+                    lambda task: self._add_voltage_input(task, channel.diode_input))
+                if channel.command_copy_input:
+                    made.command_copy_input = self._create_task(
+                        f"{laser}_command_copy_ai",
+                        lambda task: self._add_voltage_input(task, channel.command_copy_input))
+            made.shutter_output = self._create_task(
+                f"{laser}_shutter",
+                lambda task: task.do_channels.add_do_chan(channel.shutter_output))
+            if channel.auxiliary_output is not None:
+                made.auxiliary_output = self._create_task(
+                    f"{laser}_aux",
+                    lambda task: task.do_channels.add_do_chan(channel.auxiliary_output))
+        except Exception:
+            # Those made before the one that failed: no one else has them.
+            try:
+                made.close()
+            except Exception:
+                logger.exception("Failed to close the tasks of NI-DAQ laser %s, which "
+                                 "could not be opened", channel.channel_id.value)
+            raise
+        return made
 
-        command_copy_input = None
-        if channel.command_copy_input and self._feedback_reader is None:
-            command_copy_input = self._nidaqmx.Task(f"laser_{channel.channel_id.value}_command_copy_ai")
-            self._add_voltage_input(command_copy_input, channel.command_copy_input)
+    def _create_task(self, name: str, add_channels: Callable[[object], None]):
+        """A task with the channels `add_channels` gives it; closed if it cannot.
 
-        shutter_output = self._nidaqmx.Task(f"laser_{channel.channel_id.value}_shutter")
-        shutter_output.do_channels.add_do_chan(channel.shutter_output)
-
-        auxiliary_output = None
-        if channel.auxiliary_output is not None:
-            auxiliary_output = self._nidaqmx.Task(f"laser_{channel.channel_id.value}_aux")
-            auxiliary_output.do_channels.add_do_chan(channel.auxiliary_output)
-
-        return _NidaqLaserTasks(
-            analog_output=analog_output,
-            diode_input=diode_input,
-            command_copy_input=command_copy_input,
-            shutter_output=shutter_output,
-            auxiliary_output=auxiliary_output,
-        )
+        Left open, it kept its name, and DAQmx refuses another of it
+        (-200089): a command reset that failed so once was refused ever after.
+        """
+        task = self._nidaqmx.Task(name)
+        try:
+            add_channels(task)
+        except Exception:
+            try:
+                task.close()
+            except Exception:
+                logger.exception("Failed to close %s, whose channels could not be added", name)
+            raise
+        return task
 
     def _add_voltage_input(self, task, physical_channel: str) -> None:
         """An input of this controller's, referenced as the stream's are.
@@ -2604,23 +2622,18 @@ class NidaqLaserController:
                 physical_channel, terminal_config=terminal_config)
 
     def _create_analog_output_task(self, channel: LaserChannelConfiguration, name: str):
-        analog_output = self._nidaqmx.Task(name)
-        analog_output.ao_channels.add_ao_voltage_chan(
-            channel.analog_output,
-            min_val=channel.minimum_command_volts,
-            max_val=channel.maximum_command_volts,
-        )
-        return analog_output
+        return self._create_synchronized_analog_output_task([channel], name)
 
     def _create_synchronized_analog_output_task(self, channels: List[LaserChannelConfiguration], name: str):
-        analog_output = self._nidaqmx.Task(name)
-        for channel in channels:
-            analog_output.ao_channels.add_ao_voltage_chan(
-                channel.analog_output,
-                min_val=channel.minimum_command_volts,
-                max_val=channel.maximum_command_volts,
-            )
-        return analog_output
+        def add_channels(task):
+            for channel in channels:
+                task.ao_channels.add_ao_voltage_chan(
+                    channel.analog_output,
+                    min_val=channel.minimum_command_volts,
+                    max_val=channel.maximum_command_volts,
+                )
+
+        return self._create_task(name, add_channels)
 
     def _create_calibration_input_task(self, channel: LaserChannelConfiguration, name: str):
         analog_input = self._nidaqmx.Task(name)
