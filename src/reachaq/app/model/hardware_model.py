@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
-from functools import partial
+from functools import partial, wraps
 from queue import Queue
 from uuid import UUID, uuid4
 from typing import Optional, Tuple, Dict, Union, List
@@ -28,8 +28,9 @@ from reachaq.device import (CanTransportConfiguration, CanTransportKind, DeviceC
                                 capture_can_diagnostics)
 from reachaq.device.device_interface import (BOARD_STIM_LINE_OUTPUTS, CAPABILITY_STEPPER_MOTION_SAFETY,
                                              PelletBootChain, stepper_travel_refusal)
-from reachaq.device.can_device import (default_cover_pellet, default_load_pellet, default_move_retract,
-                                           default_release_pellet, default_send_pellet, sequence_stepper_targets)
+from reachaq.device.can_device import (DISCONNECT_STOP_REASON, default_cover_pellet, default_load_pellet,
+                                       default_move_retract, default_release_pellet, default_send_pellet,
+                                       sequence_stepper_targets)
 from reachaq.device.compound_movement_file import CompoundMovements
 from reachaq.device.motor_configuration_file import MotorConfigurationFile
 from reachaq.device.motor_steps import MotorSteps
@@ -64,6 +65,24 @@ _AXIS_NAMES = {Motor.PELLET_X_MOTOR: "X", Motor.PELLET_Y_MOTOR: "Y", Motor.PELLE
 #: The reason the Hardware Control STOP button gives; the alert says the operator pressed it.
 OPERATOR_STOP_REASON = "operator STOP"
 
+# A connection closed under a moving stage stops it (here, and CanDevice.disconnect). That stop
+# belongs to the close: an operator's connect that closes the old connection may clear it.
+_TEARDOWN_STOP_REASON = "the CAN connection was closed during a move"
+_TEARDOWN_STOP_REASONS = frozenset({_TEARDOWN_STOP_REASON, DISCONNECT_STOP_REASON})
+
+#: HardwareModel._last_stop and _cleared_stop before any stop.
+_NO_STOP = object()
+
+
+class PelletStageStoppedError(RuntimeError):
+    """A connect, recovery or reload did not home: the stage is stopped, and stays so."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"the pellet stage is stopped ({reason}) and was not homed. Check nothing blocks "
+                         "the axes, then Refresh Hardware to reconnect and home it")
+        self.reason = reason
+
+
 # What the stage refuses after an ESTOP until an operator's home succeeds: everything that
 # moves a stepper or a servo. SETs only store a position and are still sent.
 _REFUSED_WHILE_STOPPED = frozenset({
@@ -88,6 +107,16 @@ def _motion_config_fingerprint() -> Tuple[Optional[str], Optional[str]]:
         except OSError as error:
             prints.append(f"unreadable: {error}")  # never equal to a readable file's
     return tuple(prints)
+
+
+def operator_action(function):
+    """Decorate an AppModel method, or a function given the AppModel first, that an operator
+    starts and that may connect the pellet board: see HardwareModel.operator_start."""
+    @wraps(function)
+    def call(app_model, *args, **kwargs):
+        with app_model.hardware.operator_start():
+            return function(app_model, *args, **kwargs)
+    return call
 
 
 _reg_pellet_version_clean = re.compile("pellet ?:? *")
@@ -134,6 +163,11 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     # Class defaults as well as __init__'s, for models a test builds without __init__.
     _estop_record: Optional[dict] = None
     _estop_home_token: Optional[UUID] = None
+    _last_stop: object = _NO_STOP
+    _cleared_stop: object = _NO_STOP
+    _last_stop_reason: str = ""
+    _estop_record_stop: object = _NO_STOP
+    _estop_home_stop: object = _NO_STOP
     _axes_needing_home: Tuple[str, ...] = ()
     _board_axes_needing_home: Tuple[str, ...] = ()
     _board_capabilities = 0
@@ -210,6 +244,18 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         # the operator's home that clears it (home_after_estop).
         self._estop_record: Optional[dict] = None
         self._estop_home_token: Optional[UUID] = None
+        # One new object per stop, set before the stop is written and without a lock, so a
+        # stop never waits for one. What homes the stage notes the stop it knows of when it
+        # starts, and clears only that one (_clear_estop): a stop made since stays. A stop is
+        # outstanding until it is _cleared_stop, also one made with no board connected, which
+        # has no record yet.
+        self._last_stop: object = _NO_STOP
+        self._cleared_stop: object = _NO_STOP
+        self._last_stop_reason = ""
+        self._estop_record_stop: object = _NO_STOP  # the stop _estop_record describes
+        self._estop_home_stop: object = _NO_STOP  # the stop _estop_home_token's home clears
+        self._connect_stop_seen: object = _NO_STOP  # under _can_lifecycle_lock
+        self._operator_start = threading.local()
 
         message_handler.property_changed += self._message_handler_property_changed
         message_handler.ack_received += self._ack_received
@@ -385,8 +431,11 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
         Fire and forget, written from the calling thread, never queued. The device
         reports it back (_on_device_estop): the stage is then stopped, every axis
-        needs a home, and motion is refused until an operator's home succeeds.
+        needs a home, and motion is refused until an operator's home succeeds. With no
+        board connected nothing is sent, but a connect or recovery already under way does
+        not home (_home_unless_stopped).
         """
+        self._note_stop(reason)
         can_dev = self._can_device
         if can_dev is None:
             logger.error("Pellet ESTOP not sent, the pellet board is not connected: %s", reason)
@@ -408,29 +457,73 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             return False
         return self.estop(reason)
 
-    def home_after_estop(self) -> Optional[UUID]:
+    def _note_stop(self, reason: str) -> None:
+        if str(reason) not in _TEARDOWN_STOP_REASONS:
+            self._last_stop_reason = str(reason)
+            self._last_stop = object()
+
+    @property
+    def _stop_outstanding(self) -> bool:
+        """The stage was stopped and not homed since; true from before the stop is written."""
+        return self._estop_record is not None or self._last_stop is not self._cleared_stop
+
+    @contextlib.contextmanager
+    def operator_start(self):
+        """Wrap an operator's action that may connect the pellet board in this thread.
+
+        Its connect releases and clears the stops made before the action began, and no later
+        one: Refresh Hardware, a System Mode start and a calibration capture run for seconds
+        before they connect, and a STOP pressed meanwhile must hold. Nested, the outermost counts.
+        """
+        outermost = getattr(self._operator_start, "stop", None) is None
+        if outermost:
+            self._operator_start.stop = self._last_stop
+        try:
+            yield
+        finally:
+            if outermost:
+                self._operator_start.stop = None
+
+    def _stop_known_to_operator(self) -> object:
+        stop = getattr(self._operator_start, "stop", None)
+        return self._last_stop if stop is None else stop
+
+    def home_after_estop(self, *, _automatic: bool = False) -> Optional[UUID]:
         """The operator's home: release the ESTOP latch, then SEND_HOME.
 
         The board refuses every move and home with -EPERM until the release
         frame (CanDevice.release_estop, queued before the home). When this home
         is acknowledged the stop is cleared and motion is allowed again; the
         automatic homes (pellet machine, session end) are refused while stopped.
+
+        _automatic is the session-end home, which may clear a failure's stop only: it is
+        refused when the operator pressed STOP, also while this runs.
         """
         can_dev = self._can_device
         if can_dev is None or self._device_conn is None:
             logger.error("Pellet home not sent: the pellet board is not connected")
             return None
+        # Read before the checks below: the release then does not reach a stop made after them.
+        generation = can_dev.stop_generation
         with self._lock:  # the home's ack cannot be handled before its token is recorded
+            stop = self._last_stop
             if self._refuse_motion_while_connecting(SystemCommandKind.SEND_HOME):
                 return None  # before the release: a connect in progress homes it itself
+            record = self._estop_record
+            if _automatic and (record is None or record.get("kind") == "operator"
+                               or self._estop_record_stop is not stop):
+                logger.error("Pellet home not sent: the stage was stopped (%s); only Hardware Control ▸ Home "
+                             "or a reconnect releases it", self._last_stop_reason)
+                return None
             try:
-                can_dev.release_estop()
+                can_dev.release_estop(generation)
             except Exception:
                 logger.exception("Pellet ESTOP release could not be queued; home not sent")
                 return None
             token = self._send_with_token(self._device_conn, SystemCommandKind.SEND_HOME, _after_estop=True)
-            if self._estop_record is not None:
+            if self._stop_outstanding:
                 self._estop_home_token = token
+                self._estop_home_stop = stop
         return token
 
     def _on_device_estop(self, reason: str, motors, sent: bool) -> None:
@@ -464,7 +557,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                                reason)
             else:
                 record = {**event, "later_failures": [], "event": event}
+            self._note_stop(reason)
             self._estop_record = record
+            self._estop_record_stop = self._last_stop
             self._estop_home_token = None
             prev_position, self._last_motor_coordinates = self._last_motor_coordinates, _nans_offset3dTuple
         # The reported position is the board's plan, not a measurement: unknown until homed.
@@ -473,13 +568,25 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self.property_changed(self.PELLET_ESTOP_PROPERTY, record, prev)
         self._emit_device_event("state", "estop", data=dict(event))
 
-    def _clear_estop(self, why: str) -> None:
+    def _clear_estop(self, why: str, stop: Optional[object] = None) -> bool:
+        """The stage was homed: clear `stop` (the latest when not given) and the axes needing a home.
+
+        `stop` is the one known when the home was started. A stop made since is never
+        cleared, and nothing is: returns False."""
         with self._lock:
+            latest = self._last_stop
+            if stop is not None and stop is not latest:
+                return False
+            self._cleared_stop = latest
             prev, self._estop_record = self._estop_record, None
             self._estop_home_token = None
+            prev_axes = self.pellet_axes_needing_home
+            self._axes_needing_home = ()
+        self._publish_axes_needing_home(prev_axes)
         if prev is not None:
             logger.warning("Pellet stage %s: the stop (%s) is cleared, motion allowed again", why, prev["reason"])
-            self.property_changed(self.PELLET_ESTOP_PROPERTY, None, prev)
+            self.property_changed(self.PELLET_ESTOP_PROPERTY, self._estop_record, prev)
+        return True
 
     def _check_dcs_cfg(self, *, return_none: bool=False):
         cfg = self._dcs_config
@@ -892,7 +999,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 raise RuntimeError(
                     "the pellet stage was stopped by the operator (operator STOP); only Hardware "
                     "Control ▸ Home or a reconnect releases it")
-            token = self.home_after_estop()
+            token = self.home_after_estop(_automatic=True)
         else:
             token = self.send_home()
         if token is None:
@@ -1031,7 +1138,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         _recovery: bool = False,
         _generation: Optional[int] = None,
     ):
+        stop_seen = self._stop_known_to_operator()  # before the lock: a stop while it waits is later
         with self._can_lifecycle_lock:
+            self._connect_stop_seen = stop_seen
             return self._connect_locked(
                 cmd_queue,
                 _recovery=_recovery,
@@ -1112,6 +1221,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             failure_callback=self._on_can_failure,
             operation_callback=self._on_internal_device_operation,
             estop_callback=self._on_device_estop,
+            hold_until_release=True,
         )
         log_hardware_initialization(
             logger,
@@ -1211,10 +1321,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         # Every initial connection and recovery establishes one deterministic,
         # non-presenting mechanical state. Motor configuration is acknowledged
         # above before homing because its limits and velocities govern HOME.
-        self._release_estop_before_connect_home(can_device, recovery=_recovery)
-        self._home_and_detach_pellet(send_dev_ack_cmd)
-        self._set_axes_needing_home(())  # the connect home was acknowledged
-        self._clear_estop("homed at connect")
+        self._home_unless_stopped(can_device, send_dev_ack_cmd, self._connect_stop_seen,
+                                  recovery=_recovery, why="homed at connect")
 
         self._set_pellet_ready(True)
 
@@ -1282,6 +1390,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         a command is running. A failure leaves pellet_ready False and is raised, as a failed
         connect is.
         """
+        stop_seen = self._stop_known_to_operator()
         with self._can_lifecycle_lock:
             device_conn = self._device_conn
             can_device = self._can_device
@@ -1292,12 +1401,12 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             fingerprint = _motion_config_fingerprint()
             if fingerprint == self.__dict__.get("_motion_config_fingerprint"):
                 return False
-            if self._estop_record is not None:
+            if self._stop_outstanding:
                 # The reload homes, and its home releases the latch: only the operator's
                 # Home (or a reconnect) may release a stop. The next start tries again.
                 logger.warning("motor_config.yaml / move_config.yaml changed, but the pellet stage is "
                                "stopped (%s): not re-read. Home it in Hardware Control, then start "
-                               "again (or Refresh Hardware)", self._estop_record.get("reason"))
+                               "again (or Refresh Hardware)", self._stop_reason())
                 return False
             self._set_pellet_ready(False)
             with self._lock:
@@ -1313,16 +1422,17 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             can_device.profile_ack_deadlines = bool(
                 getattr(self._motor_configurations, "profile_ack_deadlines", True))
             self._pellet_sequences = _pellet_sequences(device_conn.load_default_move_config())
-            if self._estop_record is not None:
-                # STOP pressed during the writes: never release it. Motion stays refused
-                # until the operator's Home, which homes under the new configuration.
+            try:
+                self._home_unless_stopped(
+                    can_device, self._acknowledged_sender(device_conn, can_device), stop_seen,
+                    recovery=False, why="homed after the configuration reload")
+            except PelletStageStoppedError:
+                # STOP pressed during the writes or the home: never release it. Motion stays
+                # refused until the operator's Home, which homes under the new configuration.
                 self._set_pellet_ready(True)
                 logger.warning("Pellet stage stopped during the motion configuration reload: not "
                                "homed. Home it in Hardware Control before continuing")
                 return False
-            self._release_estop_before_connect_home(can_device, recovery=False)
-            self._home_and_detach_pellet(self._acknowledged_sender(device_conn, can_device))
-            self._set_axes_needing_home(())  # the home was acknowledged
             # Recorded only once written and homed under: a failure leaves it as it was, so
             # the next start (after the safety shutdown's reconnect) reads them again.
             self._motion_config_fingerprint = fingerprint
@@ -1332,22 +1442,41 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 time.perf_counter() - started)
             return True
 
-    def _release_estop_before_connect_home(self, can_device, *, recovery: bool) -> None:
-        """Queue the ESTOP release ahead of the connect home, which a latched board refuses.
+    def _home_unless_stopped(self, can_device, send_acknowledged_command, stop_seen: object, *,
+                             recovery: bool, why: str) -> None:
+        """The home of a connect, recovery or reload: release, home, and clear what it may clear.
 
-        The latch outlives the app (only a board reset clears it), so an operator's
-        connect (start-up, Refresh Hardware, a calibration capture) always releases
-        it. An automatic recovery does not while this app has the stage stopped: its
-        home is then refused with -EPERM, the recovery stops, and the operator
-        decides, as for any refused connect home.
+        The latch outlives the app (only a board reset clears it), so an operator's connect
+        (start-up, Refresh Hardware, a calibration capture) always releases it, and clears the
+        stops made before it began (`stop_seen`). An automatic recovery sends no home at all
+        while the stage is stopped, whatever the firmware: 2.4.0's STOP does not latch on the
+        board, so nothing else would refuse it. A stop made at any point since ends this home
+        and is not cleared. Raises PelletStageStoppedError; the stop stays active.
         """
-        if recovery and self._estop_record is not None:
-            logger.error("CAN recovery leaves the pellet ESTOP latched (%s): Refresh Hardware to home",
-                         self._estop_record["reason"])
-            return
+        # Read before the check, so the release below cannot reach a stop made after it.
+        generation = getattr(can_device, "stop_generation", None)
+        if self._last_stop is not stop_seen or (recovery and self._stop_outstanding):
+            record = self._estop_record
+            event = None if record is None else record.get("event", record)
+            if event is None or not event.get("sent", True):
+                # No board took it: none was connected, or the bus was dead. This one can.
+                can_device.estop(self._stop_reason())
+            raise PelletStageStoppedError(self._stop_reason())
         release = getattr(can_device, "release_estop", None)
         if release is not None:
-            release()
+            release(generation)
+        try:
+            self._home_and_detach_pellet(send_acknowledged_command)
+        except CommandRefusedError as exc:
+            if not exc.refusal.stopped_by_estop:
+                raise
+            raise PelletStageStoppedError(exc.refusal.estop_reason) from exc
+        if not self._clear_estop(why, stop_seen):
+            raise PelletStageStoppedError(self._stop_reason())
+
+    def _stop_reason(self) -> str:
+        record = self._estop_record
+        return self._last_stop_reason if record is None else str(record["reason"])
 
     @staticmethod
     def _home_and_detach_pellet(send_acknowledged_command) -> None:
@@ -1385,7 +1514,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         # No motion is accepted from here on, so none can go out after that check.
         self._set_pellet_ready(False)
         try:
-            self.estop_if_moving("the CAN connection was closed during a move")
+            self.estop_if_moving(_TEARDOWN_STOP_REASON)
         except Exception:
             logger.exception("Pellet ESTOP before the CAN teardown failed")
         self._emit_device_event("state", "disconnect_start")
@@ -1744,13 +1873,13 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
     def _send_with_token(self, device: Optional[DeviceConnectionProtocol], cmd: SystemCommandKind, data=None,
                          *, _after_estop: bool = False) -> Optional[UUID]:
-        record = self._estop_record
-        if record is not None and cmd in _REFUSED_WHILE_STOPPED and not _after_estop:
-            logger.error(
-                "Pellet %s refused: the stage was stopped (%s). Home it with Hardware Control ▸ Home first",
-                cmd.name, record["reason"])
-            return None
         with self._lock:
+            # Under the lock: a sender that waited for it while the stage was stopped is refused.
+            if cmd in _REFUSED_WHILE_STOPPED and not _after_estop and self._stop_outstanding:
+                logger.error(
+                    "Pellet %s refused: the stage was stopped (%s). Home it with Hardware Control ▸ Home first",
+                    cmd.name, self._stop_reason())
+                return None
             # Checked under the lock _set_pellet_ready flips it under: no motion slips in
             # between a reload's or a teardown's flip and its check of what is pending.
             if self._refuse_motion_while_connecting(cmd):
@@ -1950,10 +2079,12 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                         _recovery=True,
                         _generation=generation,
                     )
-                except CommandRefusedError as exc:
+                except (CommandRefusedError, PelletStageStoppedError) as exc:
                     # The bus works; the board refused (an E-stop, a driver
-                    # fault). Another attempt would only be refused again.
-                    error = f"CAN recovery stopped: {exc.refusal.message}"
+                    # fault), or the stage is stopped. Another attempt would only
+                    # be refused again.
+                    reason = exc if isinstance(exc, PelletStageStoppedError) else exc.refusal.message
+                    error = f"CAN recovery stopped: {reason}"
                     logger.error("%s", error)
                     self._emit_device_event(
                         "state", "recovery_refused",
@@ -2200,16 +2331,14 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             if popped[0] in {SystemCommandKind.SEND_HOME, SystemCommandKind.SEND_TO_LIMITS}:
                 # Both home all three axes, and only the whole sequence is acknowledged.
                 with self._lock:
-                    stopped = self._estop_record is not None
-                    clears_stop = stopped and token == self._estop_home_token
-                if stopped and not clears_stop:
+                    if token == self._estop_home_token:
+                        stop = self._estop_home_stop
+                    else:
+                        stop = None if self._stop_outstanding else self._last_stop
+                if stop is None or not self._clear_estop("homed after the stop", stop):
                     # A home sent before the stop: it does not vouch for the stage now.
                     logger.warning("Pellet home %s acknowledged, but the stage was stopped since; "
                                    "it still needs a home", token)
-                else:
-                    self._set_axes_needing_home(())
-                    if clears_stop:
-                        self._clear_estop("homed after the stop")
 
     def _command_refused(self, token, *, perf_c: Optional[float] = None, refusal=None):
         """The board refused the command of this token: it ended and will never be acknowledged.

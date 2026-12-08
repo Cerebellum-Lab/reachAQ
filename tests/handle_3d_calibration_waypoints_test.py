@@ -702,7 +702,7 @@ def _app_model(*, effective, loaded):
             diamond_triangle_config=effective, loaded_diamond_triangle_config=loaded)),
         left_camera=camera("left", True, 0),
         right_camera=camera("right", False, 1),
-        hardware=SimpleNamespace(),  # any motor call would raise AttributeError
+        hardware=SimpleNamespace(operator_start=contextlib.nullcontext),  # any motor call would raise AttributeError
         make_project_info=make_project_info,
         active_calibration_dir=None,
     )
@@ -766,6 +766,9 @@ class _CaptureCamera:
 class _CaptureMotor:
     def __init__(self, calls):
         self._calls = calls
+
+    def operator_start(self):
+        return contextlib.nullcontext()
 
     def connect(self, queue):
         self._calls.append(("motor", "connect"))

@@ -232,7 +232,7 @@ from reachaq.app.model.dcs_state import (
 )
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
-from reachaq.app.model.hardware_model import HardwareModel
+from reachaq.app.model.hardware_model import HardwareModel, operator_action
 from reachaq.app.model.inference_model import InferenceModel
 from reachaq.app.model.laser_model import (
     PROTOCOL_LASER_ARM_WINDOW_S,
@@ -4887,6 +4887,7 @@ class AppModel(ObservableObject):
                 add_channel(physical_channel)
         return tuple(names)
 
+    @operator_action
     def refresh_hardware_bindings(self) -> str:
         if self._acquisition.started or self._status != AppModelStatus.IDLE:
             raise RuntimeError("Hardware refresh is only available while acquisition is idle")
@@ -10340,6 +10341,7 @@ class AppModel(ObservableObject):
                 level=logging.WARNING,
             )
 
+    @operator_action
     def retry_failed_subsystems(self) -> str:
         """Retry failed acquisition domains without disturbing healthy domains."""
         if not self._acquisition.started:
@@ -10534,6 +10536,7 @@ class AppModel(ObservableObject):
         )
         return all_ready and stim_ready
 
+    @operator_action
     def capture_start(
         self,
         *,

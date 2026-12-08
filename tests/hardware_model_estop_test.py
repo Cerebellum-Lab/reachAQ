@@ -23,7 +23,7 @@ from reachaq.device import (CanDevice, CommandRefusal, DeviceApi, MotorConfigura
 from reachaq.device.device_interface import Acknowledge
 
 import reachaq.app.model.hardware_model as hardware_model_module
-from reachaq.app.model.hardware_model import HardwareModel, OPERATOR_STOP_REASON
+from reachaq.app.model.hardware_model import HardwareModel, OPERATOR_STOP_REASON, PelletStageStoppedError
 
 _XYZ = (Motor.PELLET_X_MOTOR, Motor.PELLET_Y_MOTOR, Motor.PELLET_Z_MOTOR)
 
@@ -51,7 +51,9 @@ class _Device:
         self._model._on_device_estop(reason, _XYZ, True)
         return True
 
-    def release_estop(self):
+    stop_generation = 0
+
+    def release_estop(self, generation=None):
         self.log.append(("release",))
 
 
@@ -284,7 +286,9 @@ class _ConnectDevice:
         self.device_interface = None
         self.estop_callback = kwargs.get("estop_callback")
 
-    def release_estop(self):
+    stop_generation = 0
+
+    def release_estop(self, generation=None):
         type(self).log.append("release")
 
 
@@ -364,9 +368,12 @@ def test_the_device_reports_its_estops_to_the_model(hardware_model, fake_connect
 def test_a_recovery_while_stopped_leaves_the_latch_for_the_operator(hardware_model, fake_connect):
     hardware_model._on_device_estop("an earlier stop", _XYZ, True)
 
-    hardware_model.connect(Queue(), _recovery=True)
+    with pytest.raises(PelletStageStoppedError, match="an earlier stop"):
+        hardware_model.connect(Queue(), _recovery=True)
 
     assert "release" not in fake_connect
+    assert SystemCommandKind.SEND_HOME not in fake_connect
+    assert hardware_model.estop_active
 
 
 # -- end to end, with the emulated board ------------------------------------------

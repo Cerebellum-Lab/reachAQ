@@ -73,7 +73,9 @@ class _StoppedBoard:
         self._hardware._on_device_estop(reason, _XYZ, True)
         return True
 
-    def release_estop(self):
+    stop_generation = 0
+
+    def release_estop(self, generation=None):
         self.log.append(("release",))
 
     def send_message(self, kind, data=None, context=None):
@@ -288,3 +290,48 @@ def test_a_board_fault_holds_automatic_motion_until_the_axis_is_homed(app_model)
 
     assert app_model.hardware.pellet_axes_needing_home == ("Z",)
     assert not app_model._pellet_motion_readiness()
+
+
+
+def _refresh(app_model):
+    app_model.refresh_hardware_bindings()
+
+
+def _retry(app_model):
+    app_model._acquisition.started = True
+    app_model._set_subsystem_status(SubsystemId.CAN_PELLET, SubsystemState.FAILED, error="test")
+    app_model.retry_failed_subsystems()
+
+
+def _start(app_model):
+    app_model.capture_start()
+
+
+@pytest.mark.parametrize("action, inside", [
+    (_refresh, "_initialize_pellet_controller_for_refresh"),
+    (_retry, "_start_can_domain"),
+    (_start, "_capture_start_begun"),
+], ids=["refresh", "retry", "system-mode-start"])
+def test_a_stop_pressed_after_the_operators_action_began_is_not_for_its_connect_to_clear(
+    app_model, monkeypatch, action, inside,
+):
+    """Refresh Hardware, a subsystem retry and a System Mode start work for seconds before
+    they connect the pellet board; its connect may clear only the stops made before them."""
+    hardware = app_model.hardware
+    known = []
+
+    class _Reached(Exception):
+        pass
+
+    def press_stop(*_args, **_kwargs):
+        hardware.estop("operator STOP")
+        known.append(hardware._stop_known_to_operator())
+        raise _Reached
+
+    monkeypatch.setattr(app_model, inside, press_stop)
+    before = hardware._last_stop
+    with pytest.raises(_Reached):
+        action(app_model)
+
+    assert known == [before] and hardware._last_stop is not before
+    assert hardware._stop_known_to_operator() is hardware._last_stop, "the next action knows of it"
