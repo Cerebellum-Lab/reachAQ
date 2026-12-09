@@ -219,8 +219,9 @@ def _is_stepper_motion(prev_command, command_kind) -> bool:
     any sequence. False for SET_X/Y/Z, which only store a position, and for a
     sequence's servo, delay and tone frames: a frame of a sequence is sent after the
     previous one was acknowledged, which the board does when the move is done, so
-    none of them can leave a stepper moving. They are re-sent on a lost ack, as
-    before (Ben, 2026-11-24). command_kind is kept for the log and callers.
+    none of them can leave a stepper moving. Servo and delay frames are re-sent on a
+    lost ack (Ben, 2026-11-24), a tone never (Ben, 2026-12-08). command_kind is kept
+    for the log and callers.
     """
     if prev_command is None:
         return False
@@ -228,6 +229,15 @@ def _is_stepper_motion(prev_command, command_kind) -> bool:
         return False
     command_class, _motors, _step = _classify_sent_frame(prev_command)
     return command_class in _STEPPER_FRAME_CLASSES
+
+
+def _is_tone(prev_command) -> bool:
+    """Whether the awaited frame is a tone, on its own or a step of a sequence."""
+    if prev_command is None:
+        return False
+    if prev_command[0] is _retry_full:
+        return prev_command[1][0] == SystemCommandKind.PLAY_TONE
+    return 'tone' in prev_command[1][1]
 
 
 def _no_op():
@@ -599,6 +609,7 @@ class CanDevice(Device):
         def play_tone(data):
             frequency, duration_ms = data if isinstance(data, tuple) else (data, 500)
             self._prev_command_timeout = self._timed_ack_timeout(duration_ms / 1000.0)
+            self._prev_command_skips_retry = True  # at most once: the animal must not hear it twice
             return self._interface.emit_tone(frequency, duration_ms)
 
         def send_fixed_xyz(_):
@@ -1821,26 +1832,35 @@ class CanDevice(Device):
         Stop waiting for the ack of a command that must not be re-sent.
 
         Called from the timeout branch of the command loop for a stimulus
-        pulse. The ack travels back after the board has acted, so a missing ack
-        most likely means the pulse went out: re-sending would fire a second
-        STIM edge. The loss is logged and recorded as an "ack_lost" latency
-        stage, and the command goes on as if it had been acknowledged: the next
-        compound step is sent, or the command is acknowledged to its caller.
+        pulse or a tone. The ack travels back after the board has acted, so a
+        missing ack most likely means it went out: re-sending would fire a second
+        STIM edge, or play the tone twice. The loss is logged and recorded as an
+        "ack_lost" latency stage (a tone's always as PLAY_TONE, also inside a
+        sequence), and the command goes on as if it had been acknowledged: the
+        next compound step is sent, or the command is acknowledged to its caller.
         """
         kind_name = getattr(board_ctx.kind, "name", str(board_ctx.kind))
+        is_tone = _is_tone(board_ctx.prev_command)
         output = board_ctx.last_stim_output
         what = kind_name if output is None else f"{output.name} pulse in {kind_name}"
+        if is_tone and kind_name != SystemCommandKind.PLAY_TONE.name:
+            what = f"the tone in {kind_name}"
         waited = p_now - (board_ctx.ack_perf_timeout - board_ctx.ack_timeout_used)
         logger.warning(
-            "ack lost for %s (uuid=%s ctx=%s) after %.3f s; not re-sending: "
-            "a second stimulus would be a second STIM edge; continuing",
+            "ack lost for %s (uuid=%s ctx=%s) after %.3f s; not re-sending: %s; continuing",
             what, board_ctx.uuid, board_ctx.ctx, waited,
+            "the tone would be heard twice" if is_tone
+            else "a second stimulus would be a second STIM edge",
         )
         self._latency(
             "ack_lost",
             token="" if board_ctx.ctx is None else str(board_ctx.ctx),
-            kind=kind_name, can_uuid=board_ctx.uuid, perf=p_now, waited=waited,
+            kind=SystemCommandKind.PLAY_TONE.name if is_tone else kind_name,
+            can_uuid=board_ctx.uuid, perf=p_now, waited=waited,
         )
+        # A sequence is timed by its other steps' acks, not by its tone's, lost or not.
+        done_perf_c = board_ctx.uuid_ack_perf_c if board_ctx.skip_uuid_ack_perf_c else math.nan
+        board_ctx.skip_uuid_ack_perf_c = False
         board_ctx.uuid = None
         board_ctx.prev_command = None
         board_ctx.repeated_command_count = 0
@@ -1856,7 +1876,7 @@ class CanDevice(Device):
             return
         board_ctx.compound_steps = None
         if board_ctx.ctx is not None:
-            self._acknowledge_command(board_ctx.ctx, perf_c=math.nan)
+            self._acknowledge_command(board_ctx.ctx, perf_c=done_perf_c)
         board_ctx.ctx = None
         board_ctx.kind = None
 
@@ -2733,6 +2753,7 @@ class CanDevice(Device):
             )
             if success:
                 board.skip_uuid_ack_perf_c = True
+                self._prev_command_skips_retry = True  # at most once, as a standalone PLAY_TONE
 
         elif 'stim2' in step or 'stim3' in step:
             # The step names the board line, as the board does; a configured

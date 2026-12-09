@@ -68,7 +68,6 @@ def _run(board, kind, data=None, token="sequence"):
     (SystemCommandKind.LOAD_PELLET, None, "delay", 3),
     (SystemCommandKind.SEND_PELLET, {"pre_reveal_stimulus": (200, 1000, 3)}, "delay", 1),
     (SystemCommandKind.SEND_PELLET, {"pre_reveal_stimulus": (200, 1000, 3)}, "release_pellet", 1),
-    (SystemCommandKind.SEND_PELLET, {"embedded_tone": (5000, 100)}, "emit_tone", 1),
     (SystemCommandKind.RELEASE_PELLET, None, "release_pellet", 1),
 ])
 @pytest.mark.parametrize("detach", [False, True], ids=["attached", "detach"])
@@ -82,6 +81,63 @@ def test_a_step_whose_ack_is_lost_is_sent_again_before_the_steps_after_it(board,
     frames = _run(board, kind, data)
 
     assert frames == complete[:lost + 1] + complete[lost:]
+
+
+@pytest.mark.parametrize("kind, data", [
+    (SystemCommandKind.SEND_PELLET, {"embedded_tone": (5000, 100)}),
+    (SystemCommandKind.PLAY_TONE, (5000, 100)),
+], ids=["in a sequence", "on its own"])
+def test_a_tone_whose_ack_is_lost_is_not_played_again(board, kind, data):
+    # The animal must not hear it twice. The loss is recorded, as a STIM pulse's is.
+    complete = _run(board, kind, data, token="nothing lost")
+    _lose_ack(board, "emit_tone", 1)
+    stages = []
+    board.device.latency_observer = lambda stage, fields: stages.append((stage, dict(fields)))
+
+    frames = _run(board, kind, data)
+
+    assert frames == complete, "the tone was repeated, or a later step was lost or reordered"
+    lost = [fields for stage, fields in stages if stage == "ack_lost"]
+    assert [(f["token"], f["kind"]) for f in lost] == [("sequence", "PLAY_TONE")]
+    assert lost[0]["waited"] == pytest.approx(0.1 + 0.15, abs=0.15)
+    assert _alive(board)
+
+
+def test_the_step_after_a_tone_with_a_lost_ack_is_still_sent_again(board):
+    # Not repeating belongs to the tone alone: a delay is still sent again, and in its place.
+    board.device.notify_message(SystemCommandKind.SET_LOAD_PELLET_PROCEDURE, MotorSteps(
+        "load", [{"tone": "5000,0.1"}, {"delay": 0.1}, {"z": 5.0}]))
+    _lose_ack(board, "emit_tone", 1)
+    _lose_ack(board, "delay", 1)
+
+    frames = _run(board, SystemCommandKind.LOAD_PELLET)
+
+    assert [frame[0] for frame in frames] == ["emit_tone", "delay", "delay", "move_motor_z"]
+
+
+@pytest.mark.parametrize("steps", [
+    [{"z": 5.0}, {"tone": "5000,0.1"}], [{"tone": "5000,0.1"}, {"z": 5.0}],
+], ids=["tone last", "tone first"])
+def test_a_lost_tone_ack_does_not_change_when_its_command_counts_as_done(board, steps):
+    # A command with a tone is timed by its other steps' acks, whether the tone's came or not.
+    board.device.notify_message(SystemCommandKind.SET_LOAD_PELLET_PROCEDURE, MotorSteps("load", steps))
+    _lose_ack(board, "emit_tone", 1)
+
+    def z_acked_at_123(*_args, **_kwargs):
+        ack = Acknowledge(uuid=board.interface.next_uuid())
+        ack.index = 123_000_000_000  # its perf_c, in ns
+        board.interface._messages.append(ack)
+        return True
+
+    board._replace("move_motor_z", z_acked_at_123)
+    done = []
+    acknowledge = board.device._acknowledge_command
+    board.device._acknowledge_command = lambda ctx, *, perf_c: (
+        done.append(perf_c), acknowledge(ctx, perf_c=perf_c))[1]
+
+    _run(board, SystemCommandKind.LOAD_PELLET)
+
+    assert done[-1:] == [123.0]
 
 
 def test_nothing_follows_a_step_that_is_never_acknowledged(board):
