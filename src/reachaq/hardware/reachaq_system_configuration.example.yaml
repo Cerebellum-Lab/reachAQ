@@ -128,14 +128,16 @@ hardware: !HardwareConfiguration
   # stage by itself. false keeps it stopped until Refresh Hardware.
   # rehomeAfterCanFailure: false
   # IO module (board type 2) on the CAN bus; SocketCAN only. Enabled, it is required for Record.
-  ioModuleEnabled: false
+  # Each key is shown at its default and commented out: a release before the IO module refuses a
+  # file that has them.
+  # ioModuleEnabled: false
   # The longest one command may leave a power output on.
-  ioModulePowerMaxOnSeconds: 10.0
+  # ioModulePowerMaxOnSeconds: 10.0
   # 1.0 on the NUCLEO, 0.5952 on the PCB.
-  ioModuleAnalogDividerRatio: 1.0
+  # ioModuleAnalogDividerRatio: 1.0
   # Each analog input's mode, volts or fsr; empty means all volts. The switches cannot
   # be read over CAN, so this is the only record of them, and nothing can check it.
-  ioModuleAnalogModes: []
+  # ioModuleAnalogModes: []
 inference: !InferenceConfiguration
   poseModelLocation: /opt/reachaq/models/reach_pose_model
   isEnabled: true

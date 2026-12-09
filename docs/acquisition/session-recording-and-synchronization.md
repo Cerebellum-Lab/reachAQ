@@ -422,7 +422,11 @@ columns are those of `device.csv`, go by `event_perf_time`, and are filled for
 `observed` reads only, since a periodic read restates a level and is not an event.
 
 If the ring rolls, the newest reads are kept and the loss is reported under
-`retentionLimited` (`io_digital`), not as an incomplete session. The source is
+`retentionLimited` (`io_digital`), not as an incomplete session. A module reads its pins
+every 100 ms, so a span of more than 1 s with no read from a module, from the start,
+between reads or to the end, is data lost: it joins the source's `failure` as
+`board 8 sent no digital reads from +2.000 s to +4.500 s`, and the session is
+incomplete. A module with no read at all is `sources.contract`'s. The source is
 `io_module.digital` (kind `io_digital_events`); a session that read nothing is an
 error in `sources.contract`.
 
@@ -525,13 +529,21 @@ a healthy session has some. What the rest do to the session:
 - A stop found by silence that blocks of the same boot then followed was a gap,
   not a stop. The module's analog monitor says so, and the recorder asks it at Stop
   (a stop whose module is gone from the connection by then is reported as a stop).
-  It is a warning, and it keeps its `IO_ANALOG_STOPPED` row in `device.csv`.
-- A **gap**, a step in `board_time_us` of a whole number of blocks over one, is a
-  warning, counted in `gapBlocks` and the source's `gapCount`. It never makes the
-  session incomplete, as a recovered NI-DAQ gap does not. Dropped blocks and blocks
-  that did not fit their group's shape (`rejectedBlocks`) warn too.
+  It is a warning, and it keeps its `IO_ANALOG_STOPPED` row in `device.csv`. The
+  blocks it lost are judged as any gap's.
+- A **gap**, a step in `board_time_us` of a whole number of blocks over one, is
+  counted in `gapBlocks` and the source's `gapCount`. A run of 50 blocks (0.1 s) or
+  more missing, such as a CAN loss and its recovery, is data lost mid-session: it
+  fails the source and the session is incomplete. A shorter one is the board skipping
+  a pair of scans under a late interrupt, and warns.
+- Blocks the spool dropped because the disk fell behind (`overrunBlocks`) are lost
+  data too, and fail the source. Blocks that did not fit their group's shape
+  (`rejectedBlocks`) warn.
 - A spool that fails (a disk error) leaves no `io_analog.h5`. The source fails
-  with the error, and the rest of the session is finalized.
+  with the error, and the rest of the session is finalized. So does an
+  `io_analog.h5` or `io_digital.csv` that cannot be written: that fails its own
+  source, never the finalization of the session. The capture is open for the whole
+  recording and is not inherited by the processes NI-DAQmx starts.
 
 `io_module.streams` reads the file: its datasets must agree in length; board time
 must advance in steps of 2000 us within a boot (a step that is not a multiple of
@@ -1632,20 +1644,27 @@ A UI stall or a slow recorder appears nowhere above: neither is in the control p
 
 **ESTOP on a shared bus.** Every board obeys a broadcast `ESTOP`: the pellet stops and
 latches its steppers, and an IO module switches its power outputs off and refuses new
-ones. So the two stops are kept apart:
+ones. Pellet 2.4.0's `STEPPER_STOP` reaches the pellet only. The stops work like this:
+
+- **Every pellet stop also stops the IO modules.** That covers the operator's STOP, the
+  app's own stops (a missed or refused move, a fault, a command loop that failed), the
+  stop of a disconnect during a move, and the stop written on reconnect for one the dead
+  bus did not take. Right after the pellet's frame, or its failed write, the host latches
+  every module, reads its duties as 0, stops its lease, and sends each module its own
+  `ESTOP` three times, 20 ms apart, on a thread of its own. With no module heard from yet,
+  addresses 8 to 11 each get one. None of it waits for the bus or for an ack, and none of
+  it comes before the pellet's frame. A module first heard from later, or on the new
+  connection of a CAN recovery, starts stopped. The quiet `STEPPER_STOP` of every teardown
+  with nothing moving is not a stop: the disconnect turns the outputs off anyway.
 
 - An IO module's `ESTOP` and its release go to that module's address, or to each of
   addresses 8 to 11 when no module has been heard from. They never reach the pellet, so
   they cannot stop its stage or release one the host has stopped.
-- The pellet's `ESTOP` and its release are still broadcasts. Pellet 2.4.0 is normally
-  stopped with `STEPPER_STOP`, which an IO module does not handle. With older pellet
-  firmware, or when `ESTOP` is the fallback, a pellet stop also turns the IO modules'
-  power outputs off. The host follows it as the frame goes out: every module reads
-  "IO module in ESTOP" with its duties 0 and its lease stopped. That includes a module
-  first heard from later, or on a new connection after a CAN recovery.
-- The pellet's release, written before the operator's Home and before the home of a
-  connect or recovery, takes a module out of that ESTOP. A release that is dropped
-  because the stage was stopped again changes nothing. Nothing comes back on: the firmware
+- The pellet's `ESTOP` and its release stay broadcasts.
+- The pellet's release, `ESTOP(0)`, is written before the operator's Home and before the
+  home of a connect or recovery, so when the pellet's stop is cleared. It takes every
+  module out of its ESTOP too. A release that is dropped because the stage was stopped
+  again is never written, and the modules stay stopped. Nothing comes back on: the firmware
   keeps every duty at 0, and the host starts no lease and drops what was asked for
   before. An output needs a new command.
 - A module stopped with the host's own `io_estop` stays stopped through a pellet

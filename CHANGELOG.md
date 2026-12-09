@@ -26,10 +26,15 @@ All notable changes to reachAQ are recorded here. The format follows
     `hardware.ioModulePowerMaxOnSeconds` (10 s). A heartbeat lease that the kernel sends and
     reachAQ renews keeps outputs on, so they go off by themselves if the app stalls or dies.
     They are also turned off when a session, System Mode or the CAN connection ends.
-  - **ESTOP.** The module's ESTOP is addressed to it alone, so it never stops or releases the
-    pellet stage. A pellet ESTOP is a broadcast and also turns the module's outputs off. The
-    module then shows as in ESTOP until the pellet's release, and no output comes back on
-    without a new command.
+  - **Stops.** Every pellet stop also stops the module, the operator's STOP and the app's own
+    stops alike, on every pellet firmware: right after the pellet's frame the host sends the
+    module its own ESTOP and turns its heartbeat off. The module shows as in ESTOP until the
+    pellet's stop is cleared by a Home or a reconnect, and no output then comes back on without
+    a new command. The module's own ESTOP is addressed to it alone, so it never stops or releases
+    the pellet stage. See `docs/rigs/io-module-bench-check.md`.
+  - **Lost data.** 0.1 s or more of analog blocks missing, analog blocks the disk could not keep,
+    or more than 1 s without a digital read makes the session incomplete. An IO file that cannot
+    be written fails its own source, not the session's finalization.
   - **Event times.** With a module enabled, device events move to the NI-DAQ timeline where
     the board clock chain covers them, and the captured times stay. `alignment.json` is then
     schema 5, and `device.csv` and `pressure.csv` gain `board_ni_seconds` (`pressure.csv` also
