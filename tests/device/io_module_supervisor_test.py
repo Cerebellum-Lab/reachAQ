@@ -463,6 +463,9 @@ def test_silent_module_stops_the_lease():
 
     assert not rig.lease.active
     assert rig.state.silent and rig.state.detail == "module silent"
+    # Its lease stopped, so the board turns the output off by itself; the deadline still sends the off.
+    assert rig.control.duties == (0, 0, 0, 0)
+    assert rig.control.pending_deadlines
 
 
 def test_claps_alone_do_not_keep_a_module_from_going_silent():

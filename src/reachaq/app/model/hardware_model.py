@@ -2155,7 +2155,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         if board is None:
             raise IoModuleUnavailable(f"IO module {address} has not been seen on the bus")
         control = board.control
-        if self._io_estop_latched and not control.estop_latched:
+        if self._io_estop_latched and not control.estop_ordered:
             control.estop("first seen after an ESTOP")
         return control
 

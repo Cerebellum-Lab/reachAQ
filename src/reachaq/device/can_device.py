@@ -1186,6 +1186,7 @@ class CanDevice(Device):
         be written), ESTOP otherwise. The release is always ESTOP(0): harmless on a board
         that is not latched, and needed by one that is."""
         if asserted and self.stepper_motion_safety and self._write_stepper_stop(reason):
+            self._stop_io_modules(reason)
             return True
         estop = getattr(self._interface, "estop", None)
         sent = False
@@ -1210,11 +1211,24 @@ class CanDevice(Device):
             self._forget_commanded_positions()  # where a stop left the axes is not known
         if asserted:
             logger.error("Pellet ESTOP %s: %s", "sent" if sent else "NOT SENT (bus write failed)", reason)
+            self._stop_io_modules(reason)
         elif sent:
             logger.notice("Pellet ESTOP released: %s", reason)
         else:
             logger.error("Pellet ESTOP release NOT SENT (bus write failed): %s", reason)
         return sent
+
+    def _stop_io_modules(self, reason: str) -> None:
+        """Every pellet stop also stops the IO modules (Ben, 2026-12-09), right after the pellet's
+        frame, also when that frame could not be written. Their frames go on a thread of their own,
+        so this never waits for the bus or an ack. The pellet's next written release takes it off."""
+        bank = self.io_modules
+        if bank is None:
+            return
+        try:
+            bank.follow_pellet_stop(reason)
+        except Exception:  # the pellet's stop is already written; nothing here may undo it
+            logger.exception("The IO modules could not follow the pellet stop (%s)", reason)
 
     def _notify_estop(self, reason: str, sent: bool) -> None:
         callback = self._estop_callback
@@ -1337,7 +1351,7 @@ class CanDevice(Device):
             bank,
             reader_stamp=self._reader_watchdog,
             writer_stamp=lambda: self._commands_handler_watchdog_perf_c,
-            post=lambda source: self.notify_data([source]),
+            post=self._post_io_source,
             request_capabilities=interface.request_capabilities,
             request_clock_sync=interface.request_clock_sync,
         )
@@ -2534,6 +2548,18 @@ class CanDevice(Device):
         # DeviceConnection), never with when it was processed: after a stall of the whole
         # process the first batch holds frames received before the deadline.
         self._last_rx_perf = get_perf_now() if read_started is None else float(read_started)
+
+    def _post_io_source(self, source) -> None:
+        """Hand on what the IO supervisor reports, as a frame's Source is handed on, without the
+        reader's stamp: that stamp proves a read begun after a motion deadline has completed, and a
+        supervisor tick that runs before the reader after a stall proves nothing of the kind."""
+        if self._api is None:
+            return
+        handler = self._data_handlers.get(type(source))
+        if handler is None:
+            logger.warning("Unhandled data type: %s", type(source))
+        else:
+            handler(source)
 
     def _report_stepper_status(self, message: StepperStatus):
         """

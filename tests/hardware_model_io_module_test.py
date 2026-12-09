@@ -695,6 +695,23 @@ def test_a_module_first_seen_after_an_estop_starts_latched(hardware):
     _estop_frames_done()
 
 
+def test_the_hosts_estop_is_applied_to_a_module_a_pellet_stop_has_latched(hardware):
+    # Its latch is the pellet's, which the pellet's release takes off: the host's own must be there too.
+    hardware.io_estop("operator")
+    _estop_frames_done()
+    hardware._can_device.io_modules.board(9)
+    control = hardware._seen_io_module(9).control
+    control.note_pellet_stop()
+    _estop_frames_done()
+    assert control.estop_latched and not control.estop_ordered
+
+    assert hardware.io_outputs(9).estop_ordered
+    _estop_frames_done()
+    control.note_broadcast_release()
+    assert control.estop_latched
+    _estop_frames_done()
+
+
 def test_a_new_connection_after_an_estop_starts_latched(hardware):
     hardware.io_estop("operator")
     _estop_frames_done()
@@ -1293,6 +1310,17 @@ def test_the_real_start_and_stop_of_system_mode_set_the_status(rig):
     rig.hardware.disconnect()
 
     assert rig.hardware.io_module_states == {}
+
+
+def test_a_disabled_io_module_says_so_after_system_mode_stops(rig):
+    rig.hardware._io_module_enabled = False
+    stop_all = rig.device.io_modules.stop_all = mock.Mock()
+
+    rig.app.capture_stop()
+
+    stop_all.assert_not_called()
+    assert rig.status().state is SubsystemState.DISABLED
+    assert rig.status().reason == "IO module disabled"
 
 
 def test_each_start_of_system_mode_tells_of_a_failure_again(rig):

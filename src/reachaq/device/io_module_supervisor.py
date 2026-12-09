@@ -289,6 +289,7 @@ class IoModuleSupervisor:
         else:
             return
         lease.stop()
+        board.control.forget_duties()  # off 2 s after its last HEARTBEAT, as on every other stop
         self._fail(board, detail)
 
     def _enforce_deadlines(self, board: IoModule, watch: _Watch, now: float) -> None:

@@ -11100,7 +11100,9 @@ class AppModel(ObservableObject):
                 else SubsystemState.DISABLED
             ),
             reason=(
-                "System Mode stopped; power outputs off"
+                "IO module disabled"
+                if not self._hardware.io_module_enabled
+                else "System Mode stopped; power outputs off"
                 if self._hardware.connected
                 else "CAN connection stopped"
             ),

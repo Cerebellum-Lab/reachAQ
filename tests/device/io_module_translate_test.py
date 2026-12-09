@@ -515,7 +515,7 @@ def test_outbox_drain_returns_in_order_and_empties():
 
 @pytest.mark.parametrize("address,expected", [
     (0, False), (3, False), (4, False), (7, False), (8, True), (9, True), (10, True), (11, True),
-    (12, False), (16, False), (31, False),
+    (12, False), (16, False), (24, False), (25, False), (26, False), (27, False), (31, False),
 ])
 def test_io_module_addresses_are_board_type_2(address, expected):
     assert is_io_module_address(address) is expected

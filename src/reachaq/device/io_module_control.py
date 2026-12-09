@@ -402,19 +402,32 @@ class IoModuleControl:
         for order in waiting:
             self._refuse(order.command, order.channel, order.request, IoRefusal.ESTOP_LATCHED, future=order.future)
 
-    def note_broadcast_estop(self) -> None:
-        """A broadcast ESTOP, the pellet's, has gone out. This board obeys it too: every power output
-        goes off, and a non-zero duty is refused until a release. So the host holds it as stopped from
-        now on, and its lease stops, in case this board missed the frame. Nothing is sent.
+    @property
+    def estop_ordered(self) -> bool:
+        """The latch is this host's ``estop``, which only ``release_estop`` takes off."""
+        return self._estop_ordered
 
-        Called on the thread that stopped the pellet. It takes neither of the control's locks.
+    def note_pellet_stop(self) -> None:
+        """The pellet was stopped, so this module stops too: every power output off, a non-zero duty
+        refused, and its lease stopped, until the pellet's release. The board is sent its own ESTOP
+        (STEPPER_STOP does not reach it), on a thread of its own.
+
+        Called on the thread that stopped the pellet, after its frame. It takes neither of the
+        control's locks and never waits for the bus.
         """
         self._estop_latched = True
         self.lease.stop()
         self._duties = [0] * len(self._duties)  # one assignment, so it needs no lock
-        logger.warning("IO module %d: stopped by the pellet's ESTOP, which is a broadcast. Its power outputs "
-                       "are off, and stay off after the release until a caller asks", self.board.address)
+        self._start_estop_frames()
+        logger.warning("IO module %d: stopped with the pellet. Its power outputs are off, and stay off after "
+                       "the pellet's release until a caller asks", self.board.address)
         self.wake_supervisor()
+
+    def forget_duties(self) -> None:
+        """Read every output as off: its lease was stopped, so the board turns them off by itself. The
+        deadlines stay, so the supervisor still sends the offs."""
+        with self._lock:
+            self._duties = [0] * len(self._duties)
 
     def note_broadcast_release(self) -> None:
         """The pellet's ESTOP release has gone out. It is a broadcast too, so this board has come out of
@@ -443,6 +456,8 @@ class IoModuleControl:
             self._refuse(order.command, order.channel, order.request, IoRefusal.ESTOP_LATCHED, future=order.future)
         if self._estop_ordered:  # an estop came meanwhile
             self._estop_latched = True
+        logger.info("IO module %d: out of ESTOP with the pellet's release. Its outputs stay off until a "
+                    "caller asks", self.board.address)
         self.wake_supervisor()
 
     def on_board_reset(self, boot_id: int) -> None:

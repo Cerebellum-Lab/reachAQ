@@ -1625,8 +1625,9 @@ class CanInterface(DeviceInterface):
         """
         res = self._jc.EStop(bool(asserted))
         logger.debug("EStop(%s) res=%s", bool(asserted), res)
-        if res == 0 and self._io_modules is not None:
-            self._io_modules.note_broadcast(bool(asserted))  # the IO modules obey the broadcast too
+        if res == 0 and not asserted and self._io_modules is not None:
+            # The IO modules obey the broadcast too. Their stop is CanDevice's (_stop_io_modules).
+            self._io_modules.note_pellet_release()
         return res == 0
 
     def send_heartbeat(self) -> bool:

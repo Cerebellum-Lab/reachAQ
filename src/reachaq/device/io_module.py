@@ -37,8 +37,8 @@ _PULSE_PHASES = {0: "rejected", 1: "asserted", 2: "completed"}
 
 
 def is_io_module_address(address: int) -> bool:
-    """True for the addresses of IO modules: board type 2, bits 2-3 of the 5-bit address."""
-    return (int(address) >> 2) & 0x3 == IO_MODULE_BOARD_TYPE
+    """True for the addresses of IO modules, 8 to 11: board type 2 in bits 2-3, and bit 4 clear."""
+    return int(address) in IO_MODULE_ADDRESSES
 
 
 class IoModuleUnavailable(RuntimeError):
@@ -175,8 +175,8 @@ class IoModuleBank:
         self.jc = jc
         self.channel_map = channel_map
         self.max_on_cap_s = max_on_cap_s
-        #: Set while a broadcast ESTOP, the pellet's, is in force, for a module not yet heard from. The
-        #: owner can replace it with one that outlives the connection.
+        #: Set while a pellet stop is in force, for a module not yet heard from. The owner can replace
+        #: it with one that outlives the connection.
         self.broadcast_estop = threading.Event()
         self._boards: Dict[int, IoModule] = {}
         self._boards_lock = threading.Lock()
@@ -200,7 +200,7 @@ class IoModuleBank:
                     address, IoModule(address, self.jc, self.channel_map, self.max_on_cap_s)
                 )
             if self.broadcast_estop.is_set():
-                board.control.note_broadcast_estop()
+                board.control.note_pellet_stop()
         return board
 
     def boards(self) -> Tuple[IoModule, ...]:
@@ -249,21 +249,30 @@ class IoModuleBank:
             self.broadcast_estop.clear()
         return done
 
-    def note_broadcast(self, asserted: bool) -> None:
-        """The pellet's ESTOP, or its release, has gone out as a broadcast, so every module got it too.
-        It sends no broadcast of its own, and never raises: the pellet's stop must not depend on it."""
-        if asserted:
-            self.broadcast_estop.set()
-        else:
-            self.broadcast_estop.clear()
+    def follow_pellet_stop(self, reason: str) -> None:
+        """The pellet was just stopped, with STOP or ESTOP: stop every module as well. Each is sent its own
+        ESTOP, on a thread, so the caller never waits for the bus; with none heard from yet, every address a
+        module can have is. Never raises: the pellet's stop must not depend on it."""
+        self.broadcast_estop.set()
+        boards = self.boards()
+        if not boards:
+            threading.Thread(target=self._estop_every_address, args=(True,), name="IoModuleEstop-all",
+                             daemon=True).start()
+        for board in boards:
+            try:
+                board.control.note_pellet_stop()
+            except Exception:  # the other modules must not depend on this one
+                logger.exception("IO module %d: could not follow the pellet stop (%s)", board.address, reason)
+
+    def note_pellet_release(self) -> None:
+        """The pellet's release, ESTOP(0), was written. It is a broadcast, so every module is out of ESTOP.
+        Nothing turns on. Never raises."""
+        self.broadcast_estop.clear()
         for board in self.boards():
             try:
-                if asserted:
-                    board.control.note_broadcast_estop()
-                else:
-                    board.control.note_broadcast_release()
+                board.control.note_broadcast_release()
             except Exception:  # the other modules must not depend on this one
-                logger.exception("IO module %d: could not follow the pellet's ESTOP(%d)", board.address, asserted)
+                logger.exception("IO module %d: could not follow the pellet's release", board.address)
 
     def _estop_every_address(self, enable: bool) -> bool:
         """One ESTOP frame to each address an IO module can have. Whether all went: it has no ACK, so nothing
