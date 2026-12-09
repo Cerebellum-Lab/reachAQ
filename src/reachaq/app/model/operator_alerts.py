@@ -372,6 +372,18 @@ _ESTOP_REMEDY = (
 )
 
 
+#: An operator's STOP that reached no board: pressed while disconnected, or on a dead bus.
+_UNSENT_STOP_TITLE = "STOP registered, but not sent to the pellet board"
+_UNSENT_STOP = (
+    "STOP was pressed while the pellet board could not be reached. If the stage was moving, it "
+    "may still be. The app will not home it until you do so with Refresh Hardware."
+)
+_UNSENT_STOP_REMEDY = (
+    "If the stage is moving, cut its power. Check nothing blocks the pellet axes, then Refresh "
+    "Hardware to reconnect and home it."
+)
+
+
 def alert_for_pellet_estop(record: Optional[Mapping]) -> Optional[OperatorAlert]:
     """The alert for a stopped pellet stage (HardwareModel.pellet_estop), or None once homed.
 
@@ -389,6 +401,16 @@ def alert_for_pellet_estop(record: Optional[Mapping]) -> Optional[OperatorAlert]
             also = f" (a later failure was also recorded: {later[-1].get('reason', 'unknown reason')})"
             if not all(item.get("sent", True) for item in later):
                 also += f" The {later[-1].get('frame') or 'ESTOP'} could not be written to the CAN bus."
+        if not record.get("sent", True):
+            # An error, so that the failed CAN connection's own alert does not hide it.
+            return OperatorAlert(
+                key="pellet:estop",
+                severity=AlertSeverity.ERROR,
+                title=_UNSENT_STOP_TITLE,
+                message=f"{_UNSENT_STOP}{also}",
+                remedy=_UNSENT_STOP_REMEDY,
+                is_condition=True,
+            )
         return OperatorAlert(
             key="pellet:estop",
             severity=AlertSeverity.WARNING,

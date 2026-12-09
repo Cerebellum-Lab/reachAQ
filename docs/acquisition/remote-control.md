@@ -60,7 +60,10 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
   - The app checks the confirmations itself. A client that writes to the socket directly
     cannot skip them.
 - **`stage stop` needs no confirmation.** It is the operator STOP (ESTOP), and only an
-  operator Home releases it: Hardware Control ▸ Home, or `stage home`.
+  operator Home releases it: Hardware Control ▸ Home, or `stage home`. With the pellet board
+  disconnected it fails (exit 1, `"sent": false`), because a stage that was moving may still be,
+  but `"recorded": true` says that the stop holds: the app does not home the stage until
+  Refresh Hardware.
 - **The app's own guards apply unchanged.** These include ESTOP, travel limits, axes needing
   a home, the presentation block, and a Ready session. Calibration and Record also refuse
   while another calibration or a session is running.

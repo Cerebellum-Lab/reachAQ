@@ -323,7 +323,12 @@ frame with no acknowledgement. ReachAQ sends it (since v3.2.3):
   idle stage is never stopped by a disconnect. A System Mode Stop keeps the
   connection, so it does not stop a move; the move stays under its deadline;
 - when the operator presses **STOP** in Hardware Control. STOP is enabled
-  whenever the board is connected, also while a command runs.
+  whenever CAN and the pellet controller are enabled: while a command runs, and
+  also while the board is disconnected or reachAQ reconnects to it. With no board
+  connected nothing can be sent, so a stage that was moving may still be. The stop
+  is recorded all the same, the alert says so, a recovery under way writes it once
+  the board is back, and nothing homes the stage until Refresh Hardware or another
+  connect the operator starts.
 
 Each ESTOP is logged at ERROR with its reason (`Pellet ESTOP sent: ...`) and
 written to the session's metadata as `recording.estops` (`wallTime`,

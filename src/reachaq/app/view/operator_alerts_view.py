@@ -306,8 +306,9 @@ class OperatorAlertsUi:
         self._log_dialog.activateWindow()
 
     def _show_dialog(self, alert: OperatorAlert) -> None:
-        """Window-modal and opened with open(), so no thread waits on it. One
-        at a time: a second while one is open stays on the banner and log."""
+        """Not modal: it can open just when the pellet STOP button is needed (a
+        connection lost during a move), and must not block it. One at a time: a
+        second while one is open stays on the banner and log."""
         if self._alert_box is not None and self._alert_box.isVisible():
             return
         box = self._alert_box = QMessageBox(self.window)
@@ -324,8 +325,8 @@ class OperatorAlertsUi:
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         export = box.addButton("Export Diagnostic Bundle…", QMessageBox.ButtonRole.ActionRole)
         export.clicked.connect(self.export_bundle)
-        box.setWindowModality(Qt.WindowModality.WindowModal)
-        box.open()
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.show()
 
     # -- diagnostic bundle -----------------------------------------------
 

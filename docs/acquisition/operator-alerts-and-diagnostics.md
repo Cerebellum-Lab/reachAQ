@@ -13,6 +13,7 @@ as before.
 | Critical | Banner, plus a dialog | The recording stopped early (primary camera failed, the data drive filled, writing did not finish); a camera or pose writer did not close; video, timestamps or session data incomplete; the configuration could not be loaded |
 | Critical | Banner | Data drive below 1 minute (the "Recording stopped early" dialog follows) |
 | Error | Banner, plus a dialog | Pellet stage stopped (an ESTOP, or STOP on pellet firmware 2.4.0: a move not acknowledged, the board still moving, a failed calibration capture, the connection closed during a move, a fault the board reported: watchdog, limit fault, pressed switch, step DMA); it clears when Hardware Control ▸ Home succeeds |
+| Error | Banner | STOP registered, but not sent to the pellet board: STOP was pressed while the board could not be reached, so the stage may still be moving if it was; it is not homed until Refresh Hardware |
 | Error | Banner | A subsystem failed: a camera, reach camera synchronization, live pose, the pellet board (CAN), the NI-DAQ input stream, the laser, the RFID reader; a refused NI-DAQ plan; a pellet motor driver fault; recording failed to start (nothing was recorded); an internal software error |
 | Warning | Banner | Data drive below 30 or 10 minutes; projected capacity below the session length; pellet axes need homing; pellet stage stopped by the operator (STOP); camera synchronization incomplete |
 
@@ -25,6 +26,7 @@ example after **Refresh Hardware**. A dismissed subsystem alert stays hidden
 until its detail changes; a recording starting or stopping does not bring it
 back. Other alerts stay until dismissed. A dialog opens at
 most once a minute for the same alert, and only one dialog is open at a time.
+It does not block the main window, so **STOP** can be pressed while it is open.
 
 **Help ▸ Alerts…** lists every alert since the app started, including the
 ones that cleared or were dismissed.

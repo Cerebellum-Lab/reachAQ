@@ -82,9 +82,24 @@ def test_stage_stop_is_the_operator_stop(app_model, monkeypatch):
     estop.assert_called_once_with(OPERATOR_STOP_REASON)
 
 
-def test_stage_stop_not_sent_fails(app_model, monkeypatch):
-    monkeypatch.setattr(app_model.hardware, "estop", lambda reason: False)
-    assert _call(app_model, "stage.stop").result is ApiCommandRequestResult.FAILED
+def test_stage_stop_with_no_board_fails_but_says_that_it_holds(app_model):
+    # Not a success: if the stage was moving, nothing stopped it.
+    assert app_model.hardware.requires_connection and not app_model.hardware.connected
+    rsp = _call(app_model, "stage.stop")
+
+    assert rsp.result is ApiCommandRequestResult.FAILED
+    assert "recorded and holds" in rsp.error_message and "may still be moving" in rsp.error_message
+    assert "Refresh Hardware" in rsp.error_message
+    assert rsp.data == {"sent": False, "recorded": True}
+    assert app_model.hardware.pellet_estop["kind"] == "operator"
+
+
+def test_stage_stop_on_a_rig_without_a_pellet_board_says_so(app_model):
+    app_model.hardware._pellet_controller_enabled = False
+    rsp = _call(app_model, "stage.stop")
+
+    assert rsp.result is ApiCommandRequestResult.FAILED
+    assert "not in use" in rsp.error_message and rsp.data == {"sent": False, "recorded": False}
 
 
 def test_stage_home_releases_an_operator_stop_as_the_gui_home_does(manual_ok, app_model, monkeypatch):

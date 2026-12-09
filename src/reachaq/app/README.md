@@ -513,7 +513,10 @@ Home, Load, Send, Retract, Release, and Cover without spacer columns. These are
 intentional force-override operator commands, available in Idle as well as in
 Running mode. They are disabled while the pellet controller is disconnected, its
 firmware is not compatible, or a command is pending, and re-enable after
-acknowledgement or failure cleanup. The ESTOP latch, the configured travel
+acknowledgement or failure cleanup. **STOP** is the exception: it is enabled
+whenever CAN and the pellet controller are enabled, also while the controller is
+disconnected or reconnecting. Nothing can be sent then, but the stop is recorded and
+the app does not home the stage until Refresh Hardware. The ESTOP latch, the configured travel
 (`min_pos`/`max_pos`) and needs-home still refuse a command in any mode.
 
 The pellet controller stays connected when System Mode stops, so **System Mode

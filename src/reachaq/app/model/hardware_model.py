@@ -492,7 +492,10 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._note_stop(reason)
         can_dev = self._can_device
         if can_dev is None:
-            logger.error("Pellet ESTOP not sent, the pellet board is not connected: %s", reason)
+            # This line is also what the status bar shows.
+            logger.error("Pellet ESTOP not sent, the pellet board is not connected (%s)%s", reason,
+                         ". If the stage was moving it may still be. The stop is recorded: the stage is "
+                         "not homed until Refresh Hardware" if self.requires_connection else "")
             if self.requires_connection:
                 # Recorded all the same: the record must not go on naming an earlier failure.
                 self._on_device_estop(str(reason), tuple(_AXIS_NAMES), False)

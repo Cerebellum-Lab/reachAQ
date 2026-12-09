@@ -46,9 +46,13 @@ All notable changes to reachAQ are recorded here. The format follows
   recovery homed a stopped stage and cleared the stop, and on every firmware a STOP pressed
   during a connect was undone by it. Only a home or reconnect the operator starts after the stop
   now clears it. A recovery with the stage stopped sends no home (one exception, above): check
-  the stage, then Refresh Hardware. A STOP pressed while the board is disconnected is recorded
-  too, and written once it is back. See
+  the stage, then Refresh Hardware. See
   `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
+- **STOP can be pressed while the pellet board is disconnected or reconnecting.** The button was
+  greyed out then, and the dialog a lost connection opens blocked it. Nothing can be sent with no
+  board, but the stop is recorded, written once a recovery is back, and holds until Refresh
+  Hardware; a new alert says so, and `reachaq-ctl stage stop` too. Alert dialogs no longer block
+  the main window.
 - **No motion frame follows a STOP.** A sequence's next step could go out just after the STOP,
   which pellet 2.4.0 then ran, and the host forgot it.
 - **A lost acknowledgement no longer reorders a pellet sequence.** When the ack of a servo or

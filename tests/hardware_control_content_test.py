@@ -133,7 +133,7 @@ def test_set_button_sends_home_relative_board_coordinate_unchanged(
     )
     content = HardwareControlContent(app_model)
     try:
-        content.setEnabled(True)
+        content.set_commands_enabled(True)
         content._y_pos.setValue(5.0)
         content._y_set_button.click()
 
@@ -167,7 +167,7 @@ def test_position_spinboxes_accept_typed_values(
 ):
     content = HardwareControlContent(app_model)
     try:
-        content.setEnabled(True)
+        content.set_commands_enabled(True)
         content.show()
         spinbox = getattr(content, f"_{coord}_pos")
         spinbox.setValue(2.3)
@@ -206,8 +206,9 @@ def test_pending_command_and_connection_share_one_availability_rule(
         assert not content._x_set_button.isEnabled()
 
         hardware._pellet_version = ""
+        hardware._pending_tokens.clear()
         content._refresh_enabled_state()
-        assert not content.isEnabled()
+        assert not any(widget.isEnabled() for widget in content._commands_widgets)
     finally:
         hardware._pending_tokens.clear()
         hardware._pellet_version = ""

@@ -61,7 +61,7 @@ def test_banner_follows_the_most_severe_visible_alert(qapp, tmp_path):
     ui.close()
 
 
-def test_data_at_risk_opens_one_window_modal_dialog(qapp, tmp_path):
+def test_data_at_risk_opens_one_dialog_that_blocks_nothing(qapp, tmp_path):
     window, model, ui = _install(qapp, tmp_path)
     model.on_error("Camera writer close timeout", "left did not close")
     model.on_error("Session data incomplete", "trial_summary.json")

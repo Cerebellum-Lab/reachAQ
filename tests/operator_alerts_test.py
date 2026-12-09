@@ -323,6 +323,26 @@ def test_the_operators_stop_says_stop_was_pressed_and_is_no_failure(wired):
     assert dialogs == []
 
 
+def test_an_operator_stop_that_was_not_sent_says_what_it_did_and_did_not_do(wired):
+    # Pressed with no board connected: it holds, but nothing was stopped.
+    model, center, dialogs = wired
+    model.hardware.property_changed("pellet_estop", _estop("operator STOP", operator=True, sent=False), None)
+
+    (alert,) = center.active_alerts()
+    assert alert.title == "STOP registered, but not sent to the pellet board"
+    assert alert.message == (
+        "STOP was pressed while the pellet board could not be reached. If the stage was moving, it "
+        "may still be. The app will not home it until you do so with Refresh Hardware.")
+    assert alert.remedy.startswith("If the stage is moving, cut its power.")
+    assert "Refresh Hardware" in alert.remedy
+    # An error, so a failed CAN connection's own alert does not hide it.
+    assert alert.severity is AlertSeverity.ERROR and not alert.needs_dialog and dialogs == []
+
+    # The recovery wrote it once the bus was back.
+    model.hardware.property_changed("pellet_estop", _estop("operator STOP", operator=True), None)
+    assert [a.title for a in center.active_alerts()] == ["Pellet stage stopped by the operator"]
+
+
 def test_a_stop_the_bus_did_not_carry_says_so(wired):
     model, center, _ = wired
     model.hardware.property_changed("pellet_estop", _estop(sent=False), None)
