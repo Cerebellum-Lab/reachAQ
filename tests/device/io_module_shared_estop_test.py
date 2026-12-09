@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 from io_module_fakes import ack_frame, io_frame
 
-from reachaq.device import CanTransportConfiguration, Target
+from reachaq.device import CanDevice, CanTransportConfiguration, DeviceApi, Target
 from reachaq.device.can_interface import CanInterface
 from reachaq.device.io_module_protocol import BROADCAST_ADDRESS
 from reachaq.device.socketcan_jerrycan import JerryCANCmdType, JerryCANTimestampKind
@@ -233,6 +233,35 @@ def test_a_connection_made_while_the_pellet_is_stopped_has_its_modules_stopped_a
     control.service()
     assert not control.estop_latched and not in_force.is_set()
     assert _non_zero(new) == []
+
+
+def test_a_pellet_release_that_is_dropped_does_not_release_the_module():
+    # CanDevice drops the release of a stop when a newer one was made. The module follows the frame
+    # that was written, not the request for one.
+    device = CanDevice(
+        api=DeviceApi(message_callback=lambda *_args: None), required_targets=(Target.PELLET_DEVICE,),
+        can_transport=CanTransportConfiguration(kind="socketcan", fd=True), io_module_enabled=True,
+        hold_until_release=True,
+    )
+    rig = SimpleNamespace(interface=device.device_interface, bank=device.io_modules, sent=[])
+    rig.interface._jc.SendMessage = lambda message, dst_id: rig.sent.append((message.type, dst_id, message)) or 0
+    control = _module(rig)
+    device.estop("first")
+    first = device.stop_generation
+    device.estop("second")
+    second = device.stop_generation
+    device._finish_stop(second)  # the command loop has ended what both stopped
+
+    device._release_stop(first)
+
+    assert _estops(rig) == [(BROADCAST_ADDRESS, 1)] * 2
+    assert control.estop_latched and rig.bank.broadcast_estop.is_set()
+
+    device._release_stop(second)
+
+    assert _estops(rig)[-1] == (BROADCAST_ADDRESS, 0)
+    assert not control.estop_latched and not control.lease.active
+    assert _non_zero(rig) == []
 
 
 def test_a_pellet_estop_that_did_not_go_latches_nothing():

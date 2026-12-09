@@ -70,6 +70,8 @@ _AXIS_NAMES = {Motor.PELLET_X_MOTOR: "X", Motor.PELLET_Y_MOTOR: "Y", Motor.PELLE
 _OUTPUTS_MAY_BE_OFF = "outputs may be off"
 #: And when silence cost it its heartbeat. ``silent`` says that for as long as it is silent.
 _MODULE_SILENT = "module silent"
+#: The longest a CAN failure's handling waits for the IO modules' offs to be written.
+_IO_OFF_WAIT_S = 0.1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1800,7 +1802,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     def _run_safety_shutdown(self, reason: str) -> None:
         logger.critical("Starting CAN safety shutdown: %s", reason)
         # Before anything that can wait: closing the transport needs the lifecycle lock.
-        self._io_power_off_after_pellet_stop(f"CAN safety shutdown: {reason}")
+        self._io_power_off_on_failure(f"CAN safety shutdown: {reason}")
         self._emit_device_event(
             "state",
             "safety_shutdown_start",
@@ -2167,21 +2169,21 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         except Exception:
             logger.exception("Could not turn the IO modules' outputs off (%s)", reason)
 
-    def _io_power_off_after_pellet_stop(self, reason: str) -> None:
-        """io_all_power_off on a failure path, with the pellet's stop first when the stage may be moving.
+    def _io_power_off_on_failure(self, reason: str) -> None:
+        """io_all_power_off where a CAN failure is handled, which must not hold up the teardown that
+        stops a moving stage: on a thread of its own, waited for only briefly. A bus write does not
+        normally wait. If one does, the outputs go off by themselves when their lease runs out.
 
-        The offs can wait on a blocked socket, and a failure's teardown stops the stage only after
-        this returns. An IO output goes off by itself when its lease runs out. A stepper on an
-        older pellet board does not stop by itself. With no IO modules this does nothing, and the
-        teardown's own stop is the only one, as before.
+        It never stops the pellet itself. A stop made here would read as one of its own, and the
+        recovery could then not tell a connection lost during a move (_recovery_may_home).
         """
         if self._io_module_bank() is None:
             return
-        try:
-            self.estop_if_moving(reason)
-        except Exception:
-            logger.exception("Pellet stop before the IO modules' outputs went off failed")
-        self.io_all_power_off(reason)
+        off = threading.Thread(target=self.io_all_power_off, args=(reason,), name="IoModulesOff", daemon=True)
+        off.start()
+        off.join(_IO_OFF_WAIT_S)
+        if off.is_alive():
+            logger.error("The IO modules' offs are waiting on the CAN bus (%s); going on without them", reason)
 
     def io_estop(self, reason: str) -> None:
         """Stop every IO module's power outputs, and refuse non-zero duties until ``io_release_estop``,
@@ -2329,7 +2331,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
     def _on_can_failure(self, failure: CanFailure) -> None:
         # First: the diagnostics below run a subprocess, and an output must not wait for them.
-        self._io_power_off_after_pellet_stop(f"CAN failure: {failure.error}")
+        self._io_power_off_on_failure(f"CAN failure: {failure.error}")
         if (
             failure.kind in {
                 CanFailureKind.TRANSPORT,

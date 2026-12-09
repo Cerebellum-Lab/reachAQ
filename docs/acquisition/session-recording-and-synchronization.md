@@ -1616,7 +1616,7 @@ off by itself.
 | Per-call deadline passes (protocol hung, UI wedged) | Supervisor | Send duty 0, up to 3 tries at 0.25 s; if none is acked, stop the lease, go FAILED, and refuse non-zero (`no_echo`, no lease started) until an off is acked or the boot changes | At the ack; else 0.75 s of tries, then the lease stops, then 2 s: 2.75 s |
 | Caller turns everything to 0 | Ack | Stop the lease after 30 s idle | At the ack |
 | `estop()` from any thread | Caller | Latch, stop the lease, send `ESTOP(1)` 3 times to the module's own address, refuse arming and read FAILED "IO module in ESTOP" until `release_estop()` | About 30 ms if a frame lands; else 2 s |
-| CAN failure, safety shutdown | `HardwareModel._on_can_failure` | Stop a moving pellet stage first, then `all_power_off`, stop the lease | 2 s |
+| CAN failure, safety shutdown | `HardwareModel._on_can_failure` | `all_power_off`, stop the lease, on a thread of its own. The teardown that stops a moving stage waits at most 0.1 s for it | 2 s |
 | System Mode stops | `AppModel.capture_stop` | `all_power_off`, stop the lease. The CAN connection stays open in Idle | At the ack; else 2 s |
 | `disconnect()` or `close()` | `CanDevice` | `all_power_off`, stop the lease, read every duty as 0, then close. Commands end as `disconnected` until the next connect; duty 0 still goes | 2 s |
 | Reader or command thread stale 2 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED | About 4.2 s |
@@ -1643,8 +1643,9 @@ ones. So the two stops are kept apart:
   power outputs off. The host follows it as the frame goes out: every module reads
   "IO module in ESTOP" with its duties 0 and its lease stopped. That includes a module
   first heard from later, or on a new connection after a CAN recovery.
-- The pellet's release, sent before the operator's Home and before the home of a new
-  connection, takes a module out of that ESTOP. Nothing comes back on: the firmware
+- The pellet's release, written before the operator's Home and before the home of a
+  connect or recovery, takes a module out of that ESTOP. A release that is dropped
+  because the stage was stopped again changes nothing. Nothing comes back on: the firmware
   keeps every duty at 0, and the host starts no lease and drops what was asked for
   before. An output needs a new command.
 - A module stopped with the host's own `io_estop` stays stopped through a pellet

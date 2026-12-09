@@ -779,30 +779,37 @@ def test_release_with_no_module_seen_stays_latched_if_its_frame_cannot_go(hardwa
 # --- What turns the outputs off ------------------------------------------------------------------
 
 @pytest.mark.parametrize("path", ["failure", "shutdown"])
-def test_a_moving_stage_is_stopped_before_the_outputs_go_off(hardware, monkeypatch, path):
-    # The offs can wait on a blocked socket, and nothing on an older pellet board stops a stepper by itself.
-    order = []
-    hardware._run_can_recovery = mock.Mock()
-    hardware._disconnect_transport = mock.Mock()
+def test_a_failure_does_not_wait_for_blocked_offs_and_makes_no_pellet_stop_of_its_own(hardware, monkeypatch, path):
+    # The teardown that follows stops a moving stage, with the reason a recovery reads.
+    unblock = threading.Event()
+    stops = []
+    torn_down = mock.Mock()
+    hardware._run_can_recovery = torn_down
+    hardware._disconnect_transport = torn_down
     hardware._reset_socketcan = mock.Mock()
-    monkeypatch.setattr(hardware, "estop_if_moving", lambda reason: order.append("pellet stop"))
-    monkeypatch.setattr(hardware._can_device.io_modules, "stop_all", lambda reason: order.append("IO off"))
+    monkeypatch.setattr(hardware_model_module, "capture_can_diagnostics", lambda _channel: {})
+    monkeypatch.setattr(hardware, "estop", stops.append)
+    monkeypatch.setattr(hardware._can_device.io_modules, "stop_all", lambda reason: unblock.wait(30))
 
-    if path == "failure":
-        hardware._on_can_failure(CanFailure(CanFailureKind.COMMAND, "test"))
-    else:
-        hardware._run_safety_shutdown("test")
+    try:
+        if path == "failure":
+            hardware._on_can_failure(CanFailure(CanFailureKind.TRANSPORT, "adapter removed"))
+            hardware._can_recovery_thread.join(5)
+        else:
+            hardware._run_safety_shutdown("test")
+        torn_down.assert_called_once()
+        assert stops == []
+    finally:
+        unblock.set()
 
-    assert order == ["pellet stop", "IO off"]
 
+def test_without_io_modules_a_failure_starts_nothing(hardware_model, monkeypatch):
+    off = mock.Mock()
+    monkeypatch.setattr(hardware_model, "io_all_power_off", off)
 
-def test_without_io_modules_a_failure_adds_no_pellet_stop(hardware_model, monkeypatch):
-    stopped = []
-    monkeypatch.setattr(hardware_model, "estop_if_moving", stopped.append)
+    hardware_model._io_power_off_on_failure("test")
 
-    hardware_model._io_power_off_after_pellet_stop("test")
-
-    assert stopped == []
+    off.assert_not_called()
 
 
 def test_can_failure_turns_outputs_off(hardware, monkeypatch):
