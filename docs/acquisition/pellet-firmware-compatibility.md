@@ -90,7 +90,8 @@ shutdown starts, and the log names the reason:
   log reads `CAN recovery stopped: <reason>` instead, and recovery makes no
   further attempt and closes the connection; Refresh Hardware connects and
   homes again, and if that is refused too, act on its code as below. The same
-  message follows when the stage was stopped, which a recovery never homes
+  message follows when the stage was stopped, which a recovery does not home,
+  except after a connection lost during a move
   (`docs/linux-install/runtime-configuration.md`, Pellet stage stop). What to
   do for a refused startup depends on the code:
   - `EPERM -1`: E-stop asserted by another CAN client (reachAQ never sends

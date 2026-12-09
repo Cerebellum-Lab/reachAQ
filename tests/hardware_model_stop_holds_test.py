@@ -14,9 +14,11 @@ import pytest
 
 import reachaq.app.model.hardware_model as hardware_model_module
 from reachaq.app.model.hardware_model import HardwareModel, OPERATOR_STOP_REASON, PelletStageStoppedError
-from reachaq.core import Motor, SystemCommandKind, SystemMessageHandler
-from reachaq.device import CanDevice, DeviceConnection, EmulationInterface
+from reachaq.core import HardwareConfiguration, Motor, SystemCommandKind, SystemMessageHandler
+from reachaq.device import BoardCapabilities, CanDevice, DeviceConnection, EmulationInterface, Target
+from reachaq.device.can_failure import CanFailure, CanFailureKind
 from reachaq.device.device_interface import Acknowledge
+from reachaq.device.socketcan_jerrycan import CanTransportReadError
 
 _FAILURE = "MOVE_Z was not acknowledged within 0.90 s"
 
@@ -26,16 +28,27 @@ class _Rig:
 
     def __init__(self, monkeypatch, capabilities):
         self.frames = []
+        self.is_240 = bool(capabilities & 0x200)
         self.latched = False
         self.stops_fail = False
+        self.moves_run = False  # a move is not acknowledged: the axis is still running
+        self.writes_fail = False
+        self.read_error = None  # raised once by the next read of the bus
         self.on_home = {}  # axis -> called as its home frame goes out
         real = {name: getattr(EmulationInterface, name)
-                for name in ("__init__", "stepper_home", "estop", "stepper_stop", "move_motor_x")}
+                for name in ("__init__", "stepper_home", "estop", "stepper_stop", "move_motor_x", "read")}
         rig = self
 
         def init(interface, *args, **kwargs):
             real["__init__"](interface, *args, **kwargs)
             interface.board_capabilities = capabilities
+
+        def request_capabilities(interface):  # the emulator does not answer it
+            interface._messages.append(BoardCapabilities(
+                target=Target.PELLET_DEVICE, wire_schema_version=0, capabilities=capabilities or 0x04))
+            return True
+
+        monkeypatch.setattr(EmulationInterface, "request_capabilities", request_capabilities, raising=False)
 
         def home(interface, motor):
             axis = motor.name[7]
@@ -62,11 +75,22 @@ class _Rig:
             return real["stepper_stop"](interface, motor_mask)
 
         def move_x(interface, *args, **kwargs):
+            if rig.writes_fail:
+                return False
             rig.frames.append("MOVE X")
+            if rig.moves_run:
+                EmulationInterface.next_uuid()
+                return True
             return real["move_motor_x"](interface, *args, **kwargs)
 
+        def read(interface, *args, **kwargs):
+            error, rig.read_error = rig.read_error, None
+            if error is not None:
+                raise error
+            return real["read"](interface, *args, **kwargs)
+
         for name, method in (("__init__", init), ("stepper_home", home), ("estop", estop),
-                             ("stepper_stop", stop), ("move_motor_x", move_x)):
+                             ("stepper_stop", stop), ("move_motor_x", move_x), ("read", read)):
             monkeypatch.setattr(EmulationInterface, name, method)
 
     def homes(self):
@@ -114,6 +138,39 @@ def _recover(hardware):
     """Fail the CAN connection and wait for its recovery to end; the state it leaves."""
     hardware.report_can_watchdog_failure("reader stalled (test)")
     _until(lambda: hardware._can_recovery_thread is None)
+    return hardware._can_connection_state
+
+
+def _network_down():
+    return CanTransportReadError("CAN receive failed on can0 (test)", category="network_down", error_code=100)
+
+
+def _move(hardware, rig):
+    """An X move that is still running."""
+    rig.moves_run = True
+    assert hardware.move_x(5.0) is not None
+    _until(lambda: "MOVE X" in rig.frames and hardware.stepper_frame_in_flight)
+
+
+def _lose_connection(hardware, rig, error=None, *, bus_dead=False):
+    """The bus fails under the app; wait for the recovery to end. The state it leaves.
+
+    bus_dead: nothing can be written to the old connection either, the stop included."""
+    if bus_dead:
+        rig.stops_fail = True
+        real = HardwareModel._connect_locked
+
+        def connect_locked(*args, **kwargs):
+            rig.stops_fail = False
+            rig.frames.append("<new connection>")
+            return real(hardware, *args, **kwargs)
+
+        hardware._connect_locked = connect_locked
+    generation = hardware._can_recovery_generation
+    rig.read_error = error or _network_down()
+    _until(lambda: hardware._can_recovery_generation != generation and hardware._can_recovery_thread is None
+           and hardware._can_connection_state["state"] in {"ready", "failed"}
+           and hardware._can_connection_state["error"] != hardware._first_can_failure.error)
     return hardware._can_connection_state
 
 
@@ -298,15 +355,22 @@ _BEFORE_THE_HOME = {
 _DURING_THE_HOME = {"home of Y": _at_home("Y"), "home of X": _at_home("X"), "servo detach": _at_detach}
 
 
-@pytest.mark.parametrize("recovery", [False, True], ids=["connect", "recovery"])
+@pytest.mark.parametrize("recovery", [False, True, "after a move"],
+                         ids=["connect", "recovery", "recovery that may re-home"])
 @pytest.mark.parametrize("where", [*_BEFORE_THE_HOME, *_DURING_THE_HOME])
 def test_a_stop_during_a_connect_ends_it_and_is_never_cleared_by_it(
     hardware, queue_, rig, monkeypatch, where, recovery,
 ):
     if recovery:
         _connect(hardware, queue_, rig)
+    if recovery == "after a move":
+        if not rig.is_240 and where in _DURING_THE_HOME:
+            pytest.skip("no automatic home on 2.3.1")
+        _move(hardware, rig)
     press = _stop_once(hardware, rig)
     install = {**_BEFORE_THE_HOME, **_DURING_THE_HOME}[where]
+    if where == "just before the home" and recovery == "after a move" and not rig.is_240:
+        pytest.skip("no automatic home on 2.3.1")
     if where == "just before the home":
         real = HardwareModel._home_and_detach_pellet  # a staticmethod
 
@@ -318,7 +382,9 @@ def test_a_stop_during_a_connect_ends_it_and_is_never_cleared_by_it(
     else:
         install(monkeypatch, rig, press)
 
-    if recovery:
+    if recovery == "after a move":
+        assert _lose_connection(hardware, rig)["error"].startswith("CAN recovery stopped")
+    elif recovery:
         assert _recover(hardware)["error"].startswith("CAN recovery stopped")
     else:
         with pytest.raises(PelletStageStoppedError, match="Refresh Hardware"):
@@ -344,6 +410,231 @@ def test_the_next_operator_connect_after_a_stopped_connect_homes_and_clears(hard
 
     assert rig.homes() == ["HOME Y", "HOME Z", "HOME X"]
     assert not hardware.estop_active and hardware.pellet_ready
+
+
+# -- a connection lost during a move: the one stop an automatic recovery may home after ------
+
+def _assert_not_homed(hardware, rig, state, kind="failure"):
+    assert rig.homes() == [] and "release" not in rig.frames
+    assert state["state"] == "failed" and state["error"].startswith("CAN recovery stopped")
+    assert "Refresh Hardware" in state["error"]
+    assert hardware.estop_active and hardware.pellet_estop["kind"] == kind
+    assert hardware.pellet_axes_needing_home == ("X", "Y", "Z")
+    assert hardware.move_x(1.0) is None and hardware.send_home() is None
+
+
+@pytest.mark.parametrize("bus_dead", [False, True], ids=["stop written", "bus dead"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["on", "off"])
+def test_the_setting_decides_whether_a_connection_lost_during_a_move_is_homed(
+    hardware, queue_, rig, enabled, bus_dead, caplog,
+):
+    configuration = HardwareConfiguration()
+    assert configuration.rehome_after_can_failure is True, "the default is to re-home"
+    configuration.rehome_after_can_failure = enabled
+    hardware.load_config(configuration)
+    _connect(hardware, queue_, rig)
+    events = []
+    hardware.device_event += lambda direction, kind, data, *_: events.append((kind, data))
+    _move(hardware, rig)
+
+    state = _lose_connection(hardware, rig, bus_dead=bus_dead)
+
+    frames = rig.frames
+    if enabled and rig.is_240:
+        assert state["state"] == "ready" and hardware.pellet_ready
+        assert rig.homes() == ["HOME Y", "HOME Z", "HOME X"]
+        # The stage is known to be stopped before it is homed, also when the old bus took no stop.
+        assert "STOP" in frames[:frames.index("HOME Y")]
+        if bus_dead:
+            assert frames.index("<new connection>") < frames.index("STOP")
+        assert not hardware.estop_active and hardware.pellet_axes_needing_home == ()
+        assert [data["reason"] for kind, data in events if kind == "automatic_rehome"]
+        assert any("homing the pellet stage by itself" in r.getMessage() for r in caplog.records)
+        rig.moves_run = False
+        assert hardware.move_x(1.0) is not None
+    else:  # off, or 2.3.1, which stays stopped whatever the setting
+        _assert_not_homed(hardware, rig, state)
+        assert "STOP" in frames
+        assert not [kind for kind, _data in events if kind == "automatic_rehome"]
+
+
+@pytest.fixture
+def board_240(monkeypatch):
+    return _Rig(monkeypatch, 0x217)
+
+
+@pytest.fixture
+def moving(board_240, queue_):
+    """A connected 2.4.0 board with an X move running, and the setting at its default (on)."""
+    model = HardwareModel(queue_)
+    try:
+        _connect(model, queue_, board_240)
+        _move(model, board_240)
+        yield model
+    finally:
+        board_240.stops_fail = False
+        model.disconnect()
+
+
+@pytest.mark.parametrize("error", [
+    CanTransportReadError("buffer overflow", category="overflow"),
+    CanTransportReadError("malformed", category="malformed_frame"),
+    CanTransportReadError("unknown", category="receive_error"),
+    ValueError("a fault in the reader itself"),
+], ids=["overflow", "malformed frame", "unclassified", "reader fault"])
+def test_a_reader_failure_that_is_not_a_lost_connection_holds(moving, board_240, error):
+    _assert_not_homed(moving, board_240, _lose_connection(moving, board_240, error))
+
+
+def test_a_stalled_reader_or_writer_holds(moving, board_240):
+    _assert_not_homed(moving, board_240, _recover(moving))
+
+
+def test_a_command_loop_that_failed_during_the_move_holds(moving, board_240):
+    board_240.writes_fail = True
+    moving._can_device.default_command_ack_timeout_duration = 0.1
+    generation = moving._can_recovery_generation
+    moving._send_with_token(moving._device_conn, SystemCommandKind.MOVE_X, 6.0)
+    board_240.moves_run = False
+    moving._can_device.device_interface._messages.append(
+        Acknowledge(uuid=moving._can_device.device_interface.uuid()))  # the first move ends
+    _until(lambda: moving._can_recovery_generation != generation and moving._can_recovery_thread is None)
+
+    assert "command loop failed" in moving.pellet_estop["reason"]
+    _assert_not_homed(moving, board_240, moving._can_connection_state)
+
+
+@pytest.mark.parametrize("stop_written", [True, False], ids=["stop written", "bus dead"])
+@pytest.mark.parametrize("reason, kind", [
+    (OPERATOR_STOP_REASON, "operator"),
+    (_FAILURE, "failure"),
+    ("axis Z WATCHDOG", "failure"),
+    ("the board answered EBUSY to MOVE_X (an axis may still be moving)", "failure"),
+    ("the CAN command loop failed during a move (RuntimeError)", "failure"),
+])
+def test_any_other_stop_before_the_connection_is_lost_holds(moving, board_240, reason, kind, stop_written):
+    # With the bus dead the stage still counts as moving, so the lost connection makes its own stop on top.
+    board_240.stops_fail = not stop_written
+    assert moving.estop(reason) is stop_written
+
+    state = _lose_connection(moving, board_240, bus_dead=not stop_written)
+
+    _assert_not_homed(moving, board_240, state, kind)
+    assert "STOP" in board_240.frames
+    if kind == "operator":
+        assert moving.pellet_estop["reason"] == OPERATOR_STOP_REASON
+        assert OPERATOR_STOP_REASON in state["error"]
+
+
+@pytest.mark.parametrize("where", ["failure reported", "before the old connection closes",
+                                   "after the old connection closed", "between two attempts"])
+def test_an_operator_stop_while_the_connection_is_lost_wins(moving, board_240, monkeypatch, where):
+    press = _stop_once(moving, board_240)
+    if where == "failure reported":
+        _hook_before(HardwareModel, "_set_can_connection_state")(monkeypatch, board_240, press)
+    elif where == "before the old connection closes":
+        _hook_before(HardwareModel, "_disconnect_transport_locked")(monkeypatch, board_240, press)
+    elif where == "after the old connection closed":
+        _hook_after(HardwareModel, "_disconnect_transport_locked")(monkeypatch, board_240, press)
+    else:
+        real, attempts = HardwareModel._connect_locked, []
+
+        def connect_locked(self, *args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                threading.Timer(0.1, press).start()  # the next attempt is 0.5 s away
+                raise RuntimeError("the first attempt fails (test)")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(HardwareModel, "_connect_locked", connect_locked)
+
+    state = _lose_connection(moving, board_240)
+
+    _assert_not_homed(moving, board_240, state, "operator")
+    assert moving.pellet_estop["reason"] == OPERATOR_STOP_REASON
+    assert OPERATOR_STOP_REASON in state["error"], "the message hides the operator's STOP"
+    _assert_still_stopped(moving)
+
+
+def test_an_operator_stop_marked_but_not_yet_written_already_wins(moving, board_240, monkeypatch):
+    # STOP marks the stop before it writes and records it: the recovery may run in between.
+    marked = []
+
+    def mark(*_args, **_kwargs):
+        if not marked:
+            marked.append(True)
+            moving._note_stop(OPERATOR_STOP_REASON)
+
+    _hook_before(HardwareModel, "connect")(monkeypatch, board_240, mark)
+
+    state = _lose_connection(moving, board_240)
+
+    assert marked and board_240.homes() == []
+    assert OPERATOR_STOP_REASON in state["error"]
+
+
+def test_a_lost_connection_does_not_take_over_an_earlier_teardown_stop(moving, board_240):
+    teardown = hardware_model_module._TEARDOWN_STOP_REASON
+    moving.estop(teardown)  # closed on purpose: no failure is being recovered from
+    assert moving._connection_lost_record is None
+    moving._can_recovery_failure = CanFailure(CanFailureKind.TRANSPORT, "lost", category="network_down")
+
+    moving.estop(teardown)
+
+    assert moving.estop_active and not moving._recovery_may_home()
+
+
+def test_a_stop_after_the_automatic_home_is_a_stop_like_any_other(moving, board_240):
+    assert _lose_connection(moving, board_240)["state"] == "ready"
+    board_240.frames.clear()
+    moving.estop(OPERATOR_STOP_REASON)
+
+    _assert_not_homed(moving, board_240, _lose_connection(moving, board_240), "operator")
+
+
+def test_an_automatic_home_that_loses_the_connection_again_is_not_repeated(moving, board_240):
+    # One automatic home per recovery: a connection that keeps failing must not keep moving the stage.
+    real = EmulationInterface.stepper_home
+
+    def home(interface, motor):
+        if motor is Motor.PELLET_Z_MOTOR:
+            board_240.frames.append("HOME Z")
+            EmulationInterface.next_uuid()  # still homing as the connection goes
+            board_240.read_error = _network_down()
+            return True
+        return real(interface, motor)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(EmulationInterface, "stepper_home", home)
+        state = _lose_connection(moving, board_240)
+
+    assert board_240.homes() == ["HOME Y", "HOME Z"]
+    assert state["state"] == "failed" and moving.estop_active
+    assert moving.move_x(1.0) is None
+
+
+def test_the_stop_of_an_operators_disconnect_is_not_one_of_a_lost_connection(moving, board_240, queue_):
+    # Closed on purpose during a move, then a connection that fails: nobody saw the stage since.
+    moving.disconnect()
+    assert moving.estop_active
+    board_240.frames.clear()
+    board_240.moves_run = False
+    real, failed = HardwareModel._request_board_capabilities, []
+
+    def capabilities(device):
+        if not failed:
+            failed.append(True)
+            board_240.read_error = _network_down()
+            _until(lambda: moving._can_recovery_failure is not None)
+            raise RuntimeError("the connection was lost during the connect (test)")
+        return real(moving, device)
+
+    moving._request_board_capabilities = capabilities
+    with pytest.raises(RuntimeError, match="during the connect"):
+        moving.connect(queue_.input_queue)
+    _until(lambda: moving._can_recovery_thread is None)
+
+    _assert_not_homed(moving, board_240, moving._can_connection_state)
 
 
 # -- the operator's own action -------------------------------------------------------------

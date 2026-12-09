@@ -27,8 +27,13 @@ the STOP.
 | 6 | Refresh Hardware, and press STOP while the connect home runs. | The home stops and the next axis does not start. Refresh reports the stage stopped. A second Refresh homes it. |
 | 7 | Refresh Hardware, and press STOP at once, before the pellet board reconnects. | **No home.** Refresh reports the stage stopped. A second Refresh homes it. |
 | 8 | A protocol row with a 3500 ms pre-reveal and the laser off, one trial. | The cover opens 3.5 s after the STIM edge on the NI recording, not at about 3.1 s. The log has no `timeout waiting ack` line. |
+| 9 | File → Hardware → Re-home After CAN Failure on (the default). Press Load, and drop the bus as in check 3 while an axis moves. | The stage stops. If the interface comes back, **it homes by itself**, after the log line `CAN recovery: homing the pellet stage by itself`. If the recovery is exhausted, nothing moves. If the log says a move `was not acknowledged`, the bus dropped too late: the stage stays stopped, so Refresh Hardware and repeat. |
+| 10 | As check 9, and press STOP during the automatic home. | The home stops and the next axis does not start. The alert says the operator stopped it. Refresh Hardware homes it. |
+| 11 | Turn the setting off (while idle), and repeat check 9. | **No home.** The log has `CAN recovery stopped`. Refresh Hardware homes it. Turn the setting back on if wanted. |
 
 ## If a check fails
 
 Cut the stage power, keep the app log and the session folder, and go back to the previous release.
-Until checks 2, 3, 6 and 7 pass, cut the stage power before reaching in.
+Turn Re-home After CAN Failure back on first: a release without the setting does not load a
+configuration that has it off.
+Until checks 2, 3, 6, 7, 10 and 11 pass, cut the stage power before reaching in.

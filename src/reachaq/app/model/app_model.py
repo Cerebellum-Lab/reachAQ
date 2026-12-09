@@ -11639,8 +11639,9 @@ class AppModel(ObservableObject):
         nidaq_enabled: bool,
         rfid_reader_enabled: bool,
         rfid_device: str,
+        rehome_after_can_failure: Optional[bool] = None,
     ) -> str:
-        """Apply and persist rig-level hardware availability settings."""
+        """Apply and persist rig-level hardware settings (rehome_after_can_failure None: unchanged)."""
         if self._loaded_configuration is None:
             raise RuntimeError("Cannot update hardware settings before configuration is loaded")
         if self._acquisition.started or self._status != AppModelStatus.IDLE:
@@ -11651,12 +11652,15 @@ class AppModel(ObservableObject):
             raise ValueError("RFID serial device is required when the reader is enabled")
 
         hardware_configuration = self._loaded_configuration.hardware
+        if rehome_after_can_failure is None:
+            rehome_after_can_failure = hardware_configuration.rehome_after_can_failure
         previous_settings = {
             "can_enabled": hardware_configuration.can_enabled,
             "pellet_controller_enabled": hardware_configuration.pellet_controller_enabled,
             "nidaq_enabled": hardware_configuration.nidaq_enabled,
             "rfid_reader_enabled": hardware_configuration.rfid_reader_enabled,
             "rfid_device": hardware_configuration.rfid_device,
+            "rehome_after_can_failure": hardware_configuration.rehome_after_can_failure,
         }
         requested_settings = {
             "can_enabled": bool(can_enabled),
@@ -11664,6 +11668,7 @@ class AppModel(ObservableObject):
             "nidaq_enabled": bool(nidaq_enabled),
             "rfid_reader_enabled": bool(rfid_reader_enabled),
             "rfid_device": rfid_device,
+            "rehome_after_can_failure": bool(rehome_after_can_failure),
         }
         logger.info(
             "Hardware configuration update requested: previous=%s requested=%s",
@@ -11682,6 +11687,7 @@ class AppModel(ObservableObject):
         hardware_configuration.nidaq_enabled = bool(nidaq_enabled)
         hardware_configuration.rfid_reader_enabled = bool(rfid_reader_enabled)
         hardware_configuration.rfid_device = rfid_device
+        hardware_configuration.rehome_after_can_failure = bool(rehome_after_can_failure)
 
         self._hardware.load_config(hardware_configuration)
         self._nidaq_signal_monitor.set_hardware_enabled(
@@ -13598,6 +13604,7 @@ class AppModel(ObservableObject):
             rfid_device=loaded_hardware.rfid_device,
             min_ack_timeout=loaded_hardware.min_ack_timeout,
             board_status_timeout=loaded_hardware.board_status_timeout,
+            rehome_after_can_failure=loaded_hardware.rehome_after_can_failure,
         )
 
         cameras = []

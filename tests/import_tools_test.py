@@ -4,6 +4,8 @@ import inspect
 import re
 from types import SimpleNamespace
 
+import pytest
+
 import reachaq.app
 
 
@@ -87,6 +89,25 @@ def test_hardware_menu_checkmarks_follow_loaded_configuration():
     assert actions["nidaq_enabled"].checked is True
     assert actions["rfid_reader_enabled"].checked is True
     assert window.rfid_device_action.tooltip == hardware.rfid_device
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_rehome_setting_is_saved_from_the_menu_without_a_hardware_refresh(enabled):
+    # A refresh would connect and home the stage.
+    from reachaq.app.view.main_window import MainWindow
+    from reachaq.core import HardwareConfiguration
+
+    applied = []
+    window = SimpleNamespace(_app_model=SimpleNamespace(loaded_configuration=SimpleNamespace(
+        hardware=HardwareConfiguration(rehome_after_can_failure=not enabled))))
+    window._hardware_menu_values = lambda **values: MainWindow._hardware_menu_values(window, **values)
+    window._apply_hardware_menu_values = lambda values, *, refresh_if_enabled: applied.append(
+        (values["rehome_after_can_failure"], refresh_if_enabled))
+
+    MainWindow._set_hardware_enabled_from_menu(window, "rehome_after_can_failure", enabled)
+
+    assert applied == [(enabled, False)]
+    assert '"rehome_after_can_failure"' in inspect.getsource(MainWindow._create_actions)
 
 
 def test_we_can_import_headless():

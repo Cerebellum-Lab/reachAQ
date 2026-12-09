@@ -6,6 +6,20 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **File → Hardware → Re-home After CAN Failure**, on by default (`rehomeAfterCanFailure`). When
+  the CAN connection is lost during a move on pellet 2.4.0, the recovery homes the stage by
+  itself, so **the stage can move with nobody asking for it**. Off, it stays stopped until Refresh
+  Hardware. An operator's STOP, every other stop, and pellet 2.3.1 always stay stopped. See
+  `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
+
+### Changed
+
+- **A tone is never played twice.** When a tone's acknowledgement was lost it was sent again. The
+  loss is now logged and recorded (`can_events`, stage `ack_lost`, kind `PLAY_TONE`) and the
+  command goes on, as for a STIM pulse. If the command itself was lost, no tone is heard.
+
 ### Fixed
 
 - **The laser's shutter closes when the NI input stream ends under a pulse.** A
@@ -31,13 +45,14 @@ All notable changes to reachAQ are recorded here. The format follows
 - **A pellet STOP holds through a CAN recovery and a connect.** On pellet 2.4.0 an automatic
   recovery homed a stopped stage and cleared the stop, and on every firmware a STOP pressed
   during a connect was undone by it. Only a home or reconnect the operator starts after the stop
-  now clears it. A recovery with the stage stopped, which includes a connection lost during a
-  move, sends no home: check the stage, then Refresh Hardware. See
+  now clears it. A recovery with the stage stopped sends no home (one exception, above): check
+  the stage, then Refresh Hardware. A STOP pressed while the board is disconnected is recorded
+  too, and written once it is back. See
   `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
 - **No motion frame follows a STOP.** A sequence's next step could go out just after the STOP,
   which pellet 2.4.0 then ran, and the host forgot it.
-- **A lost acknowledgement no longer reorders a pellet sequence.** When the ack of a servo, delay
-  or tone step was lost, the remaining steps ran before it was sent again, and the command was
+- **A lost acknowledgement no longer reorders a pellet sequence.** When the ack of a servo or
+  delay step was lost, the remaining steps ran before it was sent again, and the command was
   reported as done.
 - **Pre-reveal intervals, delays and tones longer than 3 s work.** The host took their ack for
   lost while they ran: the pellet was revealed early, then the CAN connection failed. The limits

@@ -70,6 +70,11 @@ OPERATOR_STOP_REASON = "operator STOP"
 _TEARDOWN_STOP_REASON = "the CAN connection was closed during a move"
 _TEARDOWN_STOP_REASONS = frozenset({_TEARDOWN_STOP_REASON, DISCONNECT_STOP_REASON})
 
+# The CAN reader's failures that mean the connection itself is gone (socketcan_jerrycan). Not
+# lost or garbled frames on a working bus, an unclassified error, a fault in the reader, a
+# stalled thread or a failed write: after those a stop holds.
+_CONNECTION_LOST_CATEGORIES = frozenset({"network_down", "device_removed", "bus_off", "can_operation_error"})
+
 #: HardwareModel._last_stop and _cleared_stop before any stop.
 _NO_STOP = object()
 
@@ -188,6 +193,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     _last_stop_reason: str = ""
     _estop_record_stop: object = _NO_STOP
     _estop_home_stop: object = _NO_STOP
+    _connection_lost_record: Optional[dict] = None
+    _recovery_home_started = False
+    _rehome_after_can_failure = True
     _axes_needing_home: Tuple[str, ...] = ()
     _board_axes_needing_home: Tuple[str, ...] = ()
     _board_capabilities = 0
@@ -277,6 +285,11 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._estop_record_stop: object = _NO_STOP  # the stop _estop_record describes
         self._estop_home_stop: object = _NO_STOP  # the stop _estop_home_token's home clears
         self._connect_stop_seen: object = _NO_STOP  # under _can_lifecycle_lock
+        # The _estop_record whose only cause is a connection lost during a move: the one stop an
+        # automatic recovery may home after (_recovery_may_home), once per recovery.
+        self._connection_lost_record: Optional[dict] = None
+        self._recovery_home_started = False
+        self._rehome_after_can_failure = True  # HardwareConfiguration.rehome_after_can_failure
         self._operator_start = threading.local()
 
         message_handler.property_changed += self._message_handler_property_changed
@@ -480,6 +493,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         can_dev = self._can_device
         if can_dev is None:
             logger.error("Pellet ESTOP not sent, the pellet board is not connected: %s", reason)
+            if self.requires_connection:
+                # Recorded all the same: the record must not go on naming an earlier failure.
+                self._on_device_estop(str(reason), tuple(_AXIS_NAMES), False)
             return False
         try:
             return bool(can_dev.estop(str(reason)))
@@ -599,6 +615,11 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
             else:
                 record = {**event, "later_failures": [], "event": event}
             self._note_stop(reason)
+            # Nothing but a lost connection stopped the stage: no stop before it, and none but its own.
+            lost = (str(reason) in _TEARDOWN_STOP_REASONS and self._connection_lost
+                    and not self._recovery_home_started
+                    and (prev is None or prev is self._connection_lost_record))
+            self._connection_lost_record = record if lost else None
             self._estop_record = record
             self._estop_record_stop = self._last_stop
             self._estop_home_token = None
@@ -608,6 +629,27 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._add_axes_needing_home(axes)
         self.property_changed(self.PELLET_ESTOP_PROPERTY, record, prev)
         self._emit_device_event("state", "estop", data=dict(event))
+
+    @property
+    def _connection_lost(self) -> bool:
+        """The failure being recovered from is the loss of the CAN connection itself."""
+        failure = self._can_recovery_failure
+        return (failure is not None and failure.kind is CanFailureKind.TRANSPORT
+                and failure.category in _CONNECTION_LOST_CATEGORIES)
+
+    def _recovery_may_home(self) -> bool:
+        """The stage is stopped, and an automatic recovery may home it all the same.
+
+        Only when a connection lost during a move is the one thing that stopped it, the stop
+        has reached the board, and the setting is on. Only on pellet 2.4.0 (bit 9): an older
+        board has no motion timeout, so a home that loses the connection again would run on.
+        Any other stop has its own marker (_last_stop), set before it is written, or a record
+        of its own."""
+        with self._lock:
+            record = self._estop_record
+            return (self._rehome_after_can_failure and self.pellet_motion_safety
+                    and record is not None and record is self._connection_lost_record
+                    and bool(record["event"]["sent"]) and self._last_stop is self._cleared_stop)
 
     def _clear_estop(self, why: str, stop: Optional[object] = None) -> bool:
         """The stage was homed: clear `stop` (the latest when not given) and the axes needing a home.
@@ -1139,6 +1181,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         self._set_boolean_config(self.NIDAQ_ENABLED, "_nidaq_enabled", config.nidaq_enabled)
         self.set_device_ack_timeout(config.min_ack_timeout)
         self.set_board_status_timeout(config.board_status_timeout)
+        self._rehome_after_can_failure = bool(config.rehome_after_can_failure)
 
     def _set_boolean_config(self, property_name: str, attr_name: str, value: bool) -> None:
         prev = getattr(self, attr_name)
@@ -1334,6 +1377,9 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 f"(detected={self._pellet_version or 'unknown'})"
             )
         self._request_boot_chain(can_device)
+        if _recovery:
+            # A stop the dead bus did not take goes out first: the stage may still be moving.
+            self._write_unsent_stop(can_device)
 
         # load and set motors and move configs
         # 1)
@@ -1492,18 +1538,25 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         (start-up, Refresh Hardware, a calibration capture) always releases it, and clears the
         stops made before it began (`stop_seen`). An automatic recovery sends no home at all
         while the stage is stopped, whatever the firmware: 2.4.0's STOP does not latch on the
-        board, so nothing else would refuse it. A stop made at any point since ends this home
-        and is not cleared. Raises PelletStageStoppedError; the stop stays active.
+        board, so nothing else would refuse it. The one exception is _recovery_may_home. A stop
+        made at any point since ends this home and is not cleared. Raises
+        PelletStageStoppedError; the stop stays active.
         """
         # Read before the check, so the release below cannot reach a stop made after it.
         generation = getattr(can_device, "stop_generation", None)
-        if self._last_stop is not stop_seen or (recovery and self._stop_outstanding):
-            record = self._estop_record
-            event = None if record is None else record.get("event", record)
-            if event is None or not event.get("sent", True):
-                # No board took it: none was connected, or the bus was dead. This one can.
-                can_device.estop(self._stop_reason())
+        after_failure = recovery and self._stop_outstanding
+        if self._last_stop is not stop_seen or (after_failure and not self._recovery_may_home()):
+            self._write_unsent_stop(can_device)
             raise PelletStageStoppedError(self._stop_reason())
+        if after_failure:
+            reason = self._stop_reason()
+            why = "homed by the automatic CAN recovery"
+            logger.warning("CAN recovery: homing the pellet stage by itself after it was stopped (%s). "
+                           "To keep it stopped instead, turn off File ▸ Hardware ▸ Re-home After CAN "
+                           "Failure", reason)
+            self._emit_device_event("state", "automatic_rehome", data={"reason": reason})
+        if recovery:
+            self._recovery_home_started = True  # a stop from here on is not the lost connection's
         release = getattr(can_device, "release_estop", None)
         if release is not None:
             release(generation)
@@ -1512,9 +1565,19 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         if not self._clear_estop(why, stop_seen):
             raise PelletStageStoppedError(self._stop_reason())
 
+    def _write_unsent_stop(self, can_device) -> None:
+        """Write the outstanding stop if no board took it: none was connected, or the bus was dead."""
+        if not self._stop_outstanding:
+            return
+        record = self._estop_record
+        if record is None or not record.get("event", record).get("sent", True):
+            can_device.estop(self._stop_reason())
+
     def _stop_reason(self) -> str:
         record = self._estop_record
-        return self._last_stop_reason if record is None else str(record["reason"])
+        if record is None or self._estop_record_stop is not self._last_stop:
+            return self._last_stop_reason  # no record, or not yet one of the latest stop
+        return str(record["reason"])
 
     @staticmethod
     def _home_and_detach_pellet(send_acknowledged_command) -> None:
@@ -1983,6 +2046,7 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 return
             if recoverable:
                 self._can_recovery_failure = failure
+                self._recovery_home_started = False
 
         with self._lock:
             pending = tuple(self._pending_tokens.items())

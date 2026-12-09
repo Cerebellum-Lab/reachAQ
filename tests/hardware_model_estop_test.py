@@ -127,8 +127,18 @@ def test_a_stop_without_a_board_is_logged_and_not_sent(hardware_model, caplog):
     with caplog.at_level(logging.ERROR):
         assert hardware_model.estop("test") is False
 
-    assert not hardware_model.estop_active
     assert any("ESTOP not sent" in r.getMessage() for r in caplog.records)
+    # Recorded as not sent: a recovery under way writes it, and the alert names it.
+    assert hardware_model.pellet_estop["reason"] == "test"
+    assert hardware_model.pellet_estop["sent"] is False
+
+
+def test_a_stop_on_a_rig_without_a_pellet_board_raises_no_alert(hardware_model):
+    hardware_model._pellet_controller_enabled = False
+
+    assert hardware_model.estop("test") is False
+
+    assert not hardware_model.estop_active
 
 
 # -- refused until homed --------------------------------------------------------

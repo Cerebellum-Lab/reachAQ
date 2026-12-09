@@ -70,7 +70,9 @@ The multi-selection submenu stays open while checkable entries are changed and
 closes when the operator clicks outside it. Each choice is saved to the system
 YAML immediately; enabling one or more runtime hardware domains schedules one
 hardware refresh after the submenu closes. **RFID Serial Device…** changes the
-stable reader path from the same menu. These controls are unavailable after
+stable reader path from the same menu. **Re-home After CAN Failure** is described
+under [Pellet stage stop](#pellet-stage-stop-estop); changing it starts no hardware
+refresh. These controls are unavailable after
 acquisition leaves Idle.
 
 Settings are saved to the file reachAQ loaded: the one named with `-c`, or the
@@ -296,10 +298,14 @@ frame with no acknowledgement. ReachAQ sends it (since v3.2.3):
   `SEND_TO_FIXED_XYZ`, standalone or a step of a sequence. "In time" is the
   move's own deadline (below), not the fixed 3 s. That frame is **not re-sent**
   any more (a re-sent move is what the running axis answers with `-EBUSY`). A
-  sequence's servo, delay and tone frames and a lost SET are still re-sent, and
-  a lost stimulus-pulse acknowledgement is still skipped. A re-sent step goes out
-  before the steps after it, which wait for its acknowledgement; after the third
-  miss the sequence ends and a CAN recovery starts;
+  sequence's servo and delay frames and a lost SET are still re-sent. A re-sent
+  step goes out before the steps after it, which wait for its acknowledgement;
+  after the third miss the sequence ends and a CAN recovery starts. A stimulus
+  pulse or a tone is **never sent twice**: the lost acknowledgement is logged
+  (`ack lost for ...; not re-sending`), recorded in the session's `can_events` table
+  as stage `ack_lost` (kind `PLAY_TONE` for a tone; the token is the command's), and
+  the command goes on. If the command itself was lost, the animal got no pulse or
+  heard no tone;
 - when the board answers `-EBUSY` to a move, a home, a sequence or
   `SEND_TO_FIXED_XYZ`. A busy SET (which moves nothing) is logged and sent again
   every 0.25 s, up to 12 times, before it is refused;
@@ -410,14 +416,43 @@ latch, homes, and on its acknowledgement clears the stop (logged). After the
 operator's STOP it is skipped. The pellet machine's re-homes never release a stop
 this app made: they are refused until an operator Home or a reconnect.
 
-**Only a home or reconnect the operator starts after a stop clears it**, on every
-firmware:
+**The stage can move by itself after a lost connection.** When the CAN connection is
+lost during a move on pellet 2.4.0, reachAQ stops the stage, reconnects and then
+homes it, with nobody asking for it. The log warns `CAN recovery: homing the pellet
+stage by itself after it was stopped (...)` before the home. A stop the dead bus did
+not take is written first on the new connection. Keep clear of the stage until it is
+homed, or cut its power.
+
+To keep the stage stopped until Refresh Hardware instead, turn off **File → Hardware →
+Re-home After CAN Failure** while idle, or set `rehomeAfterCanFailure: false` under
+`hardware:` in `system_configuration.yaml`. A missing key means on, and it is written
+only when off: a release before this setting does not load a file that contains it, so
+turn the setting on again before going back to one.
+
+This applies only when the loss of the connection is the one thing that stopped the
+stage: the CAN interface went down, the adapter was removed, the controller went
+bus-off, or the socket failed. The stage stays stopped, whatever the setting, after:
+
+- the operator's STOP, before, during or after the failure, also while the recovery
+  connects or homes;
+- a move whose acknowledgement did not arrive in time. A cable pulled between the
+  adapter and the board normally shows up as this, not as a lost connection;
+- a board fault or refusal, a failed write or other failure of the command loop, a
+  stalled CAN thread, and lost or garbled frames;
+- a connection lost again during the automatic home: it is tried once per recovery;
+- any stop on pellet 2.3.1, which has no motion timeout to end a home that loses the
+  connection again.
+
+A recovery from a connection lost while nothing was moving homes the stage as before;
+the setting does not change that.
+
+**Apart from that, only a home or reconnect the operator starts after a stop clears
+it**, on every firmware:
 
 - **An automatic CAN recovery while the stage is stopped sends no home.** It ends
   with `CAN recovery stopped: the pellet stage is stopped (<reason>) and was not
   homed. Check nothing blocks the axes, then Refresh Hardware to reconnect and home
-  it`, and the connection is closed. This includes a connection lost during a move,
-  which stops the stage as it is closed. If the stop could not be written to the
+  it`, and the connection is closed. If the stop could not be written to the
   failed bus, the recovery writes it once the bus is back.
 - **A STOP pressed during a connect** ends it with the same message. Nothing moves
   after the STOP, and the connect does not clear it.
