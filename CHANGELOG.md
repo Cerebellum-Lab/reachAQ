@@ -6,6 +6,78 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.3.2] - 2026-12-08
+
+### Added
+
+- **File → Hardware → Re-home After CAN Failure**, on by default (`rehomeAfterCanFailure`). When
+  the CAN connection is lost during a move on pellet 2.4.0, the recovery homes the stage by
+  itself, so **the stage can move with nobody asking for it**. Off, it stays stopped until Refresh
+  Hardware. An operator's STOP, every other stop, and pellet 2.3.1 always stay stopped. See
+  `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
+
+### Changed
+
+- **A tone is never played twice.** When a tone's acknowledgement was lost it was sent again. The
+  loss is now logged and recorded (`can_events`, stage `ack_lost`, kind `PLAY_TONE`) and the
+  command goes on, as for a STIM pulse. If the command itself was lost, no tone is heard.
+
+### Fixed
+
+- **The laser's shutter closes when the NI input stream ends under a pulse.** A
+  board-triggered pulse (Board STIM) runs on that stream's sample clock. If the stream
+  failed while the laser was on, nothing ended the pulse, and the shutter could stay open
+  for the 120 s arm window and more. The laser process now watches the stream itself: the
+  shutter closes about 10 ms after a stream that died or was stopped, and within about
+  0.5 s of one that stalls without an error. Recording goes on without the laser. The
+  current trial is recorded as a hardware error, later board-triggered trials are held
+  until the stream runs again, and the Laser status says why. Once triggered, an output
+  must also end within its waveform plus 0.25 s. See
+  `docs/acquisition/laser-process-safety.md`; the rig still needs
+  `docs/rigs/christielab10-laser-stream-loss-bench.md`.
+- **Test stim no longer reports a failed pulse as completed.**
+- **The laser calibration ramp turns the laser off as soon as its output ends.** A ramp with
+  an even number of samples ended on its last level, and the shutter stayed open and the
+  command up until the input had been read: over 5 s if the input stalled. Every ramp now
+  ends on the laser's minimum, and the shutter closes and the command resets before the
+  input is waited for. The calibration points are computed from the same samples as before.
+- **One failed laser command reset no longer blocks every later one.** A task whose channel
+  could not be added stayed open and kept its name, so NI-DAQmx refused each later reset,
+  the one at close included. Such a task is now closed.
+- **A pellet STOP holds through a CAN recovery and a connect.** On pellet 2.4.0 an automatic
+  recovery homed a stopped stage and cleared the stop, and on every firmware a STOP pressed
+  during a connect was undone by it. Only a home or reconnect the operator starts after the stop
+  now clears it. A recovery with the stage stopped sends no home (one exception, above): check
+  the stage, then Refresh Hardware. See
+  `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
+- **STOP can be pressed while the pellet board is disconnected or reconnecting.** The button was
+  greyed out then, and the dialog a lost connection opens blocked it. Nothing can be sent with no
+  board, but the stop is recorded, written once a recovery is back, and holds until Refresh
+  Hardware; a new alert says so, and `reachaq-ctl stage stop` too. Alert dialogs no longer block
+  the main window.
+- **No motion frame follows a STOP.** A sequence's next step could go out just after the STOP,
+  which pellet 2.4.0 then ran, and the host forgot it.
+- **A lost acknowledgement no longer reorders a pellet sequence.** When the ack of a servo or
+  delay step was lost, the remaining steps ran before it was sent again, and the command was
+  reported as done.
+- **Pre-reveal intervals, delays and tones longer than 3 s work.** The host took their ack for
+  lost while they ran: the pellet was revealed early, then the CAN connection failed. The limits
+  on a pending command and on a protocol's tone now allow for their length too.
+- **One failed CAN write no longer ends the command loop** when it was a sequence's first frame.
+- **A move the board refused no longer shortens the next one's deadline**, which could stop a
+  good move.
+- **The pellet is no longer taken for the Triangle when its 3-gon fit collapses.** On a round
+  blob OpenCV's polygon fit could shrink to a few percent of the blob's area, which passed the
+  pellet as the Triangle in camera2 on christielab10 and gave a wrong 3-view fix at 2.9 px
+  (12-03 pellet grid, position 08). Such a fit is now replaced by the smallest enclosing
+  triangle's.
+- **An oblique view no longer pulls the Triangle's point.** At some spoon angles christielab10's
+  camera2 sees the Triangle obliquely yet still as a triangle, and it joined 3-view fixes at
+  1.42-1.93 px that moved the point 0.32-0.47 mm (12-03 pellet grid, 21 of 135 frame sets). A
+  Triangle over three or more cameras must now reproject within 1.3 px (face-on fixes measure
+  0.81-1.13 px); above that the two cameras that agree best give the point and the third
+  confirms it.
+
 ## [4.3.1] - 2026-12-04
 
 ### Fixed

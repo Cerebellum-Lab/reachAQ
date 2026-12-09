@@ -133,6 +133,17 @@ def test_rfid_hardware_settings_round_trip_in_system_yaml():
     assert loaded.hardware.rfid_device == "/dev/serial/by-id/test-rfid"
 
 
+def test_rehome_after_can_failure_defaults_to_on_and_round_trips_off():
+    text = SystemConfiguration(hardware=HardwareConfiguration()).dump_yaml()
+    # Written only when off: a file left at the default still loads in the previous release.
+    assert "rehomeAfterCanFailure" not in text
+    assert SystemConfiguration.load_yaml(io.StringIO(text)).hardware.rehome_after_can_failure is True
+
+    text = SystemConfiguration(hardware=HardwareConfiguration(rehome_after_can_failure=False)).dump_yaml()
+    assert "rehomeAfterCanFailure: false" in text
+    assert SystemConfiguration.load_yaml(io.StringIO(text)).hardware.rehome_after_can_failure is False
+
+
 def test_laser_board_trigger_wiring_round_trips_in_system_yaml():
     configuration = SystemConfiguration(
         laser=LaserSystemConfiguration.from_channels((

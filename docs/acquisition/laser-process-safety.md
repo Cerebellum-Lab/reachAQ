@@ -41,6 +41,55 @@ unknown.
 The shutter is written False. That assumes the shutter opens on a high line,
 which has not been verified on the rig yet (DO polarity is still open in todo).
 
+## When the NI input stream ends under a pulse
+
+A board-triggered pulse (Board STIM: protocol trials, Test stim, and Run Pulse
+with an external trigger) runs on the NI input stream's sample clock. If the stream
+ends, that clock stops and the output stays where it was. Nobody has tested whether
+the PXI-6713 holds its last sample then, so nothing here depends on it.
+
+The laser process ends such a pulse by itself. It does not wait for reachAQ or its
+window: the stream's worker stamps a few numbers in shared memory after every read,
+and the laser process looks at them every 10 ms while a pulse is armed or running
+(`reachaq.device.nidaq_stream_clock`). In this order, the shutter is closed, the
+output is aborted, and the command is written to its minimum. The shutter and the
+command are written on demand, so neither needs the stopped clock.
+
+| What happens to the stream | How it is noticed | Shutter closed after it (fake NI) |
+| --- | --- | --- |
+| its worker crashes or is killed | reachAQ finds the process gone (checked every 10 ms), or the stamps stop | 9 ms; 0.5 s if reachAQ is too busy to look |
+| a read fails | the worker marks it, before it logs or closes anything | within 10 ms of the error |
+| it is stopped or restarted | marked before the worker is asked to stop | 9 ms |
+| its worker stalls, or its clock is lost, with no error | no stamp for 0.5 s (or five reads, if those are longer) | 0.49-0.51 s |
+
+**The worst case is about 0.5 s from the failure to the shutter's write.** The real
+driver's write comes on top, about a millisecond. The command's reset follows the
+abort: 24-40 ms on christielab10 for an ordinary cancel.
+
+A second limit does not depend on the stream. Once the output has started, it must end within
+its waveform plus 0.25 s; waiting for the trigger may still take the whole arm
+window (120 s for a trial). The trigger is seen in the count of samples the output
+has generated. If the card cannot give that count, or it is not 0 while armed, the
+log warns `cannot see its trigger` and only the arm window bounds that pulse. This
+has not been tried on the 6713 yet.
+
+What the operator sees:
+
+- The current trial, if its laser was armed or running, is recorded as a hardware
+  error with the reason. A trial not yet sent is not sent. A trial whose pulse had
+  already completed is left as it is.
+- Recording goes on, cameras included. Later trials that need a board-triggered
+  pulse are held before the stage moves or a tone plays. Automation is told once and
+  goes on when the stream runs again. Trials without one go on.
+- The Laser status stays ready and reads *"board-triggered pulses are off: ..."*
+  with the reason. Run Pulse with its internal start and Direct NI pulses have a
+  clock of their own and still work.
+- To get the stream back, stop the recording and press **Refresh Hardware**. The log
+  says when board-triggered pulses are available again.
+
+The bench check for the rig is in
+[christielab10-laser-stream-loss-bench.md](../rigs/christielab10-laser-stream-loss-bench.md).
+
 ## When the laser process itself dies or freezes
 
 reachAQ watches the laser process the same way: its pipe and its own heartbeat.
@@ -133,6 +182,10 @@ explicitly.
   SIGKILLed (reset from a new process), the laser process stopped (killed and
   reset), a clean close, and the simulated laser (0 V published on the
   simulation bus for the cut-short pulse).
+- `tests/device/nidaq_laser_stream_loss_test.py` and
+  `tests/laser_stream_loss_process_test.py`: the stream ending or stalling under a
+  pulse, the second over real processes; `tests/laser_stream_loss_app_test.py`: the
+  trial, the later trials and the status.
 - `tests/laser_process_model_test.py`: LaserModel's Run Pulse arm, fire and
   finish, a waited train, and a fault reaching `LaserModel.CONTROLLER_FAULT`.
 - The rest of the suite opens the NI controller in-process

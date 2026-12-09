@@ -53,6 +53,16 @@ CONFIRM_RADIUS_PX = 6.0
 #: solidity 0.52, and pellets aspect 1.0-1.5, solidity 0.8-0.97 (2026-12-03).
 MIN_OBLIQUE_ASPECT = 1.8
 MAX_OBLIQUE_SOLIDITY = 0.7
+#: A CONFIRM_BY_3D marker's fix over three or more views must agree to within this (px). Above it
+#: (up to the association limit) the same blobs are kept, the views that agree best give the point
+#: and the left-out view confirms it (_split_off_worst_view). A view that sees the Triangle
+#: obliquely can still pass the shape test and then pulls the point. Measured on christielab10,
+#: calibration 64ad82d7, live 256 px: face-on 3-view Triangles of the 2026-12-02 grid reprojected
+#: at 0.81-1.13 px (135 frame sets, the Diamond's own level: 0.45-1.05 px over both grids);
+#: oblique ones of the 2026-12-03 pellet grid at 1.42-1.93 px (21 frame sets, positions 01, 02, 10,
+#: 11, 14, 24, 26). A worse calibration that lifts real fixes over the limit costs the third view
+#: in the point, not the marker.
+MAX_CONFIRMABLE_RESIDUAL_PX = 1.3
 
 
 @dataclass(frozen=True)
@@ -175,13 +185,57 @@ def locate_markers(frames: Mapping[str, np.ndarray], cameras: Sequence[LiveCamer
                     normalised[id(blob)] = _normalised((blob.x, blob.y), by_name[name])
         required = len(by_name) if min_views is None else min_views
         area_range = MARKER_AREA_MM2.get(marker, (0.0, float("inf")))
-        fix = _best_fix(candidates, by_name, max_residual_px, used, normalised, required, area_range)
-        if fix is None and marker in CONFIRM_BY_3D and required > 2:
+        confirmable = marker in CONFIRM_BY_3D and required > 2
+        if confirmable and MAX_CONFIRMABLE_RESIDUAL_PX < max_residual_px:
+            fix = _best_fix(candidates, by_name, MAX_CONFIRMABLE_RESIDUAL_PX, used, normalised, required,
+                            area_range)
+            if fix is None:
+                fix = _split_off_worst_view(candidates, by_name, max_residual_px, used, normalised, required,
+                                            area_range)
+        else:
+            fix = _best_fix(candidates, by_name, max_residual_px, used, normalised, required, area_range)
+        if fix is None and confirmable:
             fix = _confirm_by_3d(candidates, blobs, by_name, max_residual_px, used, normalised, required,
                                  area_range)
         if fix is not None:
             fixes[marker] = fix
     return fixes
+
+
+def _split_off_worst_view(candidates: Mapping[str, Sequence[MarkerBlob]], cameras: Mapping[str, LiveCamera],
+                          max_residual_px: float, used: Dict[str, set], normalised: Dict[int, np.ndarray],
+                          required: int, area_range: Tuple[float, float]) -> Optional[MarkerFix]:
+    """A CONFIRM_BY_3D marker whose views agree within `max_residual_px` but not within
+    MAX_CONFIRMABLE_RESIDUAL_PX: the same blobs, with the point from the views that agree best.
+
+    The combination _best_fix would take at `max_residual_px` is kept, blob for blob. Each view
+    is left out in turn; the rest give a point (pair limit for two views, and the marker's size),
+    and the set that agrees best is the fix, the left-out view confirming it. Searching afresh
+    instead lets brightness pick another view's blob: on christielab10 (2026-12-03, grid position
+    01) that put the oblique camera2 into the point, 0.9 mm from the left/right face-on pair."""
+    trial = {name: set(ids) for name, ids in used.items()}
+    wide = _best_fix(candidates, cameras, max_residual_px, trial, normalised, required, area_range)
+    if wide is None:
+        return None
+    taken = {name: next(blob for blob in candidates[name] if (blob.x, blob.y) == pixel)
+             for name, pixel in zip(wide.views, wide.pixels)}
+    best = None
+    for left_out in wide.views:
+        subset = tuple(name for name in wide.views if name != left_out)
+        views = [cameras[name] for name in subset]
+        pixels = tuple((taken[name].x, taken[name].y) for name in subset)
+        point, residual = _solve([normalised[id(taken[name])] for name in subset], pixels, views)
+        limit = min(max_residual_px, MAX_CONFIRMABLE_RESIDUAL_PX if len(subset) > 2 else MAX_PAIR_RESIDUAL_PX)
+        area = physical_area_mm2(point, [taken[name] for name in subset], views)
+        if residual > limit or not area_range[0] <= area <= area_range[1]:
+            continue
+        if best is None or residual < best.residual_px:
+            best = MarkerFix(point, subset, pixels, residual, area, (left_out,))
+    if best is None:
+        return None
+    for name in wide.views:
+        used.setdefault(name, set()).add(id(taken[name]))
+    return best
 
 
 def _confirm_by_3d(candidates: Mapping[str, Sequence[MarkerBlob]], blobs: Mapping[str, Sequence[MarkerBlob]],

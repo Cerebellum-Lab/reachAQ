@@ -232,7 +232,7 @@ from reachaq.app.model.dcs_state import (
 )
 from reachaq.version import __version__ as app_version
 from reachaq.app.model.helpers import first_line, get_config_location
-from reachaq.app.model.hardware_model import HardwareModel
+from reachaq.app.model.hardware_model import HardwareModel, operator_action
 from reachaq.app.model.inference_model import InferenceModel
 from reachaq.app.model.laser_model import (
     PROTOCOL_LASER_ARM_WINDOW_S,
@@ -245,6 +245,7 @@ from reachaq.device import (
     LaserCalibrationRamp,
     LaserControllerStillClosing,
 )
+from reachaq.device.laser import LaserStreamClockLost
 from reachaq.app.model.hardware_scan import HardwareScanEntry, scan_can_adapters, scan_gpus
 from reachaq.app.model.hardware_tracking import HardwareEvent, HardwareEventLog, HardwareTracker
 from reachaq.app.model.nidaq_discovery import device_name_from_channel, discover_nidaq_devices
@@ -559,6 +560,14 @@ def _serialized_session_configuration(method):
             return method(self, *args, **kwargs)
 
     return wrapped
+
+
+#: How a connected laser's status begins while that stream does not run.
+_BOARD_LASER_OFF = "laser controller connected; board-triggered pulses are off"
+#: How a laser that needs the NI-DAQ input stream's clock gets it back.
+_BOARD_LASER_RECOVERY = (
+    "Recording goes on without it. Board-triggered laser pulses are available "
+    "again once the stream runs: stop the recording, then press Refresh Hardware.")
 
 
 def _preparation_was_cancelled(executor, token) -> bool:
@@ -1448,6 +1457,9 @@ class AppModel(ObservableObject):
         )
         self._protocol_action_lock = threading.RLock()
         self._protocol_action_thread = None
+        #: The (session generation, row) automation waits on for the NI-DAQ
+        #: stream to run again; see _compile_protocol_trial.
+        self._protocol_laser_hold = None
         self._protocol_positioning_active = False
         self._protocol_session_seed = 0
         self._automatic_protocol_shifts = {}
@@ -4875,6 +4887,7 @@ class AppModel(ObservableObject):
                 add_channel(physical_channel)
         return tuple(names)
 
+    @operator_action
     def refresh_hardware_bindings(self) -> str:
         if self._acquisition.started or self._status != AppModelStatus.IDLE:
             raise RuntimeError("Hardware refresh is only available while acquisition is idle")
@@ -7382,6 +7395,14 @@ class AppModel(ObservableObject):
             return False
         if automatic and row.pellet_behavior.value == "manual_trial":
             return False
+        if automatic and self._protocol_laser_hold == (token.generation, row):
+            # Already refused and told. Asked again here, and not waited for
+            # as an event: a stalled stream that goes on reports nothing.
+            if self._board_laser_refusal():
+                return False
+            logger.success(
+                "The NI-DAQ input stream runs again; trial %s goes on with its laser", trial_id)
+            self._protocol_laser_hold = None
         with self._protocol_action_lock:
             operation = self._trial_action_executor.operation
             if (
@@ -7588,7 +7609,17 @@ class AppModel(ObservableObject):
             laser_configuration=self._laser.configuration,
             dcs_to_motor=dcs_to_motor,
         )
-        return compiler.compile(row, context)
+        recipe = compiler.compile(row, context)
+        if recipe.laser_firing is not None and recipe.laser_firing.is_board_trigger:
+            refusal = self._board_laser_refusal()
+            if refusal:
+                # Before the stage moves or a tone plays: the arm, which comes
+                # after them, would be refused for the same reason.
+                self._protocol_laser_hold = (token.generation, row)
+                raise RuntimeError(
+                    f"trial {trial_id}'s laser runs on the NI-DAQ input stream's clock, "
+                    f"and {refusal}. {_BOARD_LASER_RECOVERY}")
+        return recipe
 
     def _automatic_shift_controller(self, row):
         base_policy = self._automatic_shift_policies.get(
@@ -7673,7 +7704,8 @@ class AppModel(ObservableObject):
         )
         if token is None:
             raise RuntimeError(f"Tone {profile.profile_id} was not queued at {phase}")
-        self._hardware.wait_pending_command_acked(token, timeout=5.0)
+        # The board acknowledges a tone when it ends.
+        self._hardware.wait_pending_command_acked(token, timeout=5.0 + profile.duration_ms / 1000.0)
 
     def _prepare_protocol_laser(self, profile, recipe):
         prepare = getattr(self._laser, "prepare_pulse_profile", None)
@@ -7690,8 +7722,70 @@ class AppModel(ObservableObject):
             )
         # Armed for the whole trial: it is made before the SEND, and a First
         # Reach can come long after the controller's own waveform + 5 s.
-        return prepare(
+        handle = prepare(
             profile, firing, recipe, armed_window_seconds=PROTOCOL_LASER_ARM_WINDOW_S)
+        add_terminal_callback = getattr(handle, "add_terminal_callback", None)
+        if add_terminal_callback is not None:
+            add_terminal_callback(self._on_protocol_laser_ended)
+        return handle
+
+    def _on_protocol_laser_ended(self, handle) -> None:
+        """End the trial whose laser lost the NI-DAQ stream's clock, as a hardware failure.
+
+        On the laser's thread, its shutter already closed
+        (NidaqLaserController._watch_stream_clock). At once, and not at the
+        cycle's end, which judges every other laser failure: a trial not yet
+        sent must not be sent without its laser. The session goes on (Ben,
+        2026-12-08).
+        """
+        error = getattr(handle, "error", None)
+        if not isinstance(error, LaserStreamClockLost):
+            return
+        operation_id = str(handle.context.get("trial_operation_id"))
+        try:
+            # Before the operation is failed: a cycle ending, or an attempt
+            # beginning, meanwhile on the behaviour thread finds it here, and
+            # ends the attempt the same way (_complete_pellet_trial_window).
+            self._protocol_laser_lost = (operation_id, f"laser stopped: {error}")
+            operation = self._trial_action_executor.fail(error, operation_id=operation_id)
+            if operation is None:
+                return
+            self._persist_protocol_operation()
+            self._finalize_attempt_without_its_laser(get_perf_now())
+            self._notify_trial_protocol_state()
+            self.on_error("Laser stopped", f"{error}. {_BOARD_LASER_RECOVERY}")
+            self._evaluate_automatic_stop_policy(
+                protocol_complete=self._protocol_runner.protocol_complete)
+        except Exception:
+            logger.exception("Could not end the trial whose laser lost the NI-DAQ stream's clock")
+
+    #: The trial operation whose laser lost the stream's clock, and why, as
+    #: (operation id, error); class-level so a bare instance has the default.
+    _protocol_laser_lost = (None, "")
+
+    def _finalize_attempt_without_its_laser(self, perf_c: float) -> bool:
+        """End the active attempt as a hardware error if its laser lost the stream's clock."""
+        lost_operation_id, error = self._protocol_laser_lost
+        if lost_operation_id is None:
+            return False
+        operation = self._trial_action_executor.operation
+        attempt = self._pellet_cycles.active_attempt
+        if (
+            operation is None
+            or attempt is None
+            or operation.state is not PreparedState.FAILED
+            or operation.recipe.operation_id != lost_operation_id
+            or not self._trial_action_executor.matches_send_context(attempt.operation_id)
+        ):
+            return False
+        self._pellet_cycles.finalize_active_hardware_error(perf_c, time.time(), error=error)
+        return True
+
+    def _board_laser_refusal(self) -> str:
+        """Why the NI-DAQ stream cannot clock a board-triggered laser pulse now, or ""."""
+        if self._laser.configuration.backend != "nidaq":
+            return ""
+        return self._nidaq_signal_monitor.stream_clock.refusal()
 
     def _pellet_roi_states(self):
         """Pellet ROI states of the enabled cameras that have one, in camera order."""
@@ -7814,6 +7908,9 @@ class AppModel(ObservableObject):
                 # Not ended: on the board route the output is still armed on
                 # its trigger terminal, and a later edge there would fire it.
                 self._cancel_protocol_laser(prepared)
+            elif getattr(prepared, "error", None) is not None:
+                # Ended, and not by running: it was told as completed.
+                raise prepared.error
         except Exception:
             # Never leave an armed analog output behind on a failed test.
             cancel = getattr(prepared, "cancel", None)
@@ -9941,6 +10038,7 @@ class AppModel(ObservableObject):
                 persisted_configuration=configuration,
                 timing_plan=timing_plan,
                 analog_terminal_config=self._laser_analog_terminal_config(),
+                stream_clock=self._nidaq_signal_monitor.stream_clock,
             )
             self._laser.start_direct_trigger_receiver(
                 self._stim_direct_trigger_queue,
@@ -9978,7 +10076,42 @@ class AppModel(ObservableObject):
                 "trains, Test stim, Run Pulse and the calibration ramp are refused")
             return ("laser controller connected; hardwareTimed is false, so pulses "
                     "and the calibration ramp are refused")
+        if (
+            self._laser_timing_plan is not None
+            and self._laser_timing_plan.is_valid
+            and any(channel.trigger_source for channel in configuration.channels)
+        ):
+            refusal = self._board_laser_refusal()
+            if refusal:
+                return f"{_BOARD_LASER_OFF}: {refusal}"
         return "laser controller connected"
+
+    def _refresh_laser_ready_reason(self) -> None:
+        """Say on a READY laser whether the NI-DAQ stream lets it fire board-triggered pulses.
+
+        It stays READY: Run Pulse and Direct NI pulses have a clock of their
+        own. Only a READY laser's reason is written, in one hold of the lock,
+        so that a failure set meanwhile stands.
+        """
+        current = self._acquisition.subsystems.get(SubsystemId.LASER)
+        if current is None or current.state is not SubsystemState.READY:
+            return
+        reason = self._laser_ready_reason()
+        with self._acquisition.lock:
+            current = self._acquisition.subsystems.get(SubsystemId.LASER)
+            if (current is None or current.state is not SubsystemState.READY
+                    or current.reason == reason):
+                return
+            previous = self._acquisition.subsystems.statuses
+            self._acquisition.subsystems.transition(
+                SubsystemId.LASER, SubsystemState.READY, reason=reason)
+            statuses = self._acquisition.subsystems.statuses
+        self.property_changed(self.Props.SUBSYSTEM_STATUSES, statuses, previous)
+        if reason.startswith(_BOARD_LASER_OFF):
+            self.on_error("Laser limited", f"{reason}. {_BOARD_LASER_RECOVERY}")
+        elif current.reason.startswith(_BOARD_LASER_OFF):
+            logger.success("Board-triggered laser pulses are available again: the "
+                           "NI-DAQ input stream runs")
 
     def _laser_analog_terminal_config(self):
         """The stream's analogTerminalConfig, which the laser's own inputs use.
@@ -10209,6 +10342,7 @@ class AppModel(ObservableObject):
                 level=logging.WARNING,
             )
 
+    @operator_action
     def retry_failed_subsystems(self) -> str:
         """Retry failed acquisition domains without disturbing healthy domains."""
         if not self._acquisition.started:
@@ -10403,6 +10537,7 @@ class AppModel(ObservableObject):
         )
         return all_ready and stim_ready
 
+    @operator_action
     def capture_start(
         self,
         *,
@@ -11504,8 +11639,9 @@ class AppModel(ObservableObject):
         nidaq_enabled: bool,
         rfid_reader_enabled: bool,
         rfid_device: str,
+        rehome_after_can_failure: Optional[bool] = None,
     ) -> str:
-        """Apply and persist rig-level hardware availability settings."""
+        """Apply and persist rig-level hardware settings (rehome_after_can_failure None: unchanged)."""
         if self._loaded_configuration is None:
             raise RuntimeError("Cannot update hardware settings before configuration is loaded")
         if self._acquisition.started or self._status != AppModelStatus.IDLE:
@@ -11516,12 +11652,15 @@ class AppModel(ObservableObject):
             raise ValueError("RFID serial device is required when the reader is enabled")
 
         hardware_configuration = self._loaded_configuration.hardware
+        if rehome_after_can_failure is None:
+            rehome_after_can_failure = hardware_configuration.rehome_after_can_failure
         previous_settings = {
             "can_enabled": hardware_configuration.can_enabled,
             "pellet_controller_enabled": hardware_configuration.pellet_controller_enabled,
             "nidaq_enabled": hardware_configuration.nidaq_enabled,
             "rfid_reader_enabled": hardware_configuration.rfid_reader_enabled,
             "rfid_device": hardware_configuration.rfid_device,
+            "rehome_after_can_failure": hardware_configuration.rehome_after_can_failure,
         }
         requested_settings = {
             "can_enabled": bool(can_enabled),
@@ -11529,6 +11668,7 @@ class AppModel(ObservableObject):
             "nidaq_enabled": bool(nidaq_enabled),
             "rfid_reader_enabled": bool(rfid_reader_enabled),
             "rfid_device": rfid_device,
+            "rehome_after_can_failure": bool(rehome_after_can_failure),
         }
         logger.info(
             "Hardware configuration update requested: previous=%s requested=%s",
@@ -11547,6 +11687,7 @@ class AppModel(ObservableObject):
         hardware_configuration.nidaq_enabled = bool(nidaq_enabled)
         hardware_configuration.rfid_reader_enabled = bool(rfid_reader_enabled)
         hardware_configuration.rfid_device = rfid_device
+        hardware_configuration.rehome_after_can_failure = bool(rehome_after_can_failure)
 
         self._hardware.load_config(hardware_configuration)
         self._nidaq_signal_monitor.set_hardware_enabled(
@@ -12102,6 +12243,8 @@ class AppModel(ObservableObject):
                 SubsystemId.NIDAQ_STREAM,
                 str(value),
             )
+        if name in (monitor.IS_RUNNING, monitor.ERROR_MESSAGE):
+            self._refresh_laser_ready_reason()
 
     def _on_laser_runtime_property_changed(self, name, value, _old_value):
         if name == self._laser.CONTROLLER_FAULT:
@@ -13461,6 +13604,7 @@ class AppModel(ObservableObject):
             rfid_device=loaded_hardware.rfid_device,
             min_ack_timeout=loaded_hardware.min_ack_timeout,
             board_status_timeout=loaded_hardware.board_status_timeout,
+            rehome_after_can_failure=loaded_hardware.rehome_after_can_failure,
         )
 
         cameras = []
@@ -14166,7 +14310,13 @@ class AppModel(ObservableObject):
         active = self._pellet_cycles.active_attempt
         if active is None:
             return
+        if self._finalize_attempt_without_its_laser(perf_c):
+            self._notify_trial_protocol_state()
+            return
         closed = self._pellet_cycles.finish_active(perf_c, time.time())
+        if closed is None:
+            # Ended meanwhile by a hardware failure, on its own thread.
+            return
         with self._intertrial_lock:
             window_start = self._trial_window_start
             self._trial_window_start = None

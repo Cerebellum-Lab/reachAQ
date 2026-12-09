@@ -41,7 +41,9 @@ class _Board:
     def send_message(self, kind, data=None, context=None):
         self.sent.append(kind)
 
-    def release_estop(self):
+    stop_generation = 0
+
+    def release_estop(self, generation=None):
         self.sent.append("release")
 
     def await_acknowledge(self, tokens, timeout):
@@ -130,7 +132,9 @@ class _ConnectDevice:
         self.device_interface = None
         self.estop_callback = kwargs.get("estop_callback")
 
-    def release_estop(self):
+    stop_generation = 0
+
+    def release_estop(self, generation=None):
         _ConnectConnection.sent.append("release")
 
 

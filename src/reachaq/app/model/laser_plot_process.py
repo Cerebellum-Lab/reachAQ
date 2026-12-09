@@ -12,6 +12,7 @@ import numpy as np
 from reachaq.core.multiproc import get_mp_ctx
 from reachaq.app.model.laser_model import LaserTraceBlock
 from reachaq.app.model.nidaq_sample_ring import SharedNidaqSampleRing
+from reachaq.app.model.plot_control_queue import new_control_queue, release_control_queue
 from reachaq.app.view.rolling_stream_buffer import RollingStreamBuffer
 
 
@@ -422,7 +423,7 @@ class LaserPlotProcess:
     def __init__(self, raw_ring: SharedNidaqSampleRing, *, mp_ctx=None):
         self._mp_ctx = get_mp_ctx() if mp_ctx is None else mp_ctx
         self.raw_ring = raw_ring
-        self._control_queue = self._mp_ctx.Queue()
+        self._control_queue = new_control_queue(self._mp_ctx)
         self._shared_x_values = self._mp_ctx.RawArray(
             "f", 2 * _CURVE_COUNT * _MAX_POINTS,
         )
@@ -496,7 +497,7 @@ class LaserPlotProcess:
         copy_name: Optional[str],
         trigger_name: Optional[str] = None,
     ) -> None:
-        self._control_queue.put((
+        self._send((
             _CONTROL_CONFIGURE,
             (
                 channel_id, window_seconds, pixel_width,
@@ -505,13 +506,13 @@ class LaserPlotProcess:
         ))
 
     def set_streaming(self, channel_id: int, is_streaming: bool) -> None:
-        self._control_queue.put((_CONTROL_STREAMING, (channel_id, is_streaming)))
+        self._send((_CONTROL_STREAMING, (channel_id, is_streaming)))
 
     def submit_trace(self, trace: LaserTraceBlock) -> None:
-        self._control_queue.put((_CONTROL_TRACE, trace))
+        self._send((_CONTROL_TRACE, trace))
 
     def clear(self, channel_id: int) -> None:
-        self._control_queue.put((_CONTROL_CLEAR, channel_id))
+        self._send((_CONTROL_CLEAR, channel_id))
 
     def copy_latest_into(
         self,
@@ -573,6 +574,11 @@ class LaserPlotProcess:
             source_latency_ms=latency_ms,
         )
 
+    def _send(self, message) -> None:
+        # A model callback already posted to the GUI thread can run after close().
+        if self._process is not None:
+            self._control_queue.put(message)
+
     def close(self) -> None:
         process = self._process
         if process is None:
@@ -583,3 +589,9 @@ class LaserPlotProcess:
         if process.is_alive():
             process.terminate()
             process.join(timeout=0.5)
+        # Release the descriptors too: the process sentinel pipes and the control
+        # queue's pipe stay open until closed, and a panel makes a new facade
+        # each time its sample ring is replaced.
+        if not process.is_alive():
+            process.close()
+        release_control_queue(self._control_queue)

@@ -1525,6 +1525,17 @@ class MainWindow(QMainWindow):
                 partial(self._set_hardware_enabled_from_menu, field_name)
             )
             self.hardware_enable_actions[field_name] = action
+        action = QAction("Re-home After CAN Failure", self)
+        action.setCheckable(True)
+        action.setEnabled(False)
+        action.setToolTip(
+            "When the CAN connection is lost during a pellet stage move, home the stage by itself "
+            "once it is back (pellet 2.4.0). Off: it stays stopped until Refresh Hardware"
+        )
+        action.toggled.connect(
+            partial(self._set_hardware_enabled_from_menu, "rehome_after_can_failure")
+        )
+        self.hardware_enable_actions["rehome_after_can_failure"] = action
 
         # Left/right capture binning, for testing higher-resolution recording.
         # Live inference, the display and calibration keep the base frame
@@ -1759,6 +1770,7 @@ class MainWindow(QMainWindow):
             "nidaq_enabled": hardware.nidaq_enabled,
             "rfid_reader_enabled": hardware.rfid_reader_enabled,
             "rfid_device": hardware.rfid_device,
+            "rehome_after_can_failure": hardware.rehome_after_can_failure,
         }
         values.update(overrides)
         return values
@@ -1798,7 +1810,9 @@ class MainWindow(QMainWindow):
             return
         self._apply_hardware_menu_values(
             values,
-            refresh_if_enabled=bool(enabled) and field_name != "rfid_reader_enabled",
+            # Neither needs a refresh, and a refresh homes the stage.
+            refresh_if_enabled=bool(enabled) and field_name not in {
+                "rfid_reader_enabled", "rehome_after_can_failure"},
         )
 
     def _edit_rfid_device_from_menu(self) -> None:

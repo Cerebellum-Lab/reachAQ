@@ -7,7 +7,10 @@ a timed analog output buffer of an odd number of samples, as the PXI-6713
 does at -200692, whether it is a list or a numpy array, and an analog output
 write laid out as nidaqmx 1.6.0 refuses one: -200524 for another number of
 channels, TypeError for an array that is not C-contiguous. It records the
-terminals routed, and each write's data as lists.
+terminals routed, and each write's data as lists. A task name still in use is
+refused (-200089). With FakeDaqmx.external_clock set, an analog output clocked
+from a terminal runs on that clock, which can stop, and holds the sample it
+had reached (FakeSampleClock).
 
 It is shared by the controller's own tests and by the application's close-path
 tests. Those load it by path, because tests/ and tests/device are
@@ -103,6 +106,53 @@ def _sample_count(data):
     return len(data)
 
 
+class FakeSampleClock:
+    """The input stream's sample clock, and the edge that triggers an output on it.
+
+    The output holds the sample it had reached when the clock stopped. That is
+    the worst case, not a measurement: nobody has tested what the PXI-6713
+    does when its external clock stops.
+    """
+
+    def __init__(self, rate_hz):
+        self.rate_hz = float(rate_hz)
+        self.triggered_at = None
+        self.stopped_at = None
+
+    def trigger(self):
+        self.triggered_at = time.monotonic()
+
+    def stop(self):
+        self.stopped_at = time.monotonic()
+
+    def restart(self):
+        self.triggered_at = self.stopped_at = None
+
+    def samples(self, total):
+        """How many of a `total`-sample output have been generated."""
+        if self.triggered_at is None:
+            return 0
+        until = time.monotonic() if self.stopped_at is None else self.stopped_at
+        return max(0, min(total, int((until - self.triggered_at) * self.rate_hz)))
+
+
+class _FakeOutStream:
+    """The one property of nidaqmx's Task.out_stream the controller reads."""
+
+    def __init__(self, task):
+        self._task = task
+
+    @property
+    def total_samp_per_chan_generated(self):
+        task = self._task
+        task.daq.position_reads += 1
+        if task.daq.external_clock is None or not task.daq.position_supported:
+            raise FakeDaqError(
+                -200452, "Specified property is not supported by the device or is "
+                f"not applicable to the task ({task.label})")
+        return task.generated()
+
+
 class FakeTask:
     def __init__(self, daq, name):
         self.daq = daq
@@ -142,6 +192,27 @@ class FakeTask:
         self.start_trigger = None
         self.triggers = SimpleNamespace(start_trigger=SimpleNamespace(
             cfg_dig_edge_start_trig=self._start_trigger))
+        self.out_stream = _FakeOutStream(self)
+
+    @property
+    def externally_clocked(self):
+        return (self.daq.external_clock is not None and self.ao_channels_added
+                and bool((self.timing_kwargs or {}).get("source")))
+
+    def generated(self):
+        """Samples an externally clocked output has generated; 0 before its start."""
+        if not (self.externally_clocked and self.started):
+            return 0
+        return self.daq.external_clock.samples(self.timing_kwargs["samps_per_chan"])
+
+    def _hold_level(self):
+        """Leave each output on the last sample generated, as the 6713 does."""
+        count = self.generated()
+        if count:
+            rows = self.writes[-1]
+            rows = rows if isinstance(rows[0], list) else [rows]
+            for channel, row in zip(self.channels, rows):
+                self.daq.levels[channel] = row[count - 1]
 
     @property
     def name(self):
@@ -152,11 +223,17 @@ class FakeTask:
             raise FakeDaqError(-200088, "Task specified is invalid or does not exist")
         return self.label
 
+    def _refuse_channel(self):
+        if self.daq.failing_adds and self.label.endswith(tuple(self.daq.failing_adds)):
+            raise FakeDaqError(-200220, f"Device identifier is invalid ({self.label})")
+
     def _add_ao(self, channel, **_kwargs):
+        self._refuse_channel()
         self.ao_channels_added = True
         self.channels.append(channel)
 
     def _add_ai(self, channel, **kwargs):
+        self._refuse_channel()
         self.ai_added.append((channel, kwargs))
         self.channels.append(channel)
 
@@ -167,6 +244,7 @@ class FakeTask:
             event=event, task=self.label, data=data))
 
     def _add_do(self, channel, **_kwargs):
+        self._refuse_channel()
         self.do_channels_added = True
         self.channels.append(channel)
 
@@ -215,6 +293,8 @@ class FakeTask:
             # refused one (-50103) writes nothing.
             self._reserve()
             self._release()
+            if len(self.channels) == 1:
+                self.daq.levels[self.channels[0]] = data
         recorded = data.tolist() if isinstance(data, numpy.ndarray) else data
         self.writes.append(recorded)
         self.write_types.append(data)
@@ -247,7 +327,15 @@ class FakeTask:
         self._waiter = threading.current_thread()
         self._wait_over.clear()
         try:
-            if self.daq.block_wait:
+            if self.externally_clocked:
+                total = self.timing_kwargs["samps_per_chan"]
+                deadline = time.monotonic() + timeout
+                while self.generated() < total and not self.aborted.is_set():
+                    if time.monotonic() >= deadline:
+                        raise FakeDaqError(
+                            -200560, "Wait Until Done did not indicate done")
+                    time.sleep(0.001)
+            elif self.daq.block_wait:
                 # Without hold_waits, the wait times out at `timeout`, as the
                 # hardware's does. With it, the wait holds past its timeout,
                 # until the test releases it: a hung driver's, or a stand-in
@@ -256,8 +344,8 @@ class FakeTask:
                 deadline = time.monotonic() + limit
                 while not self._unblocked():
                     if time.monotonic() > deadline:
-                        raise RuntimeError(
-                            "DAQmx -200560: Wait Until Done did not indicate done")
+                        raise FakeDaqError(
+                            -200560, "Wait Until Done did not indicate done")
                     time.sleep(0.005)
             if self.aborted.is_set():
                 raise FakeDaqError(
@@ -319,6 +407,7 @@ class FakeTask:
         self._note("abort")
         self._aborting_unstarted = not was_started
         try:
+            self._hold_level()
             self.aborted.set()
             if self.daq.abort_releases:
                 self.started = False
@@ -360,6 +449,7 @@ class FakeTask:
             self._wait_over.wait(self.daq.held_wait_limit)
         self._refuse_while_aborting("stop")
         self._note("stop")
+        self._hold_level()
         self.started = False
         self._release()
 
@@ -437,6 +527,16 @@ class FakeDaqmx:
         self.held_wait_limit = 20.0
         #: Set to let every blocked wait return.
         self.waits_released = threading.Event()
+        #: The clock an output's `source` names (FakeSampleClock); None keeps
+        #: the plain model, whose waits return at once or block (block_wait).
+        self.external_clock = None
+        #: Whether an output's total_samp_per_chan_generated can be read.
+        self.position_supported = True
+        self.position_reads = 0
+        #: The level each output and line was left on, by channel (level()).
+        self.levels = {}
+        #: Tasks, by name suffix, whose channel add fails.
+        self.failing_adds = set()
         self.tasks = []
         self.writes = []
         self.reserved = {}
@@ -473,7 +573,18 @@ class FakeDaqmx:
 
         self.system = SimpleNamespace(System=_System)
 
+    def level(self, channel):
+        """What `channel` is on now: a running output's sample, or the level left."""
+        for task in self.tasks:
+            if channel in task.channels and task.generated():
+                task._hold_level()
+        return self.levels.get(channel)
+
     def Task(self, name):  # noqa: N802 - nidaqmx's name
+        if any(task.label == name and not task.closed for task in self.tasks):
+            # As DAQmx refuses a second task of a name still in use.
+            raise FakeDaqError(
+                -200089, f"Task name conflicts with an existing task name ({name})")
         task = FakeTask(self, name)
         self.tasks.append(task)
         return task

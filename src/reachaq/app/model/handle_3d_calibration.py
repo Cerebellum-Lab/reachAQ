@@ -70,6 +70,7 @@ from reachaq.inference.multires_calibration.store import INDEX_FILE, Calibration
 
 from reachaq.app.model.app_model import AppModel
 from reachaq.app.model.calibration_geometry import camera_serial, live_inference_geometry
+from reachaq.app.model.hardware_model import operator_action
 from reachaq.app.model.video_capture_model import VideoCaptureModel
 
 logger = get_verbose_logger(__name__)
@@ -1098,6 +1099,7 @@ def capture_reference_entry(
     return calibration_id
 
 
+@operator_action
 def make_3d_calib(
     app_model: AppModel,
     cameras: Sequence[VideoCaptureModel],

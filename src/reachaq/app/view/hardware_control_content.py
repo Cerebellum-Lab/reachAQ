@@ -189,7 +189,10 @@ class HardwareControlContent(ContentWidget):
         # to the hardware model directly, never through the pellet machine.
         self._stop_button = QPushButton("STOP")
         self._stop_button.setObjectName("pelletStopButton")
-        self._stop_button.setToolTip("Stop every pellet axis now (ESTOP). Home before continuing.")
+        self._stop_button.setToolTip(
+            "Stop every pellet axis now (ESTOP). Home before continuing.\n"
+            "With the board disconnected nothing can be sent, but the app then does not home the "
+            "stage until Refresh Hardware.")
         self._stop_button.setStyleSheet("QPushButton { color: white; background-color: #b42318; font-weight: bold; }")
         self._stop_button.clicked.connect(self._on_stop_clicked)
         button_layout.addWidget(self._stop_button)
@@ -268,7 +271,7 @@ class HardwareControlContent(ContentWidget):
         self.setLayout(layout)
         # self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
 
-        self.setEnabled(False)
+        self._refresh_enabled_state()
 
         self.command_changed.connect(lambda x: self._command_label.setText(x))
 
@@ -370,10 +373,13 @@ class HardwareControlContent(ContentWidget):
             and self._hardware_model.pellet_ready
             and self._hardware_model.pellet_commands_allowed
         )
-        # The panel stays enabled while the board is connected, so STOP does too: with
-        # a command running, and with a firmware the commands refuse.
-        self.setEnabled(connected)
-        self._stop_button.setEnabled(connected)
+        # STOP stays enabled whenever the pellet board is in use: with a command running, with a
+        # firmware the commands refuse, and with no connection, also while the app reconnects,
+        # when the stage may be about to home by itself. The panel is its parent, so it stays
+        # enabled too; every other control is a command widget, set below.
+        stop_enabled = connected or self._hardware_model.requires_connection
+        self.setEnabled(stop_enabled)
+        self._stop_button.setEnabled(stop_enabled)
         self.set_commands_enabled(
             commands_enabled and not self._hardware_model.pending_tokens
         )
@@ -399,6 +405,8 @@ class HardwareControlContent(ContentWidget):
         elif property_name in {
             HardwareModel.FIRMWARE_COMPATIBILITY_PROPERTY,
             HardwareModel.PELLET_READY_PROPERTY,
+            HardwareModel.CAN_ENABLED,
+            HardwareModel.PELLET_CONTROLLER_ENABLED,
         }:
             self._refresh_enabled_state()
 

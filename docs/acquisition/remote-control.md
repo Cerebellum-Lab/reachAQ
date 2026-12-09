@@ -60,7 +60,10 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
   - The app checks the confirmations itself. A client that writes to the socket directly
     cannot skip them.
 - **`stage stop` needs no confirmation.** It is the operator STOP (ESTOP), and only an
-  operator Home releases it: Hardware Control ▸ Home, or `stage home`.
+  operator Home releases it: Hardware Control ▸ Home, or `stage home`. With the pellet board
+  disconnected it fails (exit 1, `"sent": false`), because a stage that was moving may still be,
+  but `"recorded": true` says that the stop holds: the app does not home the stage until
+  Refresh Hardware.
 - **The app's own guards apply unchanged.** These include ESTOP, travel limits, axes needing
   a home, the presentation block, and a Ready session. Calibration and Record also refuse
   while another calibration or a session is running.
@@ -169,7 +172,9 @@ frames (`src/reachaq/inference/marker_locator.py`, `marker_triangulation.py`):
    8-16 mm², Triangle 2.5-6.5 mm² (measured 11.2-12.6 and 3.8-5.4 on christielab10). A pellet
    on the spoon measures 4-6 mm², inside the Triangle's range, so shape is what keeps it out:
    a square fits a 4-gon and a triangle a 3-gon at about 1.0 of its area, a disc at 1.23 and
-   1.53 or more.
+   1.53 or more. The 3-gon fit can collapse on a round blob (0.03-0.08 of its area, which let
+   the pellet pass as the Triangle on christielab10); a fit below 1 is replaced by the smallest
+   enclosing triangle's, about 1.65 for a disc.
 3. Every live camera must agree. With one view unusable the marker is absent for that frame,
    because two views alone can agree on the wrong blobs.
 
@@ -184,6 +189,13 @@ frames (`src/reachaq/inference/marker_locator.py`, `marker_triangulation.py`):
    A round blob never confirms: the pellet passed the triangle rules in two views and was
    rejected only by this. After a Send on christielab10 the Triangle is then found in every
    frame, from camera3 and camera4 at 0.58 px, confirmed by camera2.
+
+   Between the face-on and edge-on angles a camera can see the Triangle obliquely and still
+   pass the shape test; its centroid is then off the face's and pulls the point. So a Triangle
+   seen by three or more cameras must reproject within 1.3 px, not 3 px. Above that, the same
+   blobs are kept, the two cameras that agree best give the point and the third confirms it.
+   On christielab10 (calibration 64ad82d7) face-on 3-camera Triangles reproject at 0.81-1.13 px
+   (the Diamond at 0.45-1.05 px) and oblique ones at 1.42-1.93 px.
 
 On christielab10 (calibration 64ad82d7) both markers are found in all three cameras at
 0.45/0.77 px residual and 2-8 µm frame to frame; dimming the frames to a third moves them by

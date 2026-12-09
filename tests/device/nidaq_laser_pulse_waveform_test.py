@@ -691,7 +691,7 @@ def test_each_row_must_end_on_its_own_lasers_minimum(daq, monkeypatch):
 
 
 def _timed_output(daq, channels):
-    task = daq.Task("probe_ao")
+    task = daq.Task(f"probe_{len(daq.tasks)}_ao")
     for channel in channels:
         task.ao_channels.add_ao_voltage_chan(channel)
     task.timing.cfg_samp_clk_timing(rate=RATE, sample_mode="finite", samps_per_chan=3)

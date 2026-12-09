@@ -232,6 +232,59 @@ def test_christielab10_after_a_send_the_triangle_is_measured_from_its_face_on_vi
     assert fixes[DIAMOND].views == NAMES
 
 
+def _shifted_triangle(dx):
+    def third(x, y):
+        image, _ = render([(TRIANGLE, (x + dx, y), 6.0, 220)], seed=11)
+        return image
+    return third
+
+
+def test_a_third_view_within_the_limit_stays_in_the_point(cameras):
+    frames = _triangle_with_third_view(cameras, _shifted_triangle(1.0))
+    fix = locate_markers(frames, cameras, markers=(TRIANGLE,))[TRIANGLE]
+    assert fix.views == NAMES and fix.confirmed_views == ()
+
+
+GRID = Path(__file__).parent / "data" / "markers_christielab10_grids"
+#: The Triangle at 12-03 pellet grid position 08 (motor frame, mm): the left/right point in 4 of
+#: its 5 frame sets, 2.0 mm in z from position 07's, as the grid steps.
+GRID03_POS08_TRIANGLE = np.array([4.69, -9.79, 28.75])
+
+
+def grid_frames(tag):
+    return {name: cv2.imread(str(GRID / f"{name}_{tag}.png"), cv2.IMREAD_GRAYSCALE) for name in NAMES}
+
+
+def test_christielab10_grid_face_on_triangle_keeps_all_three_views(cameras):
+    """2026-12-02 empty-hopper grid, position 00: camera2 sees the Triangle's face. All 135 frame
+    sets of that grid gave 3-view Triangles at 0.81-1.13 px, the Diamond's level (0.45-0.88 px)."""
+    fixes = locate_markers(grid_frames("grid02_pos00"), cameras)
+    assert fixes[TRIANGLE].views == NAMES and fixes[TRIANGLE].confirmed_views == ()
+    assert fixes[TRIANGLE].residual_px < 1.0
+
+
+@pytest.mark.parametrize("tag", ["grid03_pos01", "grid03_pos11"])
+def test_christielab10_grid_oblique_triangle_is_measured_from_the_face_on_pair(cameras, tag):
+    """2026-12-03 pellet grid: camera2's oblique Triangle passed the shape test and joined 3-view
+    fixes at 1.42-1.93 px (positions 01, 02, 10, 11, 14, 24, 26), pulling the point 0.32-0.47 mm
+    from the left/right pair. Now left/right give it and camera2 confirms. At position 01 a fresh
+    search by brightness took the left/camera2 pair instead, 0.9 mm off."""
+    fixes = locate_markers(grid_frames(tag), cameras)
+    triangle = fixes[TRIANGLE]
+    assert triangle.views == ("left", "right") and triangle.confirmed_views == ("camera4",)
+    assert triangle.residual_px < 1.0
+    assert 2.5 <= triangle.area_mm2 <= 6.5
+
+
+def test_christielab10_grid_pellet_is_not_taken_for_the_triangle(cameras):
+    """2026-12-03 pellet grid, position 08: camera2's pellet (aspect 1.00, triangle fill 0.604) got
+    the Triangle class from a collapsed 3-gon fit (0.044) and joined a 2.9 px fix, 0.77 mm off."""
+    fixes = locate_markers(grid_frames("grid03_pos08"), cameras)
+    triangle = fixes[TRIANGLE]
+    assert triangle.views == ("left", "right") and triangle.confirmed_views == ("camera4",)
+    assert np.linalg.norm(triangle.point - GRID03_POS08_TRIANGLE) < 0.05
+
+
 @pytest.mark.parametrize("tag", ["175us_000"])
 def test_christielab10_markers_have_their_physical_size(cameras, tag):
     fixes = locate_markers(real_frames(tag), cameras)

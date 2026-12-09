@@ -24,6 +24,7 @@ from .laser import (
     LaserPulseCancelled,
     LaserPulseRefused,
     LaserPulseTrain,
+    LaserStreamClockLost,
     LaserSynchronizedPulseTrain,
     LaserSystemConfiguration,
     normalize_laser_channel_id,
@@ -34,6 +35,7 @@ from reachaq.device.nidaq_reference_clock import (
     apply_reference_clock,
 )
 from reachaq.device.nidaq_signal_stream import resolve_analog_terminal_config
+from reachaq.device.nidaq_stream_clock import NidaqStreamClock
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,16 @@ _ROUTE_SETTLE_WAIT_S = 1.0
 #: How long it waits in all before it gives up: a driver hung in the other
 #: caller's connect or release held this one with it, without end.
 _ROUTE_PENDING_GIVE_UP_S = 5.0
+#: How often a pulse on the input stream's clock looks whether it still runs.
+_STREAM_CLOCK_POLL_S = 0.01
+#: How long past its waveform an output on the stream's clock may take to end,
+#: counted from when its trigger was seen. Its wait is made again before it is
+#: judged, so a machine that paused this process does not use it up.
+_OUTPUT_END_MARGIN_S = 0.25
+#: How often that output's position is read, for its trigger.
+_OUTPUT_POSITION_POLL_S = 0.02
+#: DAQmx's status for a wait that ran out, the task still running.
+_WAIT_RAN_OUT = -200560
 #: Who has taken an armed operation's start (NidaqLaserOperation._start_claim),
 #: as a refused trigger() names it.
 _CLAIMED_BY_TRIGGER = "already triggered"
@@ -123,6 +135,9 @@ class NidaqLaserOperation:
         #: Set once the pulse's waits have returned: it was delivered, and a
         #: cancel from then on changes nothing (_mark_finishing).
         self._finishing = False
+        #: Set once cancel() has ended the operation, as a cancel or, given
+        #: what went wrong, as a failure: its own thread then only cleans up.
+        self._cancelled = False
         #: How cancel() ends a bound task that is running or armed: TASK_ABORT,
         #: given by the controller, as abort_task(task, name, running), the
         #: name the one the task was bound with. A stop() from another thread
@@ -206,7 +221,12 @@ class NidaqLaserOperation:
             )
         return self.state
 
-    def cancel(self):
+    def cancel(self, failure: Optional[Exception] = None):
+        """Close the pulse's shutters, then abort its tasks; whether it did.
+
+        It ends CANCELLED, or FAILED with `failure` when given: what the
+        caller found wrong, with the light still to be put out the same way.
+        """
         tasks = ()
         # The mark is made at once, under the lock and before any driver
         # call: a pulse opening its shutter looks again after it opens
@@ -214,7 +234,13 @@ class NidaqLaserOperation:
         with self._lock:
             if self._state in self.TERMINAL or self._finishing:
                 return False
-            self._transition_locked(LaserOperationState.CANCELLED, "cancel requested")
+            self._cancelled = True
+            if failure is None:
+                self._transition_locked(LaserOperationState.CANCELLED, "cancel requested")
+            else:
+                self._error = failure
+                self._transition_locked(
+                    LaserOperationState.FAILED, f"{type(failure).__name__}: {failure}")
             tasks = self._tasks
         # The pulse's shutters first, as close() closes the shutters first:
         # the light is off from then on, whatever the output holds until the
@@ -329,7 +355,7 @@ class NidaqLaserOperation:
             raise
         with self._lock:
             self._start_error = error
-            cancelled = self._state is LaserOperationState.CANCELLED
+            cancelled = self._cancelled
             if error is None and self._state is LaserOperationState.ARMED:
                 self._transition_locked(
                     LaserOperationState.TRIGGERED, "NI software start accepted")
@@ -459,12 +485,12 @@ class NidaqLaserOperation:
         DAQmx makes calls on one task wait for each other, those still wait
         behind a hung opening.
         """
-        if self.state is LaserOperationState.CANCELLED:
+        if self.was_cancelled:
             raise RuntimeError("Laser operation was cancelled before its shutter opened")
         try:
             open_shutters()
         finally:
-            if self.state is LaserOperationState.CANCELLED:
+            if self.was_cancelled:
                 close_shutters()
                 raise RuntimeError("Laser operation was cancelled as its shutter opened")
 
@@ -474,14 +500,20 @@ class NidaqLaserOperation:
                 self._transition_locked(LaserOperationState.ARMED)
                 self._armed.set()
 
+    @property
+    def was_cancelled(self) -> bool:
+        """Whether cancel() ended it, with or without a failure."""
+        with self._lock:
+            return self._cancelled
+
     def _require_not_cancelled(self):
-        if self.state is LaserOperationState.CANCELLED:
+        if self.was_cancelled:
             raise RuntimeError("Laser operation was cancelled before arming")
 
     def _mark_finishing(self) -> bool:
         """The pulse's waits have returned; False when a cancel came first."""
         with self._lock:
-            if self._state is LaserOperationState.CANCELLED:
+            if self._cancelled:
                 return False
             self._finishing = True
             return True
@@ -533,7 +565,7 @@ class _NidaqLaserTasks:
     analog_output: Optional[object]
     diode_input: Optional[object]
     command_copy_input: Optional[object]
-    shutter_output: object
+    shutter_output: Optional[object]
     auxiliary_output: Optional[object]
 
     def close(self) -> None:
@@ -571,6 +603,7 @@ class NidaqLaserController:
         feedback_reader: Optional[Callable[[str], float]] = None,
         timing_plan: Optional[NidaqTimingPlan] = None,
         analog_terminal_config: Optional[str] = None,
+        stream_clock: Optional[NidaqStreamClock] = None,
     ):
         if configuration.backend != "nidaq":
             raise ValueError("NidaqLaserController requires laser backend 'nidaq'")
@@ -591,6 +624,10 @@ class NidaqLaserController:
         self._configuration = configuration
         self._feedback_reader = feedback_reader
         self._timing_plan = timing_plan
+        #: Whether the input stream's sample clock runs, which a pulse with a
+        #: hardware trigger is clocked by (_watch_stream_clock). None when the
+        #: caller has no stream to tell of, as the hardware tools.
+        self._stream_clock = stream_clock
         self._last_timing_status = {
             "status": "independent",
             "reason": "No finite laser waveform has been executed",
@@ -791,6 +828,15 @@ class NidaqLaserController:
                     self._configuration.get_channel(item.channel_id), item.amplitude_volts)
             except ValueError as error:
                 raise LaserPulseRefused(str(error)) from error
+        # Before the operation exists too: with no clock it would wait out its
+        # whole arm window with its shutter open.
+        stream_generation = None
+        if self._stream_clock is not None and self._runs_on_the_stream_clock(pulse_train):
+            stream_generation = self._stream_clock.running()
+            if stream_generation is None:
+                raise LaserPulseRefused(
+                    "a board-triggered laser pulse runs on the NI-DAQ input stream's "
+                    f"clock, and {self._stream_clock.refusal() or 'it was not running'}")
         # Both paths own their output through one operation, so close() can
         # cancel and wait for either. A waited-for train (Run Pulse) used to
         # run with none: close() could not stop it, and its command reset met
@@ -841,6 +887,13 @@ class NidaqLaserController:
         def execute():
             ended_by = None
             try:
+                if stream_generation is not None:
+                    threading.Thread(
+                        target=self._watch_stream_clock,
+                        args=(operation, stream_generation),
+                        name=f"NidaqLaserClock-{operation.operation_id[:8]}",
+                        daemon=True,
+                    ).start()
                 self._execute_synchronized_pulse_train(
                     pulse_train,
                     operation=operation,
@@ -857,7 +910,7 @@ class NidaqLaserController:
                 # error, and close(), waiting on the operation, catches only
                 # Exception; given a KeyboardInterrupt it skipped the reset.
                 # This thread still raises the original, above.
-                if operation.state is LaserOperationState.CANCELLED:
+                if operation.was_cancelled:
                     operation._finish_terminal()
                 elif ended_by is None:
                     operation._complete()
@@ -911,6 +964,41 @@ class NidaqLaserController:
                     operation.operation_id, CANCELLED_OPERATION_WAIT_S)
             raise
         return operation
+
+    def _runs_on_the_stream_clock(self, pulse_train) -> bool:
+        """Whether _resolve_pulse_timing clocks this train from the input stream."""
+        plan = self._timing_plan
+        return (
+            plan is not None and plan.is_valid
+            and bool(plan.sample_clock_source)
+            and bool(pulse_train.trigger_source) and not pulse_train.defer_start
+            and all(
+                _device_of(self._configuration.get_channel(item.channel_id).analog_output)
+                in plan.hardware_output_devices
+                for item in pulse_train.pulse_trains))
+
+    def _watch_stream_clock(self, operation, generation: int) -> None:
+        """End `operation` as soon as the stream it is clocked by ends or stalls.
+
+        Beside the pulse, in whichever process drives the laser, so that no
+        busy application or Qt thread comes between a dead clock and the
+        shutter. Triggered or still armed: an armed one would start on a later
+        stream's clock. The shutter close is a static line and the command
+        reset an on-demand write, so neither needs the clock that is gone, and
+        neither depends on what the output does without it.
+        """
+        while not operation.wait_until_finished(_STREAM_CLOCK_POLL_S):
+            lost = self._stream_clock.lost(generation)
+            if not lost:
+                continue
+            if operation.cancel(LaserStreamClockLost(
+                    f"{lost}, which clocked the laser pulse; the pulse was ended "
+                    "and its shutter closed")):
+                logger.error(
+                    "Laser operation %s on %s: %s, which clocked it. Its shutter was "
+                    "closed and its output aborted.",
+                    operation.operation_id, ", ".join(operation.resources), lost)
+            return
 
     def _close_pulse_shutters(self, pulse_train) -> None:
         """Close the shutter of each of the pulse's lasers, for a cancel.
@@ -1021,8 +1109,7 @@ class NidaqLaserController:
         # One already cancelled is only ending: nothing is left to cancel.
         remedy = (
             "it is finishing its cleanup; try again in a moment"
-            if all(operation.state is LaserOperationState.CANCELLED
-                   for operation in conflicts)
+            if all(operation.was_cancelled for operation in conflicts)
             else "wait for it to end, or cancel it")
         held = sorted({
             resource for operation in conflicts for resource in operation.resources
@@ -1172,6 +1259,8 @@ class NidaqLaserController:
         # Set once the pulse has run to its end: only then are its shutters
         # left as close_shutter says.
         delivered = False
+        synchronized = timing_status.get("status") == "hardware_synchronized"
+        shows_position = False
         try:
             operation._set_timing_status(timing_status)
             ao_task.timing.cfg_samp_clk_timing(
@@ -1329,21 +1418,33 @@ class NidaqLaserController:
                 if not operation._end_start_wait():
                     operation._require_not_cancelled()
                     raise TimeoutError("Deferred laser operation did not receive a start request")
-                if operation.state is LaserOperationState.CANCELLED:
+                if operation.was_cancelled:
                     # trigger() found the cancel, and aborted what it started.
                     raise RuntimeError("Laser operation was cancelled as it started")
             else:
                 start()
-                if operation.state is LaserOperationState.CANCELLED:
+                if synchronized:
+                    # Before it is told as armed, so before any trigger is asked for.
+                    shows_position = self._shows_its_trigger(ao_task)
+                if operation.was_cancelled:
                     # A cancel between the look above and the starts aborted
                     # tasks not yet started, which does nothing (H5c): the train
                     # would run. Ended here instead, as a cancel.
                     raise RuntimeError("Laser operation was cancelled as it started")
                 operation._mark_armed()
             self._last_timing_status = timing_status
-            ao_task.wait_until_done(timeout=timeout_seconds)
+            if shows_position:
+                self._wait_for_triggered_output(
+                    ao_task, operation, timeout_seconds, total_samples, sample_rate_hz)
+            else:
+                ao_task.wait_until_done(timeout=timeout_seconds)
+            # A synchronized pulse's arm window is for its trigger, which has
+            # come: the lines run on the output's clock, and end with it.
+            lines_timeout = (
+                min(timeout_seconds, _OUTPUT_END_MARGIN_S) if synchronized
+                else timeout_seconds)
             for task in digital_tasks:
-                task.wait_until_done(timeout=timeout_seconds)
+                task.wait_until_done(timeout=lines_timeout)
             operation._mark_triggered()
             if not operation._mark_finishing():
                 raise RuntimeError("Laser operation was cancelled as it ended")
@@ -1371,8 +1472,83 @@ class NidaqLaserController:
                 close_opened_shutters=(
                     shutters_opened
                     and not delivered
-                    and operation.state is not LaserOperationState.CANCELLED),
+                    and not operation.was_cancelled),
             )
+
+    @staticmethod
+    def _output_position(ao_task) -> Optional[int]:
+        """How many samples the output has generated; None when it will not say."""
+        try:
+            return int(ao_task.out_stream.total_samp_per_chan_generated)
+        except Exception as error:
+            logger.debug("The laser output's position could not be read: %s", error)
+            return None
+
+    def _shows_its_trigger(self, ao_task) -> bool:
+        """Whether an output just armed will show its trigger, by its position.
+
+        An armed output has generated nothing. One that reads anything else,
+        or cannot be read, is not used: a card that counts the samples it was
+        given would have every pulse ended early. Its wait then stays the
+        whole arm window, with the stream's clock still watched.
+        """
+        position = self._output_position(ao_task)
+        if position == 0:
+            return True
+        logger.warning(
+            "The laser output reads %s generated samples while armed, so reachAQ "
+            "cannot see its trigger: how long it may run after it is bounded by "
+            "the arm window alone",
+            "no" if position is None else position)
+        return False
+
+    def _wait_for_triggered_output(
+        self, ao_task, operation, timeout_seconds: float, total_samples: int,
+        sample_rate_hz: float,
+    ) -> None:
+        """Wait for an armed output: the arm window for its trigger, then its waveform.
+
+        From the poll that first finds samples generated, what is left of the
+        waveform and _OUTPUT_END_MARGIN_S is all it may take: an output whose
+        clock stopped under it, with the stream itself healthy, otherwise
+        stayed on its sample with the shutter open for the rest of the arm
+        window. Waited for in short waits on this thread, as a read of the
+        task from another may be held behind a wait on it, as a stop is (H5a).
+        """
+        deadline = time.monotonic() + timeout_seconds
+        ends_by = None
+        while True:
+            limit = deadline if ends_by is None else min(deadline, ends_by)
+            remaining = limit - time.monotonic()
+            try:
+                ao_task.wait_until_done(
+                    timeout=max(0.0, min(_OUTPUT_POSITION_POLL_S, remaining)))
+                return
+            except Exception as error:
+                if (getattr(error, "error_code", None) != _WAIT_RAN_OUT
+                        or operation.was_cancelled):
+                    raise
+                # Judged by a wait begun past the limit: the output may have
+                # ended while this process was paused after an earlier one.
+                if remaining <= 0.0:
+                    if ends_by is None or ends_by > deadline:
+                        raise
+                    raise TimeoutError(
+                        "the laser output did not end within its "
+                        f"{total_samples / sample_rate_hz:g} s waveform and "
+                        f"{_OUTPUT_END_MARGIN_S:g} s after its trigger (sample "
+                        f"{self._output_position(ao_task)} of {total_samples}): its "
+                        "sample clock did not reach it") from error
+            if ends_by is None:
+                position = self._output_position(ao_task)
+                if position:
+                    allowed = (
+                        (total_samples - position) / sample_rate_hz + _OUTPUT_END_MARGIN_S)
+                    ends_by = time.monotonic() + allowed
+                    logger.info(
+                        "Laser operation %s: trigger seen, %d of %d samples out; it has "
+                        "%.2f s to end", operation.operation_id, position, total_samples,
+                        allowed)
 
     def _resolve_pulse_timing(self, channels, pulse_train):
         plan = self._timing_plan
@@ -1518,6 +1694,9 @@ class NidaqLaserController:
         # threads: a close() in between emptied it, and the ramp's own route,
         # added after, was never released.
         added_routes: List[Tuple[str, str]] = []
+        # Once the output has been let go of and the laser turned off, what
+        # failed of it; None until then, which leaves it to the cleanup.
+        output_errors = None
         with self._operation_lock:
             if self._closed:
                 raise RuntimeError(
@@ -1608,6 +1787,14 @@ class NidaqLaserController:
                 ao_task.wait_until_done(timeout=timeout_seconds)
                 # The lines run on the output's clock, for as many samples.
                 finished.update(id(task) for task in (ao_task, *digital_tasks))
+                # The laser off now, and not after the input: that one was
+                # waited for and read with the shutter open. It has had every
+                # edge of the clock the output has finished.
+                with self._operation_lock:
+                    # This thread's from here: close() leaves it alone.
+                    self._released_calibration_tasks.add(id(ao_task))
+                output_errors = []
+                self._end_ramp_output(ao_task, channel, ramp, output_errors)
                 ai_task.wait_until_done(timeout=timeout_seconds)
                 finished.add(id(ai_task))
                 raw_samples = ai_task.read(
@@ -1654,6 +1841,7 @@ class NidaqLaserController:
                     routes=added_routes,
                     owner=owner,
                     unfinished=unfinished,
+                    output_errors=output_errors,
                 )
             finally:
                 # After the tasks are stopped and closed, and after the
@@ -1758,6 +1946,35 @@ class NidaqLaserController:
                 logger.exception("Failed to close NI-DAQ PMT shutter output")
         self._raise_or_log_cleanup_errors("NI-DAQ laser pulse train", errors, run_error)
 
+    def _end_ramp_output(self, ao_task, channel, ramp, errors: list) -> None:
+        """The shutter closed, the output's task let go of, the command at its minimum.
+
+        In that order, as a pulse that did not run to its end is cleaned up:
+        the light goes out first, whatever the output holds until the reset.
+        With the controller closed the shutter is close()'s, which closed it
+        before it aborted the ramp. The command is still written here, with
+        this ramp's output task now closed: were close() to have gone on
+        without it, past its wait, its reset met that task on ao0 (-50103)
+        and the 6713 held the last ramp sample.
+        """
+        closed = self._closed
+        if ramp.close_shutter and not closed:
+            try:
+                self._close_shutter(channel)
+            except Exception as exc:
+                errors.append((f"channel {channel.channel_id.value} shutter close", exc))
+                logger.exception("Failed to close NI-DAQ laser shutter for channel %s", channel.channel_id.value)
+        # None when creating it is what failed.
+        if ao_task is not None:
+            self._stop_and_close_task("calibration analog output task", ao_task, errors)
+        try:
+            self._reset_command(channel)
+        except Exception as exc:
+            errors.append((f"channel {channel.channel_id.value} command reset", exc))
+            self._log_command_left_driven(
+                channel, "a closed calibration ramp" if closed else "its calibration ramp",
+                _ramp_holding(ramp))
+
     def _cleanup_calibration_ramp(
         self,
         ao_task: object,
@@ -1769,10 +1986,11 @@ class NidaqLaserController:
         routes: Sequence[Tuple[str, str]] = (),
         owner: str = "",
         unfinished: Optional[Dict[int, str]] = None,
+        output_errors: Optional[list] = None,
     ) -> None:
-        errors = []
+        errors = list(output_errors or ())
 
-        def stop_and_close(label, task):
+        def note_early_stop(task):
             # A finite task stopped before it finished warns (200010); the
             # filter keeps that off stderr, so this is its record.
             name = (unfinished or {}).get(id(task))
@@ -1780,11 +1998,16 @@ class NidaqLaserController:
                 logger.debug(
                     "%s: stopping its task %s before it finished (DAQmx may warn 200010)",
                     owner, name)
+
+        def stop_and_close(label, task):
+            note_early_stop(task)
             self._stop_and_close_task(label, task, errors)
 
-        # Either task is None when creating it is what failed.
-        if ao_task is not None:
-            stop_and_close("calibration analog output task", ao_task)
+        if output_errors is None:
+            # The ramp did not get to its output's end.
+            note_early_stop(ao_task)
+            self._end_ramp_output(ao_task, channel, ramp, errors)
+        # None when creating it is what failed.
         if ai_task is not None:
             stop_and_close("calibration analog input task", ai_task)
         for index, task in enumerate(digital_tasks):
@@ -1793,42 +2016,6 @@ class NidaqLaserController:
         # controller's trigger routes, connected before the ramp, stay until
         # close().
         errors.extend(self._release_routes(routes))
-        if self._closed:
-            # close() is waiting for this, and resets the laser after it with
-            # tasks of its own. The command is also written back here, with
-            # this ramp's output task now closed: were close() to have gone
-            # on without it, past its wait, its reset met that task on ao0
-            # (-50103) and the 6713 held the last ramp sample.
-            try:
-                self._write_transient_analog_sample(channel, channel.minimum_command_volts)
-            except Exception as exc:
-                errors.append((f"channel {channel.channel_id.value} command reset", exc))
-                self._log_command_left_driven(
-                    channel, "a closed calibration ramp", _ramp_holding(ramp))
-            if ramp.enable_pmt_shutter:
-                try:
-                    self._write_transient_digital_line(
-                        self._require_pmt_shutter_output(),
-                        False,
-                        "laser_pmt_shutter_calibration_reset",
-                    )
-                except Exception as exc:
-                    errors.append(("PMT shutter close", exc))
-                    logger.exception("Failed to close NI-DAQ PMT shutter output after calibration")
-            self._raise_or_log_cleanup_errors("NI-DAQ laser calibration ramp", errors, run_error)
-            return
-        try:
-            self.set_command_voltage(channel.channel_id, channel.minimum_command_volts)
-        except Exception as exc:
-            errors.append((f"channel {channel.channel_id.value} command reset", exc))
-            self._log_command_left_driven(
-                channel, "its calibration ramp", _ramp_holding(ramp))
-        if ramp.close_shutter:
-            try:
-                self.set_shutter_open(channel.channel_id, False)
-            except Exception as exc:
-                errors.append((f"channel {channel.channel_id.value} shutter close", exc))
-                logger.exception("Failed to close NI-DAQ laser shutter for channel %s", channel.channel_id.value)
         if ramp.enable_pmt_shutter:
             try:
                 self._write_transient_digital_line(
@@ -2380,34 +2567,52 @@ class NidaqLaserController:
         return errors
 
     def _create_channel_tasks(self, channel: LaserChannelConfiguration) -> _NidaqLaserTasks:
-        analog_output = None
-        if not self._configuration.hardware_timed:
-            analog_output = self._create_analog_output_task(channel, f"laser_{channel.channel_id.value}_ao")
-        diode_input = None
-        if self._feedback_reader is None:
-            diode_input = self._nidaqmx.Task(f"laser_{channel.channel_id.value}_ai")
-            self._add_voltage_input(diode_input, channel.diode_input)
+        laser = f"laser_{channel.channel_id.value}"
+        made = _NidaqLaserTasks(None, None, None, None, None)
+        try:
+            if not self._configuration.hardware_timed:
+                made.analog_output = self._create_analog_output_task(channel, f"{laser}_ao")
+            if self._feedback_reader is None:
+                made.diode_input = self._create_task(
+                    f"{laser}_ai",
+                    lambda task: self._add_voltage_input(task, channel.diode_input))
+                if channel.command_copy_input:
+                    made.command_copy_input = self._create_task(
+                        f"{laser}_command_copy_ai",
+                        lambda task: self._add_voltage_input(task, channel.command_copy_input))
+            made.shutter_output = self._create_task(
+                f"{laser}_shutter",
+                lambda task: task.do_channels.add_do_chan(channel.shutter_output))
+            if channel.auxiliary_output is not None:
+                made.auxiliary_output = self._create_task(
+                    f"{laser}_aux",
+                    lambda task: task.do_channels.add_do_chan(channel.auxiliary_output))
+        except Exception:
+            # Those made before the one that failed: no one else has them.
+            try:
+                made.close()
+            except Exception:
+                logger.exception("Failed to close the tasks of NI-DAQ laser %s, which "
+                                 "could not be opened", channel.channel_id.value)
+            raise
+        return made
 
-        command_copy_input = None
-        if channel.command_copy_input and self._feedback_reader is None:
-            command_copy_input = self._nidaqmx.Task(f"laser_{channel.channel_id.value}_command_copy_ai")
-            self._add_voltage_input(command_copy_input, channel.command_copy_input)
+    def _create_task(self, name: str, add_channels: Callable[[object], None]):
+        """A task with the channels `add_channels` gives it; closed if it cannot.
 
-        shutter_output = self._nidaqmx.Task(f"laser_{channel.channel_id.value}_shutter")
-        shutter_output.do_channels.add_do_chan(channel.shutter_output)
-
-        auxiliary_output = None
-        if channel.auxiliary_output is not None:
-            auxiliary_output = self._nidaqmx.Task(f"laser_{channel.channel_id.value}_aux")
-            auxiliary_output.do_channels.add_do_chan(channel.auxiliary_output)
-
-        return _NidaqLaserTasks(
-            analog_output=analog_output,
-            diode_input=diode_input,
-            command_copy_input=command_copy_input,
-            shutter_output=shutter_output,
-            auxiliary_output=auxiliary_output,
-        )
+        Left open, it kept its name, and DAQmx refuses another of it
+        (-200089): a command reset that failed so once was refused ever after.
+        """
+        task = self._nidaqmx.Task(name)
+        try:
+            add_channels(task)
+        except Exception:
+            try:
+                task.close()
+            except Exception:
+                logger.exception("Failed to close %s, whose channels could not be added", name)
+            raise
+        return task
 
     def _add_voltage_input(self, task, physical_channel: str) -> None:
         """An input of this controller's, referenced as the stream's are.
@@ -2425,23 +2630,19 @@ class NidaqLaserController:
                 physical_channel, terminal_config=terminal_config)
 
     def _create_analog_output_task(self, channel: LaserChannelConfiguration, name: str):
-        analog_output = self._nidaqmx.Task(name)
-        analog_output.ao_channels.add_ao_voltage_chan(
-            channel.analog_output,
-            min_val=channel.minimum_command_volts,
-            max_val=channel.maximum_command_volts,
-        )
-        return analog_output
+        return self._create_task(name, lambda task: self._add_voltage_outputs(task, [channel]))
 
     def _create_synchronized_analog_output_task(self, channels: List[LaserChannelConfiguration], name: str):
-        analog_output = self._nidaqmx.Task(name)
+        return self._create_task(name, lambda task: self._add_voltage_outputs(task, channels))
+
+    @staticmethod
+    def _add_voltage_outputs(task, channels: List[LaserChannelConfiguration]) -> None:
         for channel in channels:
-            analog_output.ao_channels.add_ao_voltage_chan(
+            task.ao_channels.add_ao_voltage_chan(
                 channel.analog_output,
                 min_val=channel.minimum_command_volts,
                 max_val=channel.maximum_command_volts,
             )
-        return analog_output
 
     def _create_calibration_input_task(self, channel: LaserChannelConfiguration, name: str):
         analog_input = self._nidaqmx.Task(name)
@@ -2557,14 +2758,17 @@ class NidaqLaserController:
             waveform.extend([command_volts] * ramp.samples_per_step)
         if not waveform:
             raise ValueError("laser calibration ramp waveform is empty")
+        # After the last step, at the laser's minimum: the points read only the
+        # steps' samples (_build_calibration_points).
+        if waveform[-1] != channel.minimum_command_volts:
+            # The 6713 holds its last sample after a finite generation: ended
+            # on the ramp's last level, the laser stayed on until its reset.
+            waveform.append(channel.minimum_command_volts)
         if len(waveform) % 2:
             # The 6713 refuses a timed write whose samples per channel times
             # channels is odd (-200692), as for a pulse train
             # (_pulse_train_samples); the ramp's one channel made 11 steps x
-            # 501 samples, which the panel allows, a refused ramp. One sample
-            # at the minimum after the last step: the points read only the
-            # steps' samples (_build_calibration_points), and the output ends
-            # off rather than on the ramp's last level.
+            # 501 samples, which the panel allows, a refused ramp.
             waveform.append(channel.minimum_command_volts)
         return waveform
 

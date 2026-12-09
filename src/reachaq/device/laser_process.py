@@ -505,8 +505,11 @@ class _LaserServer:
         spec = self._spec
         configuration = spec["configuration"]
         factory = spec.get("factory")
+        stream_clock = spec.get("stream_clock")
         if factory:
-            return _load_factory(factory)(configuration, **(spec.get("factory_kwargs") or {}))
+            return _load_factory(factory)(
+                configuration, **(spec.get("factory_kwargs") or {}),
+                **({} if stream_clock is None else {"stream_clock": stream_clock}))
         from .laser import make_laser_controller
         return make_laser_controller(
             configuration,
@@ -514,6 +517,7 @@ class _LaserServer:
             timing_plan=spec.get("timing_plan"),
             analog_terminal_config=spec.get("analog_terminal_config"),
             isolate=False,
+            stream_clock=stream_clock,
         )
 
     def run(self) -> None:
@@ -731,6 +735,7 @@ class LaserProcessController:
         on_fault: Optional[Callable[[str], None]] = None,
         mp_ctx=None,
         open_timeout: float = OPEN_TIMEOUT_S,
+        stream_clock=None,
     ):
         self._configuration = configuration
         self._feedback_reader = feedback_reader
@@ -751,6 +756,9 @@ class LaserProcessController:
                 if key.startswith("REACHAQ_") and key != ENV_IN_PROCESS
             },
             "log_config": _log_config(),
+            # In shared memory: the laser process looks at it itself, so this
+            # process is not between a dead stream and the shutter.
+            "stream_clock": stream_clock,
         }
         self._send_lock = threading.Lock()
         self._pending: Dict[int, list] = {}

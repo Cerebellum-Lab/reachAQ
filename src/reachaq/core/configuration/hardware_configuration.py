@@ -30,6 +30,13 @@ class HardwareConfiguration:
     If not set here then default code value of 15s is used.
     """
 
+    rehome_after_can_failure: bool = True
+    """When the CAN connection is lost during a move, the app stops the stage and reconnects by
+    itself. True: it then also homes the stage, so the stage moves with nobody asking for it.
+    False: the stage stays stopped until the operator's Refresh Hardware. Pellet 2.4.0 only;
+    an operator's STOP, and any other stop, always holds.
+    """
+
     def __init__(
         self,
         pellet_identifier: str = "",
@@ -40,6 +47,7 @@ class HardwareConfiguration:
         rfid_device: str = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG01OZ68-if00-port0",
         min_ack_timeout: Optional[float] = None,
         board_status_timeout: Optional[float] = None,
+        rehome_after_can_failure: bool = True,
     ):
         self.pellet_identifier = pellet_identifier
         self.can_enabled = can_enabled
@@ -49,3 +57,4 @@ class HardwareConfiguration:
         self.rfid_device = str(rfid_device).strip()
         self.min_ack_timeout = min_ack_timeout
         self.board_status_timeout = board_status_timeout
+        self.rehome_after_can_failure = bool(rehome_after_can_failure)

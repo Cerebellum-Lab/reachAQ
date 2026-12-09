@@ -148,6 +148,24 @@ def test_hardware_menu_settings_persist_to_system_yaml(
     assert saved.hardware.rfid_reader_enabled is False
     assert saved.hardware.rfid_device == "/dev/serial/by-id/persistent-rfid"
     assert "saved" in message.lower()
+    assert saved.hardware.rehome_after_can_failure is True, "not given: unchanged"
+
+
+def test_the_rehome_setting_reaches_the_hardware_model_and_the_file(app_model, config_file_path, system_config):
+    assert app_model.load_configuration() is True
+    assert app_model.hardware._rehome_after_can_failure is True
+    hardware = app_model.loaded_configuration.hardware
+
+    app_model.update_hardware_configuration(
+        can_enabled=hardware.can_enabled, pellet_controller_enabled=hardware.pellet_controller_enabled,
+        nidaq_enabled=hardware.nidaq_enabled, rfid_reader_enabled=hardware.rfid_reader_enabled,
+        rfid_device=hardware.rfid_device, rehome_after_can_failure=False,
+    )
+
+    assert app_model.hardware._rehome_after_can_failure is False
+    assert SystemConfiguration.load_yaml_file(config_file_path).hardware.rehome_after_can_failure is False
+    app_model.save_configuration()  # any later save keeps it
+    assert SystemConfiguration.load_yaml_file(config_file_path).hardware.rehome_after_can_failure is False
 
 
 def test_load_config(

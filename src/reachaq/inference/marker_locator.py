@@ -180,7 +180,15 @@ def _enclosing_fit(hull: np.ndarray, sides: int, hull_area: float) -> float:
         polygon = cv2.approxPolyN(hull, sides, epsilon_percentage=-1.0, ensure_convex=True)
     except cv2.error:
         return float("inf")
-    return float(cv2.contourArea(polygon) / hull_area)
+    fit = float(cv2.contourArea(polygon) / hull_area)
+    if sides == 3 and fit < 1.0:
+        # approxPolyN's 3-gon can collapse on a near-round hull: fits of 0.03-0.08 on christielab10
+        # (2026-12-03), which let the pellet pass as the Triangle (aspect 1.00, triangle fill
+        # 0.604) and join a 2.9 px fix. Such a fit is replaced by the smallest enclosing
+        # triangle's. Only below 1: elsewhere approxPolyN's fit is what the cuts were measured on.
+        enclosing, _ = cv2.minEnclosingTriangle(hull.astype(np.float32))
+        fit = float(enclosing / hull_area)
+    return fit
 
 
 def find_blobs(frame: np.ndarray) -> List[MarkerBlob]:

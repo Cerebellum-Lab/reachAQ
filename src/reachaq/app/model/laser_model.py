@@ -440,6 +440,7 @@ class LaserModel(ObservableObject):
         feedback_reader: Optional[Callable[[str], float]] = None,
         timing_plan: Optional[NidaqTimingPlan] = None,
         analog_terminal_config: Optional[str] = None,
+        stream_clock=None,
     ) -> None:
         self.set_controller(
             make_laser_controller(
@@ -449,6 +450,7 @@ class LaserModel(ObservableObject):
                 analog_terminal_config=analog_terminal_config,
                 hardware_class=NidaqLaserController,
                 on_fault=self._on_controller_fault,
+                stream_clock=stream_clock,
             )
         )
 
@@ -491,11 +493,14 @@ class LaserModel(ObservableObject):
         persisted_configuration: Optional[LaserSystemConfiguration] = None,
         timing_plan: Optional[NidaqTimingPlan] = None,
         analog_terminal_config: Optional[str] = None,
+        stream_clock=None,
     ) -> None:
         """Open the controller `configuration` names.
 
         `analog_terminal_config` is the NI-DAQ stream's analogTerminalConfig:
         a NI-DAQ controller references its own inputs as the stream does.
+        `stream_clock` is that stream's NidaqStreamClock: a board-triggered
+        pulse runs on its sample clock, and is ended when the stream ends.
         """
         backend = configuration.backend
         if backend == "disabled":
@@ -531,6 +536,7 @@ class LaserModel(ObservableObject):
                     feedback_reader=feedback_reader,
                     timing_plan=timing_plan,
                     analog_terminal_config=analog_terminal_config,
+                    stream_clock=stream_clock,
                 )
             else:
                 raise ValueError(f"Unsupported laser backend: {backend}")

@@ -21,6 +21,7 @@ from reachaq.device import (
 from reachaq.device import nidaq_laser
 
 from nidaq_daqmx_fake import (
+    FakeDaqError,
     FakeDaqmx as _FakeDaqmx,
     rig_lasers as _rig_lasers,
 )
@@ -527,13 +528,15 @@ def test_an_abort_that_fails_on_a_task_the_ramp_still_holds_is_reported(monkeypa
 def _lagging_step_response(ramp, lag):
     """Each step's samples, the first `lag` still at the step before."""
     def read(task, count):
-        assert count == ramp.steps * ramp.samples_per_step
+        # The steps, and the minimum the output ends on.
+        assert count == ramp.steps * ramp.samples_per_step + 2
         levels = [ramp.start_volts + index * (ramp.stop_volts - ramp.start_volts)
                   / (ramp.steps - 1) for index in range(ramp.steps)]
         samples = []
         for index, level in enumerate(levels):
             previous = levels[index - 1] if index else level
             samples.extend([previous] * lag + [level] * (ramp.samples_per_step - lag))
+        samples.extend([0.0, 0.0])
         return [list(samples) for _ in task.channels]
     return read
 
@@ -594,13 +597,100 @@ def test_a_ramp_of_an_odd_sample_count_is_padded_for_the_6713(daq, steps, sample
     assert written[-1] == 0.0
 
 
-def test_a_ramp_of_an_even_sample_count_is_written_as_it_is(daq):
+def test_a_ramp_of_an_even_sample_count_ends_on_the_minimum_too(daq):
+    # Written as it was, it ended on its last level, which the 6713 holds
+    # until the cleanup's reset: two samples, as the count stays even.
     controller = NidaqLaserController(_rig_lasers())
 
     controller.run_calibration_ramp(RAMP)
 
     written, = _calibration_output(daq).writes
+    steps = RAMP.steps * RAMP.samples_per_step
+    assert written[:steps] == [level for level in (0.0, 2.5, 5.0) for _ in range(10)]
+    assert written[steps:] == [0.0, 0.0]
+
+
+def test_a_ramp_that_already_ends_on_the_minimum_is_written_as_it_is(daq):
+    controller = NidaqLaserController(_rig_lasers())
+    controller.run_calibration_ramp(
+        dataclasses.replace(RAMP, start_volts=5.0, stop_volts=0.0))
+    written, = _calibration_output(daq).writes
     assert len(written) == RAMP.steps * RAMP.samples_per_step
+
+
+@pytest.mark.parametrize("close_shutter", [True, False])
+def test_the_laser_is_off_before_the_ramps_input_is_waited_for(daq, close_shutter):
+    # A stalled input held the shutter open, and the command where the ramp
+    # ended, for the input's whole timeout: 5 s and more.
+    controller = NidaqLaserController(_rig_lasers())
+    task = daq.Task
+    seen = []
+
+    def making(name):
+        made = task(name)
+        if name.endswith("calibration_ai"):
+            def wait(timeout):
+                output = _calibration_output(daq)
+                seen.append((output.closed, daq.levels["PXI1Slot4/ao0"],
+                             daq.levels["PXI1Slot5/port0/line4"],
+                             any(entry.event == "write" and entry.time >= output_started
+                                 for entry in daq.timeline
+                                 if entry.task == "laser_1_manual_ao")))
+                raise FakeDaqError(-200560, "Wait Until Done did not indicate done")
+            made.wait_until_done = wait
+        return made
+
+    daq.Task = making
+    output_started = time.monotonic()
+    with pytest.raises(FakeDaqError, match="-200560"):
+        controller.run_calibration_ramp(dataclasses.replace(RAMP, close_shutter=close_shutter))
+    # The output let go of, its command written back, and the shutter as asked.
+    assert seen == [(True, 0.0, not close_shutter, True)]
+    controller.close()
+    assert [made.label for made in daq.tasks if not made.closed] == []
+
+
+def test_a_ramp_whose_output_fails_shuts_before_it_stops_its_tasks(daq):
+    daq.block_wait = True
+    controller = NidaqLaserController(_rig_lasers())
+    with pytest.raises(RuntimeError, match="-200560"):
+        controller.run_calibration_ramp(dataclasses.replace(RAMP, timeout_seconds=0.05))
+    ended = [
+        (entry.event, entry.task) for entry in daq.timeline
+        if (entry.event == "write" and entry.task == "laser_1_shutter" and entry.data is False)
+        or (entry.event == "stop" and "calibration" in entry.task)
+        or (entry.event == "write" and entry.task == "laser_1_manual_ao")][2:]
+    assert ended == [
+        ("write", "laser_1_shutter"), ("stop", "laser_1_calibration_ao"),
+        ("write", "laser_1_manual_ao"), ("stop", "laser_1_calibration_ai")]
+
+
+def test_a_close_after_the_ramps_output_ended_leaves_its_task_alone(daq, caplog):
+    # The output's task is closed while the input is still read: a close then
+    # must not abort it.
+    controller = NidaqLaserController(_rig_lasers())
+    reading, go_on = threading.Event(), threading.Event()
+
+    def read(task, count):
+        reading.set()
+        go_on.wait(5.0)
+        return [[0.0] * count for _ in task.channels]
+
+    daq.read_samples = read
+    thread, outcome = _ramp_in_thread(controller)
+    assert reading.wait(5.0)
+    closing = threading.Thread(target=controller.close, daemon=True)
+    with caplog.at_level(logging.ERROR):
+        closing.start()
+        _wait_for(lambda: ("laser_1_calibration_ai", "abort") in daq.controlled)
+        go_on.set()
+        thread.join(5.0)
+        closing.join(5.0)
+    assert not closing.is_alive() and len(outcome) == 1
+    assert ("laser_1_calibration_ao", "abort") not in daq.controlled
+    assert [record.getMessage() for record in caplog.records
+            if record.levelno >= logging.ERROR] == []
+    assert daq.levels["PXI1Slot4/ao0"] == 0.0
 
 
 # ---------------------------------------------- round 8: the inputs' referencing

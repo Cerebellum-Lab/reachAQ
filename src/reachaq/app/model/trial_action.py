@@ -1014,9 +1014,20 @@ class TrialActionExecutor:
             self._cancel_detector_safely()
             return operation
 
-    def fail(self, error):
+    def fail(self, error, *, operation_id: Optional[str] = None):
+        """Fail the current operation, cleaning up what it holds.
+
+        With `operation_id`, only that one and only while it is live: None
+        otherwise. For a failure found on a thread of its own, which the next
+        trial may have overtaken.
+        """
         with self._lock:
-            operation = self._require_current()
+            operation = self._require_current() if operation_id is None else self._operation
+            if operation_id is not None and (
+                    operation is None
+                    or operation.recipe.operation_id != str(operation_id)
+                    or operation.state in operation.TERMINAL):
+                return None
             self._cancel_cue_pair(CueCancelReason.HOST_REQUEST)
             self._cancel_laser_safely()
             self._cancel_detector_safely()

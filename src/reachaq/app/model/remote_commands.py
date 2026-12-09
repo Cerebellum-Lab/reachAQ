@@ -312,8 +312,14 @@ def _calib_make3d(app_model, data):
 def _stage_stop(app_model, data):
     from reachaq.app.model.hardware_model import OPERATOR_STOP_REASON
 
-    if not app_model.hardware.estop(OPERATOR_STOP_REASON):
-        raise CommandRefused("ESTOP was not sent (the pellet board is not connected?); see the app log")
+    hardware = app_model.hardware
+    if not hardware.estop(OPERATOR_STOP_REASON):
+        data = {"sent": False, "recorded": hardware.estop_active}
+        if not hardware.estop_active:
+            raise CommandRefused("STOP was not sent: the pellet board is not in use on this rig", data)
+        raise CommandRefused(
+            "STOP could not be sent to the pellet board, so the stage may still be moving if it was. "
+            "The stop is recorded and holds: the app will not home the stage until Refresh Hardware", data)
     return {"sent": True}
 
 

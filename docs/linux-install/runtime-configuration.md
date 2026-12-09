@@ -70,7 +70,9 @@ The multi-selection submenu stays open while checkable entries are changed and
 closes when the operator clicks outside it. Each choice is saved to the system
 YAML immediately; enabling one or more runtime hardware domains schedules one
 hardware refresh after the submenu closes. **RFID Serial Device…** changes the
-stable reader path from the same menu. These controls are unavailable after
+stable reader path from the same menu. **Re-home After CAN Failure** is described
+under [Pellet stage stop](#pellet-stage-stop-estop); changing it starts no hardware
+refresh. These controls are unavailable after
 acquisition leaves Idle.
 
 Settings are saved to the file reachAQ loaded: the one named with `-c`, or the
@@ -296,13 +298,20 @@ frame with no acknowledgement. ReachAQ sends it (since v3.2.3):
   `SEND_TO_FIXED_XYZ`, standalone or a step of a sequence. "In time" is the
   move's own deadline (below), not the fixed 3 s. That frame is **not re-sent**
   any more (a re-sent move is what the running axis answers with `-EBUSY`). A
-  sequence's servo, delay and tone frames and a lost SET are still re-sent with
-  the fixed timeout, and a lost stimulus-pulse acknowledgement is still skipped;
+  sequence's servo and delay frames and a lost SET are still re-sent. A re-sent
+  step goes out before the steps after it, which wait for its acknowledgement;
+  after the third miss the sequence ends and a CAN recovery starts. A stimulus
+  pulse or a tone is **never sent twice**: the lost acknowledgement is logged
+  (`ack lost for ...; not re-sending`), recorded in the session's `can_events` table
+  as stage `ack_lost` (kind `PLAY_TONE` for a tone; the token is the command's), and
+  the command goes on. If the command itself was lost, the animal got no pulse or
+  heard no tone;
 - when the board answers `-EBUSY` to a move, a home, a sequence or
   `SEND_TO_FIXED_XYZ`. A busy SET (which moves nothing) is logged and sent again
   every 0.25 s, up to 12 times, before it is refused;
 - when a command's waiter gives up on a move that is still awaiting its
-  acknowledgement (3 s by default, the 30 s give-up);
+  acknowledgement (3 s by default; the give-up after 30 s plus the delays and
+  tones the command contains);
 - when a calibration capture or scout fails, before its cameras stop, and at
   its teardown if a move is still in flight; when a scout waypoint is not
   reached;
@@ -314,13 +323,27 @@ frame with no acknowledgement. ReachAQ sends it (since v3.2.3):
   idle stage is never stopped by a disconnect. A System Mode Stop keeps the
   connection, so it does not stop a move; the move stays under its deadline;
 - when the operator presses **STOP** in Hardware Control. STOP is enabled
-  whenever the board is connected, also while a command runs.
+  whenever CAN and the pellet controller are enabled: while a command runs, and
+  also while the board is disconnected or reachAQ reconnects to it. With no board
+  connected nothing can be sent, so a stage that was moving may still be. The stop
+  is recorded all the same, the alert says so, a recovery under way writes it once
+  the board is back, and nothing homes the stage until Refresh Hardware or another
+  connect the operator starts.
 
 Each ESTOP is logged at ERROR with its reason (`Pellet ESTOP sent: ...`) and
 written to the session's metadata as `recording.estops` (`wallTime`,
 `perfTime`, `reason`, `axes`, `operator`, `kind` (`failure` or `operator`),
 `sent`). A failed write is tried once more at once. The command it stopped
 ends as `stopped`, never acknowledged.
+
+**Nothing accepted before a stop is sent after it.** The stop is marked before
+its frame is written, and every move, home, servo and sequence step checks that
+mark under the lock its frame is written under. A stop waits for at most one
+motion frame that is already being written, for at most 20 ms, and for nothing
+else: not for an acknowledgement, a delay or the session recorder. If that write
+takes longer, the stop goes out first and a second one follows the late frame
+(`a motion frame followed the stop`). Servos are not part of a pellet 2.4.0 STOP:
+a servo already turning finishes its move.
 
 **Per-move deadline.** The board acknowledges a move on its 100 ms status tick
 once the move is done, so each stepper frame's acknowledgement is due a known
@@ -337,8 +360,12 @@ time after it is sent:
 - `SEND_TO_FIXED_XYZ`: `1.1 × Σt + 0.6 s + 0.4 s` over the three axes, which the
   board moves one after another, one state per status tick (2.61 s for the trial
   send (25, 0, 10) → (0, 20, 0) at 120/600);
-- a sequence's stepper steps each get their own; its servo, delay and tone
-  frames keep the fixed timeout.
+- a sequence's stepper steps each get their own; its servo frames keep the fixed
+  timeout. The board acknowledges a delay or a tone when it ends, so those get
+  their duration plus the fixed timeout, also when sent on their own. A shorter
+  `uuid_ack_timeout` on such a step is ignored.
+
+After a move the board refuses, the axis's position counts as unknown.
 
 A deadline fires only once the CAN reader has completed a read that began after
 it (the board sends status every 100 ms), so frames received before a stall of
@@ -391,9 +418,54 @@ only while the pellet board is connected and acquisition is started. Refresh
 Hardware (a connect) releases and homes as well, since the latch outlives the
 app. After a failure stop the session-end home may run too: it releases the
 latch, homes, and on its acknowledgement clears the stop (logged). After the
-operator's STOP it is skipped. The pellet machine's re-homes and an automatic
-CAN recovery never release a stop this app made: they are refused until an
-operator Home or a reconnect.
+operator's STOP it is skipped. The pellet machine's re-homes never release a stop
+this app made: they are refused until an operator Home or a reconnect.
+
+**The stage can move by itself after a lost connection.** When the CAN connection is
+lost during a move on pellet 2.4.0, reachAQ stops the stage, reconnects and then
+homes it, with nobody asking for it. The log warns `CAN recovery: homing the pellet
+stage by itself after it was stopped (...)` before the home. A stop the dead bus did
+not take is written first on the new connection. Keep clear of the stage until it is
+homed, or cut its power.
+
+To keep the stage stopped until Refresh Hardware instead, turn off **File → Hardware →
+Re-home After CAN Failure** while idle, or set `rehomeAfterCanFailure: false` under
+`hardware:` in `system_configuration.yaml`. A missing key means on, and it is written
+only when off: a release before this setting does not load a file that contains it, so
+turn the setting on again before going back to one.
+
+This applies only when the loss of the connection is the one thing that stopped the
+stage: the CAN interface went down, the adapter was removed, the controller went
+bus-off, or the socket failed. The stage stays stopped, whatever the setting, after:
+
+- the operator's STOP, before, during or after the failure, also while the recovery
+  connects or homes;
+- a move whose acknowledgement did not arrive in time. A cable pulled between the
+  adapter and the board normally shows up as this, not as a lost connection;
+- a board fault or refusal, a failed write or other failure of the command loop, a
+  stalled CAN thread, and lost or garbled frames;
+- a connection lost again during the automatic home: it is tried once per recovery;
+- any stop on pellet 2.3.1, which has no motion timeout to end a home that loses the
+  connection again.
+
+A recovery from a connection lost while nothing was moving homes the stage as before;
+the setting does not change that.
+
+**Apart from that, only a home or reconnect the operator starts after a stop clears
+it**, on every firmware:
+
+- **An automatic CAN recovery while the stage is stopped sends no home.** It ends
+  with `CAN recovery stopped: the pellet stage is stopped (<reason>) and was not
+  homed. Check nothing blocks the axes, then Refresh Hardware to reconnect and home
+  it`, and the connection is closed. If the stop could not be written to the
+  failed bus, the recovery writes it once the bus is back.
+- **A STOP pressed during a connect** ends it with the same message. Nothing moves
+  after the STOP, and the connect does not clear it.
+- **A STOP pressed after Refresh Hardware, a System Mode start or a 3D calibration
+  was started** is not cleared when that action connects the board.
+- **A STOP pressed while a changed motion configuration is being applied** leaves the
+  board connected and stopped: use Hardware Control ▸ Home. If the STOP cut the writes
+  short, the connection is closed instead: use Refresh Hardware.
 
 The maintenance tools (`src/reachaq/pellet_delivery`, `scripts/can_console.py`,
 `src/reachaq/hardware/validate_can_hardware.py`) do not send ESTOP.

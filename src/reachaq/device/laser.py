@@ -332,6 +332,15 @@ class LaserPulseCancelled(RuntimeError):
     """
 
 
+class LaserStreamClockLost(RuntimeError):
+    """A pulse ended because the NI-DAQ input stream, whose clock it ran on, ended.
+
+    A hardware failure, not a cancel: the shutter was closed and the output
+    aborted as soon as it was noticed (NidaqLaserController._watch_stream_clock).
+    Made from its text alone, so that it crosses the laser process's pipe.
+    """
+
+
 class NullLaserController:
     """In-memory laser controller for UI development and tests."""
 
@@ -755,6 +764,7 @@ def make_laser_controller(
     hardware_class=None,
     isolate: Optional[bool] = None,
     on_fault=None,
+    stream_clock=None,
 ) -> LaserControllerProtocol:
     """The controller `configuration`'s backend names; the simulated one for NI in a simulation run.
 
@@ -763,6 +773,10 @@ def make_laser_controller(
     process dies or hangs; `on_fault` is told why that process failed.
     `isolate` False opens it here instead, as the laser process itself does;
     None follows laser_process.isolation_enabled().
+
+    `stream_clock` is the input stream's NidaqStreamClock, which the NI
+    controller, in whichever process it is, watches for a pulse that runs on
+    that clock.
 
     `hardware_class` lets a call site pass the NI class it imported, so tests
     that patch that module attribute keep patching what is constructed. It
@@ -782,6 +796,7 @@ def make_laser_controller(
                 timing_plan=timing_plan,
                 analog_terminal_config=analog_terminal_config,
                 on_fault=on_fault,
+                stream_clock=stream_clock,
             )
         if is_simulation():
             return SimulatedLaserController(configuration)
@@ -793,5 +808,6 @@ def make_laser_controller(
             feedback_reader=feedback_reader,
             timing_plan=timing_plan,
             analog_terminal_config=analog_terminal_config,
+            **({} if stream_clock is None else {"stream_clock": stream_clock}),
         )
     raise RuntimeError(f"Laser backend {backend!r} has no controller to open")
