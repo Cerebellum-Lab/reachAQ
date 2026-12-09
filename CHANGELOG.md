@@ -6,6 +6,8 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.3.2] - 2026-12-08
+
 ### Added
 
 - **File → Hardware → Re-home After CAN Failure**, on by default (`rehomeAfterCanFailure`). When
