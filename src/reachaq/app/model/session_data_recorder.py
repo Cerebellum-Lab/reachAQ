@@ -131,6 +131,11 @@ _IO_ANALOG_VOLTS_FORMULA = "count / 4095 * 3.3 / divider_ratio"
 # Board time between two blocks that came one after the other: two scans 1000 us
 # apart (README, Analog inputs). src/reachaq/session_validation/engine.py states it again.
 _IO_ANALOG_BLOCK_US = 2000
+# A run of missing blocks this long (0.1 s) is data lost, and makes the session incomplete. A shorter
+# one is the board skipping a pair of scans under a late interrupt, and warns.
+_IO_ANALOG_LOST_SPAN_BLOCKS = 50
+# A module sends a periodic GPIO_READ every 100 ms. This long with none is data lost.
+_IO_DIGITAL_LOST_SPAN_S = 1.0
 
 _IO_DIGITAL_CSV_HEADER = (
     "perf_time",
@@ -2819,32 +2824,38 @@ class SessionDataRecorder:
                     )
             ),
         )
+        # A failure to write either IO file fails its source, never the finalization of the session.
+        io_digital_publish_error = ""
         if io_digital_written:
-            atomic_publish_file(
-                streams_dir / "io_digital.csv",
-                # The rows are made anew on each call and never held as a
-                # tuple: the ring can hold millions of them.
-                lambda staged: SessionDataRecorder._write_csv(
-                    staged,
-                    _IO_DIGITAL_CSV_HEADER,
-                    SessionDataRecorder._io_digital_rows(
-                        io_digital,
-                        start_perf=start_perf,
-                        start_wall=start_wall,
-                        frame_timeline=recorded_frame_timeline,
-                        chain_frame_confidence=chain_frame_confidence,
+            try:
+                atomic_publish_file(
+                    streams_dir / "io_digital.csv",
+                    # The rows are made anew on each call and never held as a
+                    # tuple: the ring can hold millions of them.
+                    lambda staged: SessionDataRecorder._write_csv(
+                        staged,
+                        _IO_DIGITAL_CSV_HEADER,
+                        SessionDataRecorder._io_digital_rows(
+                            io_digital,
+                            start_perf=start_perf,
+                            start_wall=start_wall,
+                            frame_timeline=recorded_frame_timeline,
+                            chain_frame_confidence=chain_frame_confidence,
+                        ),
                     ),
-                ),
-                session_dir=session_dir,
-                generation_id=metadata_generation_id,
-            )
+                    session_dir=session_dir,
+                    generation_id=metadata_generation_id,
+                )
+            except Exception as error:
+                logging.getLogger(__name__).exception("streams/io_digital.csv could not be written")
+                io_digital_publish_error = f"io_digital.csv could not be written: {type(error).__name__}: {error}"
         # As for io_digital.csv, an IO session has the file even with no block in
         # it. A spool that failed has none: it cannot be trusted, and the session
         # is finalized without it. The analog source's report is made from the
         # published file, the spool's counts and the session's stops, below.
         io_analog_error = "" if io_analog_snapshot is None else io_analog_snapshot.error
-        io_analog_blocks, io_analog_gap_blocks = _NidaqPerfSummary(0, None, None), 0
-        io_analog_file_error = ""
+        io_analog_blocks, io_analog_gap_blocks, io_analog_longest_gap = _NidaqPerfSummary(0, None, None), 0, 0
+        io_analog_file_error = io_analog_write_error = ""
         if io_analog_error:
             logging.getLogger(__name__).error(
                 "The IO module analog spool failed (%s); streams/io_analog.h5 is not written",
@@ -2854,25 +2865,30 @@ class SessionDataRecorder:
                 name for name, _ in sorted(
                     io_channel_map.get("analog", {}).items(), key=lambda item: item[1])
             )
-            atomic_publish_file(
-                streams_dir / "io_analog.h5",
-                lambda staged: SessionDataRecorder._write_io_analog(
-                    staged,
-                    io_analog_snapshot,
-                    start_perf,
-                    end_perf,
-                    mapper=chain_mapper,
-                    divider_ratio=io_analog_divider_ratio,
-                    modes=io_analog_modes,
-                    channel_names=analog_names,
-                ),
-                session_dir=session_dir,
-                generation_id=metadata_generation_id,
-                validate=SessionDataRecorder._validate_io_analog_h5,
-            )
-            io_analog_blocks, io_analog_gap_blocks, io_analog_file_error = (
-                SessionDataRecorder._io_analog_file_stats(streams_dir / "io_analog.h5")
-            )
+            try:
+                atomic_publish_file(
+                    streams_dir / "io_analog.h5",
+                    lambda staged: SessionDataRecorder._write_io_analog(
+                        staged,
+                        io_analog_snapshot,
+                        start_perf,
+                        end_perf,
+                        mapper=chain_mapper,
+                        divider_ratio=io_analog_divider_ratio,
+                        modes=io_analog_modes,
+                        channel_names=analog_names,
+                    ),
+                    session_dir=session_dir,
+                    generation_id=metadata_generation_id,
+                    validate=SessionDataRecorder._validate_io_analog_h5,
+                )
+            except Exception as error:
+                logging.getLogger(__name__).exception("streams/io_analog.h5 could not be written")
+                io_analog_write_error = f"io_analog.h5 could not be written: {type(error).__name__}: {error}"
+            else:
+                io_analog_blocks, io_analog_gap_blocks, io_analog_file_error, io_analog_longest_gap = (
+                    SessionDataRecorder._io_analog_file_stats(streams_dir / "io_analog.h5")
+                )
         SessionDataRecorder._annotate_tracking_event_files(
             streams_dir / "tracking",
             session_dir=session_dir,
@@ -2989,6 +3005,8 @@ class SessionDataRecorder:
                 blocks=len(io_analog_blocks),
                 gap_blocks=io_analog_gap_blocks,
                 file_error=io_analog_file_error,
+                longest_gap_blocks=io_analog_longest_gap,
+                write_error=io_analog_write_error,
             )
             existing = dict(source_results.get("io_module.analog", {}))
             existing["warnings"] = tuple(dict.fromkeys(
@@ -3004,6 +3022,12 @@ class SessionDataRecorder:
         io_module_failure = SessionDataRecorder._io_module_fault_failure(
             io_module_faults, start_perf=start_perf, end_perf=end_perf,
         )
+        io_module_failure = "; ".join(filter(None, (
+            io_module_failure,
+            io_digital_publish_error,
+            SessionDataRecorder._io_digital_lost_spans(io_digital, start_perf=start_perf, end_perf=end_perf)
+            if io_digital_written else "",
+        )))
         has_digital_source = any(str(source.get("id", "")) == "io_module.digital" for source in source_manifest)
         if io_module_failure and has_digital_source:
             existing = dict(source_results.get("io_module.digital", {}))
@@ -3355,7 +3379,7 @@ class SessionDataRecorder:
         The file is read in slabs, each starting one row early so that the step on
         the edge between two is looked at.
         """
-        count, first, last, missing = 0, None, None, 0
+        count, first, last, missing, longest = 0, None, None, 0, 0
         try:
             with h5py.File(path, "r") as stream:
                 for board in stream.values():
@@ -3375,15 +3399,18 @@ class SessionDataRecorder:
                             step = np.diff(board_us)
                             step = step[known[1:] & known[:-1] & (boot[1:] == boot[:-1])]
                             skipped = step[(step > _IO_ANALOG_BLOCK_US) & (step % _IO_ANALOG_BLOCK_US == 0)]
-                            missing += int((skipped // _IO_ANALOG_BLOCK_US - 1).sum())
+                            lost = skipped // _IO_ANALOG_BLOCK_US - 1
+                            missing += int(lost.sum())
+                            longest = max(longest, int(lost.max())) if lost.size else longest
         except (OSError, ValueError, KeyError) as error:
             logging.getLogger(__name__).warning(
                 "The published io_analog.h5 could not be read back: %s: %s", type(error).__name__, error)
-            return _NidaqPerfSummary(count=0, first=None, last=None), 0, f"{type(error).__name__}: {error}"
-        return _NidaqPerfSummary(count=count, first=first, last=last), missing, ""
+            return _NidaqPerfSummary(count=0, first=None, last=None), 0, f"{type(error).__name__}: {error}", 0
+        return _NidaqPerfSummary(count=count, first=first, last=last), missing, "", longest
 
     @staticmethod
-    def _io_analog_health(snapshot, stops, *, start_perf, end_perf, blocks, gap_blocks, file_error=""):
+    def _io_analog_health(snapshot, stops, *, start_perf, end_perf, blocks, gap_blocks, file_error="",
+                          longest_gap_blocks=0, write_error=""):
         """The failure, warnings and diagnostics of the io_module.analog source.
 
         A stop the stream never came back from is the source's failure, named by board,
@@ -3417,14 +3444,22 @@ class SessionDataRecorder:
                     f"{snapshot.rejected_blocks} analog block(s) did not fit the shape of their "
                     "stream and were not recorded")
             if snapshot.overrun_blocks:
-                warnings.append(
+                failures.append(
                     f"{snapshot.overrun_blocks} analog block(s) were dropped because the disk "
                     "writer fell behind")
-        if file_error:
+        if write_error:
+            failures.append(write_error)
+        elif file_error:
             failures.append(f"io_analog.h5 could not be read back: {file_error}")
         elif not blocks and not (snapshot is not None and snapshot.error):
             failures.append("enabled IO module analog stream saved zero blocks")
-        if gap_blocks:
+        if longest_gap_blocks >= _IO_ANALOG_LOST_SPAN_BLOCKS:
+            # Data lost mid-session, a CAN loss and its recovery for one, makes the session incomplete.
+            failures.append(
+                f"{gap_blocks} analog block(s) missing in board time, the longest run "
+                f"{longest_gap_blocks * _IO_ANALOG_BLOCK_US / 1e6:.3f} s")
+        elif gap_blocks:
+            # A pair of scans the board skipped under a late interrupt costs a block or a few.
             warnings.append(f"{gap_blocks} analog block(s) missing in board time: gaps in the stream")
         for stop in stops:
             perf = _finite_or(stop.get("perf_time"), None)
@@ -3456,6 +3491,23 @@ class SessionDataRecorder:
             "warnings": tuple(warnings),
             "diagnostics": diagnostics,
         }
+
+    @staticmethod
+    def _io_digital_lost_spans(columns, *, start_perf, end_perf) -> str:
+        """The spans of the session in which a module sent no digital read, as the failure of the
+        io_module.digital source, or empty. A module reads its pins every 100 ms, so a span of
+        _IO_DIGITAL_LOST_SPAN_S without one, from the start, between reads or to the end, is data lost.
+        A module with no read at all is sources.contract's to report."""
+        perf = np.asarray(columns["perf_time"], dtype=np.float64)
+        address = np.asarray(columns["board_address"], dtype=np.int64)
+        lost = []
+        for board in np.unique(address).tolist():
+            times = np.sort(perf[address == board])
+            edges = np.concatenate(([start_perf], times, [end_perf]))
+            for gap in np.flatnonzero(np.diff(edges) > _IO_DIGITAL_LOST_SPAN_S).tolist():
+                lost.append(f"board {board} sent no digital reads from {edges[gap] - start_perf:+.3f} s "
+                            f"to {edges[gap + 1] - start_perf:+.3f} s")
+        return "; ".join(lost)
 
     @staticmethod
     def _io_module_fault_failure(notes, *, start_perf, end_perf) -> str:

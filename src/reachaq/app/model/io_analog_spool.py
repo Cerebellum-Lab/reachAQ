@@ -26,6 +26,8 @@ from typing import Optional
 import h5py
 import numpy as np
 
+from reachaq.core.hdf5_inheritance import mark_close_on_exec
+
 logger = logging.getLogger(__name__)
 
 #: How long ``close`` waits for the writer. The NI-DAQ recorder thread is given the same.
@@ -251,6 +253,9 @@ class IoAnalogSpool:
         if self._file is None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             self._file = h5py.File(self._path, "w")
+            # Open for the whole recording, in the process where NI-DAQmx's CEIP client starts
+            # processes, as the NI spool is (hdf5_inheritance says why).
+            mark_close_on_exec(self._file)
         by_group = {}
         for item in batch:
             by_group.setdefault(item[0], []).append(item)

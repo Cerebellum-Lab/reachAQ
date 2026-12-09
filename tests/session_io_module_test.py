@@ -11,6 +11,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -1833,7 +1834,7 @@ def _damaged_analog_file(path, kind):
 
 @pytest.mark.parametrize("kind", ("not_hdf5", "no_such_file", "no_datasets"))
 def test_the_analog_file_read_back_says_when_it_is_damaged_rather_than_raising(tmp_path, kind):
-    blocks, missing, error = SessionDataRecorder._io_analog_file_stats(
+    blocks, missing, error, _ = SessionDataRecorder._io_analog_file_stats(
         _damaged_analog_file(tmp_path / "io_analog.h5", kind))
 
     assert len(blocks) == 0 and missing == 0
@@ -1846,9 +1847,10 @@ def test_the_analog_file_read_back_has_no_error_when_it_is_whole(tmp_path):
 
     _, session_dir = _record(tmp_path, 57, post, recorder_kwargs=_io_hardware())
 
-    blocks, missing, error = SessionDataRecorder._io_analog_file_stats(session_dir / "streams" / "io_analog.h5")
+    blocks, missing, error, longest = SessionDataRecorder._io_analog_file_stats(
+        session_dir / "streams" / "io_analog.h5")
 
-    assert (len(blocks), missing, error) == (3, 1, "")
+    assert (len(blocks), missing, error, longest) == (3, 1, "", 1)
 
 
 def test_an_analog_file_that_cannot_be_read_back_fails_the_source_and_not_the_finalization(
@@ -1900,7 +1902,7 @@ def test_a_stop_outside_the_recorded_window_is_not_this_sessions(tmp_path, perf)
     assert result["sessionComplete"] is True
 
 
-def test_a_stop_found_by_silence_that_resumed_is_a_gap_and_does_not_fail_the_source(tmp_path):
+def test_a_stop_found_by_silence_that_resumed_is_a_gap_whose_lost_blocks_make_it_incomplete(tmp_path):
     def post(recorder):
         _stream(recorder, (1, 2))
         # 250 ms of nothing, then the same boot's blocks come again: the stream never stopped.
@@ -1915,16 +1917,15 @@ def test_a_stop_found_by_silence_that_resumed_is_a_gap_and_does_not_fail_the_sou
         source_manifest=IO_SOURCES)
 
     analog = _sources(result)["io_module.analog"]
-    assert analog["failure"] is None
-    assert analog["persistenceStatus"] == "written"
+    # Not a stop: the stream came back. But the blocks that did not come are in the file as a step of
+    # 296 ms, 147 blocks missing, and data lost mid-session makes the session incomplete.
     assert analog["diagnostics"]["stops"] == []
-    # The blocks that did not come are in the file as a step of 296 ms: 147 blocks missing.
+    assert analog["failure"] == "147 analog block(s) missing in board time, the longest run 0.294 s"
     assert analog["diagnostics"]["gapBlocks"] == 147
     assert analog["gapCount"] == 147
     assert any("came back at board time 300000 us" in warning and "+0.800 s" in warning
                for warning in analog["warnings"]), analog["warnings"]
-    assert result["sessionComplete"] is True
-    assert result["incompleteReasons"] == ()
+    assert result["sessionComplete"] is False
 
 
 def test_small_gaps_warn_but_do_not_make_it_incomplete(tmp_path):
@@ -2157,7 +2158,7 @@ def test_a_module_that_streams_while_stop_closes_the_spool_leaves_the_source_wit
     assert result["sessionComplete"] is True
 
 
-def test_blocks_the_spool_gave_up_or_refused_warn_and_do_not_fail_the_source(tmp_path):
+def test_blocks_the_spool_gave_up_fail_the_source_and_refused_ones_warn(tmp_path):
     project = _project(tmp_path, 62)
     snapshot = _one_block_snapshot(tmp_path, rejected_blocks=3, overrun_blocks=2)
 
@@ -2170,11 +2171,11 @@ def test_blocks_the_spool_gave_up_or_refused_warn_and_do_not_fail_the_source(tmp
     assert analog["diagnostics"]["rejectedBlocks"] == 3
     assert analog["diagnostics"]["overrunBlocks"] == 2
     assert analog["overrunCount"] == 2
-    assert analog["failure"] is None
-    assert len(analog["warnings"]) == 2
-    assert any("3 analog block(s)" in warning and "shape" in warning for warning in analog["warnings"])
-    assert any("2 analog block(s)" in warning and "disk" in warning for warning in analog["warnings"])
-    assert result["sessionComplete"] is True
+    # Blocks dropped because the disk fell behind are data lost mid-session.
+    assert "2 analog block(s)" in analog["failure"] and "disk" in analog["failure"]
+    assert len(analog["warnings"]) == 1
+    assert "3 analog block(s)" in analog["warnings"][0] and "shape" in analog["warnings"][0]
+    assert result["sessionComplete"] is False
 
 
 # --- the clock chain as an event-time tier ---------------------------------------------------
@@ -2744,7 +2745,9 @@ def test_a_mapper_that_raises_when_it_maps_costs_the_session_only_the_tier(tmp_p
     with _analog_h5(session_dir) as published:
         assert np.isnan(published["board_8/instance_0/board_ni_seconds"][:]).all()
         assert published["board_8/instance_0/event_perf_time"][0] == pytest.approx(io_perf)
-    assert _alignment(session_dir)["sessionComplete"] is True
+    # Complete but for the digital stream: one read in 42 s is a span with none.
+    reasons = _alignment(session_dir)["incompleteReasons"]
+    assert reasons and all("no digital reads" in reason for reason in reasons), reasons
 
 
 def test_a_mapper_that_raises_for_the_analog_file_only_leaves_the_analog_rows_at_their_tier(
@@ -2839,3 +2842,82 @@ def test_a_recorded_chain_session_passes_the_board_time_rule(tmp_path):
     rule = next(item for item in report.results if item.rule_id == "events.board_time")
     assert rule.status.value == "pass", rule.message
     assert rule.observed["chain_rows"] == result["boardClockChain"]["applied"]["rows"]
+
+
+# --- Data lost mid-session, and a file that cannot be written ---------------------------------
+
+def test_a_long_run_of_missing_analog_blocks_makes_the_session_incomplete(tmp_path):
+    # A CAN loss and its recovery: 0.1 s and more of the stream is not there.
+    def post(recorder):
+        _stream(recorder, (1, 2, 60, 61))
+
+    result, _ = _record(tmp_path, 91, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES)
+
+    analog = _sources(result)["io_module.analog"]
+    assert analog["diagnostics"]["gapBlocks"] == 57
+    assert "57 analog block(s) missing" in analog["failure"] and "0.114 s" in analog["failure"]
+    assert result["sessionComplete"] is False
+
+
+def test_a_span_with_no_digital_read_makes_the_session_incomplete(tmp_path):
+    def post(recorder):
+        _post_digital(recorder, _digital(0, 10.1, sequence=1), 10.1)
+        _post_digital(recorder, _digital(0, 12.5, sequence=2), 12.5)
+        _post_digital(recorder, _digital(0, 12.9, sequence=3), 12.9)
+
+    result, _ = _record(tmp_path, 92, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES,
+                        end_perf=13.0)
+
+    digital = _sources(result)["io_module.digital"]
+    assert digital["failure"] == "board 8 sent no digital reads from +0.100 s to +2.500 s"
+    assert result["sessionComplete"] is False
+
+
+def test_digital_reads_every_100_ms_lose_nothing(tmp_path):
+    def post(recorder):
+        for tick in range(1, 30):
+            _post_digital(recorder, _digital(0, 10.0 + tick * 0.1, sequence=tick), 10.0 + tick * 0.1)
+
+    result, _ = _record(tmp_path, 93, post, recorder_kwargs=_io_hardware(), source_manifest=IO_SOURCES,
+                        end_perf=13.0)
+
+    assert _sources(result)["io_module.digital"]["failure"] is None
+
+
+@pytest.mark.parametrize("stream", ["io_analog.h5", "io_digital.csv"])
+def test_an_io_file_that_cannot_be_written_fails_its_source_and_not_the_session(tmp_path, monkeypatch, stream):
+    real = recorder_module.atomic_publish_file
+
+    def failing(path, *args, **kwargs):
+        if Path(path).name == stream:
+            raise OSError(28, "No space left on device")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(recorder_module, "atomic_publish_file", failing)
+
+    def post(recorder):
+        _stream(recorder, (1, 2, 3))
+        _post_digital(recorder, _digital(0, 10.5, sequence=1), 10.5)
+
+    result, session_dir = _record(tmp_path, 94, post, recorder_kwargs=_io_hardware(),
+                                  source_manifest=IO_SOURCES)
+
+    source = _sources(result)["io_module.analog" if stream == "io_analog.h5" else "io_module.digital"]
+    assert f"{stream} could not be written: OSError" in source["failure"]
+    assert result["sessionComplete"] is False
+    # The rest of the session is published, and the recorder is free for the next one.
+    assert (session_dir / "streams" / "alignment.json").is_file()
+    assert (session_dir / "streams" / "device.csv").is_file()
+
+
+def test_the_analog_spool_is_not_inherited_by_child_processes(tmp_path):
+    spool = IoAnalogSpool(tmp_path / "capture.h5")
+    try:
+        spool.append(_io_block(10.5, sequence=1), 10.5)
+        deadline = time.monotonic() + 5.0
+        while spool._file is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        handle = spool._file.id.get_vfd_handle()
+        assert not os.get_inheritable(handle)
+    finally:
+        spool.close()
