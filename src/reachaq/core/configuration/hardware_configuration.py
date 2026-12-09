@@ -99,6 +99,7 @@ class HardwareConfiguration:
 hardware_configuration_representer = make_camelize_representer(
     "!HardwareConfiguration",
     omit_when_default=(
+        "rehome_after_can_failure",
         "io_module_enabled",
         "io_module_power_max_on_seconds",
         "io_module_analog_divider_ratio",
