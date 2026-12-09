@@ -6,15 +6,8 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
-## [4.3.2] - 2026-12-08
-
 ### Added
 
-- **File → Hardware → Re-home After CAN Failure**, on by default (`rehomeAfterCanFailure`). When
-  the CAN connection is lost during a move on pellet 2.4.0, the recovery homes the stage by
-  itself, so **the stage can move with nobody asking for it**. Off, it stays stopped until Refresh
-  Hardware. An operator's STOP, every other stop, and pellet 2.3.1 always stay stopped. See
-  `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
 - **Host support for the CAN IO module**, off by default (`hardware.ioModuleEnabled`,
   SocketCAN only). It has not run against a real module yet, and the app has no controls for
   the outputs: they are reached through `HardwareModel.io_outputs`.
@@ -43,6 +36,16 @@ All notable changes to reachAQ are recorded here. The format follows
   See `docs/acquisition/session-recording-and-synchronization.md`.
 - **A USV microphone channel can be validated** against the PXI-6221's single 250 kS/s analog
   input (`nidaqStream.usv`). Nothing records it yet.
+
+## [4.3.2] - 2026-12-08
+
+### Added
+
+- **File → Hardware → Re-home After CAN Failure**, on by default (`rehomeAfterCanFailure`). When
+  the CAN connection is lost during a move on pellet 2.4.0, the recovery homes the stage by
+  itself, so **the stage can move with nobody asking for it**. Off, it stays stopped until Refresh
+  Hardware. An operator's STOP, every other stop, and pellet 2.3.1 always stay stopped. See
+  `docs/linux-install/runtime-configuration.md`, "Pellet stage stop".
 
 ### Changed
 
