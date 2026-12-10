@@ -509,8 +509,14 @@ timed out, or the connection was closed) is ended in the pellet machine too, wit
 `Pellet command ... ended without an acknowledgement (...)`. Until v4.3.2 the machine went on
 waiting for it, and after Refresh Hardware no automatic cycle ever ran again.
 
-The maintenance tools (`src/reachaq/pellet_delivery`, `scripts/can_console.py`,
-`src/reachaq/hardware/validate_can_hardware.py`) do not send ESTOP.
+The maintenance tools `src/reachaq/pellet_delivery` and `scripts/can_console.py` do not send
+ESTOP. `src/reachaq/hardware/validate_can_hardware.py` stops the stage when its `home` is
+interrupted (Ctrl-C, SIGTERM, SIGHUP), fails, or is not acknowledged in time, before it closes
+the bus. The time allowed is the full travel at the axis's homing velocity plus a margin (10 s if
+the board did not report one), or `--listen-seconds` if that is longer. It sends STEPPER_STOP on
+pellet 2.4.0 and ESTOP on older boards, or when the STOP is not acknowledged. It says which: an
+ESTOP latches, and reachAQ's **Hardware Control ▸ Home** or **Refresh Hardware** clears it. Its
+`set-x`, `set-y` and `set-z` only store a position on the board.
 
 The pellet-delivery tool converts moves given in the coordinate system (DCS) only when
 the acquisition app would use that DCS against the active 3D calibration in reachAQ's
