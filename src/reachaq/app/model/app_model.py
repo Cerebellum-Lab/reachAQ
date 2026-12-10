@@ -10247,6 +10247,8 @@ class AppModel(ObservableObject):
         )
         for _ in range(5):
             end_sample_index = ring.current_end_sample_index()
+            if end_sample_index is None:
+                continue
             if end_sample_index <= 0:
                 break
             read = ring.copy_since(end_sample_index - 1, scratch)
