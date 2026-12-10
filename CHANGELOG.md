@@ -36,6 +36,36 @@ All notable changes to reachAQ are recorded here. The format follows
   See `docs/acquisition/session-recording-and-synchronization.md`.
 - **A USV microphone channel can be validated** against the PXI-6221's single 250 kS/s analog
   input (`nidaqStream.usv`). Nothing records it yet.
+- **The pause home is an option, off by default** (`pelletDelivery.homeOnPauseEnabled`). Until
+  now, pausing the running algorithm always homed the pellet stage.
+
+### Changed
+
+- **The periodic pellet home comes between trials.** After 12 loads and retracts
+  (`REACHAQ_LOAD_RETRACT_COUNT_FORCE_HOME`, `0` off) the stage was homed between a LOAD and its
+  SEND, with the pellet on the spoon. It now comes before the next automatic LOAD, waits for the
+  stage to be ready, is refused while a stop holds, and its token is tracked. The operator's
+  Load never starts one.
+- **No automatic pellet motion is tried while the stage is not ready.** While a stop holds
+  (from the moment STOP is pressed) or an axis needs a home, the pellet machine no longer
+  tries an automatic cover, release, retract or drift home; loads and sends already waited.
+  Under a STOP it re-issued a refused RELEASE, COVER or RETRACT on every pose frame, with an
+  ERROR and a traceback each time. It now logs one line when it stops and one when it resumes.
+  A refused automatic cover, release or retract (by the board or the host) is held until the
+  stage is ready again or a pellet command is acknowledged, with one warning.
+
+### Fixed
+
+- **A lost pellet command no longer blocks automatic cycles.** When the CAN command loop gave
+  up on a pellet command, or the CAN reader died, the pellet machine kept waiting for it, and
+  after Refresh Hardware no automatic LOAD, SEND, cover or release ever ran again, with nothing
+  shown. A command that ends without an acknowledgement or a refusal now ends in the pellet
+  machine too, with a warning.
+- **A protocol row's cover policy prepares on the first try.** When the cover had to move,
+  the preparation queued the move and then failed ("Pellet trial was not sent"), and the
+  retry passed without waiting for the move. It now waits for the cover's acknowledgement.
+  See `docs/linux-install/runtime-configuration.md`, "Automatic pellet homes and automatic
+  motion".
 
 ## [4.3.2] - 2026-12-08
 

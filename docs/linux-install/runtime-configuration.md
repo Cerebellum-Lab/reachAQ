@@ -467,6 +467,48 @@ it**, on every firmware:
   board connected and stopped: use Hardware Control ▸ Home. If the STOP cut the writes
   short, the connection is closed instead: use Refresh Hardware.
 
+### Automatic pellet homes and automatic motion
+
+Besides the recovery home above and the session-end home, the pellet machine can home
+the stage by itself in three cases. None of them releases a stop: each is refused while a
+stop holds, until an operator Home or a reconnect.
+
+- **The periodic home, on by default.** After 12 loads and retracts since the last one,
+  the next automatic LOAD is preceded by a home of all three axes: after a trial, before
+  the next LOAD, and never between a LOAD and its SEND. Until v4.3.2 it came between the
+  LOAD and the SEND, with the pellet on the spoon. It waits for the stage to be ready (no
+  stop, no axis needing a home), as the LOAD does; the LOAD is queued after it and runs once
+  it is done. If the home is refused, no LOAD goes either. The operator's Load, Send and
+  Retract never start one, though they count towards the 12. The log says `Periodic pellet
+  home before the next load: ...`. Set the count with `REACHAQ_LOAD_RETRACT_COUNT_FORCE_HOME`
+  in the app's environment; `0` turns it off.
+- **The drift home, off by default.** With **Home On Excessive Drift** on in Preferences
+  (`homeOnExcessiveDriftDistance.enabled` in `system_configuration.yaml`), a measured stage
+  drift above the threshold homes the stage. It waits for the stage to be ready and for the
+  command in flight.
+- **The pause home, off by default.** With `homeOnPauseEnabled: true` under `pelletDelivery:`
+  in `system_configuration.yaml`, pausing the running algorithm homes the stage, as the
+  operator's Home would: it does not wait for the command in flight. It has no Preferences
+  control. Until v4.3.2 a pause always homed the stage.
+
+**While the stage is not ready, nothing automatic is tried.** While a stop holds (from the
+moment STOP is pressed) or an axis needs a home, the pellet machine sends no automatic
+load, send, cover, release, retract or home. It logs `Automatic pellet motion is held: ...`
+once, and `Automatic pellet motion resumed` when the stage is homed. Commands the operator
+gives are not held; the host still refuses motion while a stop holds.
+
+**A refused automatic cover, release or retract is tried once.** Refused by the board or by
+the host (a stop, travel limits), it holds all three, with one warning (`Automatic pellet
+cover, release and retract is held after ...`), until the stage is ready again after not
+being ready (a home after a stop), or until a pellet command is acknowledged, such as the
+operator's Load or Home.
+
+**A lost command no longer blocks automatic cycles.** A pellet command that ends without an
+acknowledgement or a refusal (the CAN command loop gave up on it, the CAN reader died, it
+timed out, or the connection was closed) is ended in the pellet machine too, with a warning
+`Pellet command ... ended without an acknowledgement (...)`. Until v4.3.2 the machine went on
+waiting for it, and after Refresh Hardware no automatic cycle ever ran again.
+
 The maintenance tools (`src/reachaq/pellet_delivery`, `scripts/can_console.py`,
 `src/reachaq/hardware/validate_can_hardware.py`) do not send ESTOP.
 
