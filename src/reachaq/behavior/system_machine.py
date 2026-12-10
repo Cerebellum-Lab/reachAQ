@@ -463,7 +463,7 @@ class SystemMachine(StateMachine):
 
         elif name == props.ALGO_PAUSED:
             algo = self._algorithm
-            if new_value:
+            if new_value and algo.pellet_delivery_config.home_on_pause_enabled:
                 if algo.status != BehaviorAlgoStatus.IDLE:
                     with algo.set_allow_reentrant(True):
                         try:

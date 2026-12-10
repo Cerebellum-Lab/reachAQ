@@ -1,4 +1,3 @@
-import contextlib
 import logging
 import math
 from unittest import mock
@@ -224,30 +223,129 @@ def test_day_limit(machine, mock_system):
     pass
 
 
-@pytest.mark.parametrize("trigger_count", [0, 1, 3])
-def test_force_home_with_load_retract_count_triggered(machine, mock_system, monkeypatch, trigger_count, caplog):
+def _pellet_commands(device):
+    """The pellet commands sent to the device, in order."""
+    names = {"send_home", "load_pellet", "send_pellet", "send_retract", "cover_pellet", "release_pellet"}
+    return [name for name, _args, _kwargs in device.mock_calls if name in names]
+
+
+@pytest.mark.parametrize("trigger_count", [1, 3])
+def test_the_periodic_home_never_comes_between_a_load_and_its_send(machine, mock_system, monkeypatch, trigger_count):
+    """B2-03: it used to home the stage with the pellet on the spoon, between a LOAD and its SEND."""
     pellet_m = machine.pellet
-    algo = machine.algorithm
     monkeypatch.setattr(reachaq.behavior.pellet.pellet_machine,
                         "DEFAULT_LOAD_RETRACT_COUNT_FORCE_HOME", trigger_count)
-    algo.pellet_cover_enabled = True
     pellet_m.state = PelletState.monitoring
-    # before:
-    assert machine._pellet_device.send_home.call_args_list == []
-    caplog.set_level(logging.INFO)
-    #
-    for _ in range(trigger_count - 1):
+    for _ in range(4):
         pellet_m.load_pellet(force=True)
         mock_system.mock_pellet_ack(until_none=True)
+        pellet_m.send_pellet(force=True)
+        mock_system.mock_pellet_ack(until_none=True)
+        pellet_m.move_retract(force=True)
+        mock_system.mock_pellet_ack(until_none=True)
+
+    assert "send_home" not in _pellet_commands(pellet_m._pellet_device), \
+        "the operator's loads, sends and retracts never home by themselves"
+
+
+def _wants_an_automatic_load(machine, monkeypatch):
+    monkeypatch.setattr(machine.algorithm, "can_load_pellet", lambda **kwargs: True)
+    machine.pellet.state = PelletState.monitoring
+
+
+@pytest.mark.parametrize("trigger_count", [0, 1, 3])
+def test_the_periodic_home_goes_after_a_trial_before_the_next_automatic_load(
+    machine, mock_system, monkeypatch, trigger_count, caplog,
+):
+    pellet_m = machine.pellet
+    device = pellet_m._pellet_device
+    monkeypatch.setattr(reachaq.behavior.pellet.pellet_machine,
+                        "DEFAULT_LOAD_RETRACT_COUNT_FORCE_HOME", trigger_count)
+    for _ in range(max(trigger_count, 1)):  # earlier cycles
+        pellet_m.load_pellet(force=True)
+        mock_system.mock_pellet_ack(until_none=True)
+    device.reset_mock()
+    device.send_home.return_value = "home-1"
+    device.load_pellet.return_value = "load-1"
+    _wants_an_automatic_load(machine, monkeypatch)
+    caplog.set_level(logging.INFO)
+
+    pellet_m.environment_changed(caller="pose")
+
+    if trigger_count == 0:
+        assert _pellet_commands(device) == ["load_pellet"], "0 turns the periodic home off"
+        return
+    assert _pellet_commands(device) == ["send_home", "load_pellet"]
+    assert pellet_m._token_move_home == "home-1", "the home's token is tracked"
+    assert pellet_m._api_status_token == "load-1"
+    assert pellet_m.state == PelletState.loading
+    assert "Periodic pellet home" in caplog.text
+    pellet_m._pellet_device_ack_received("home-1")
+    assert pellet_m._token_move_home is None
+    assert pellet_m._api_status_token == "load-1", "the load is still awaited"
+
+
+def test_the_periodic_home_waits_for_the_motion_readiness(machine, mock_system, monkeypatch):
+    pellet_m = machine.pellet
+    device = pellet_m._pellet_device
+    monkeypatch.setattr(reachaq.behavior.pellet.pellet_machine, "DEFAULT_LOAD_RETRACT_COUNT_FORCE_HOME", 1)
     pellet_m.load_pellet(force=True)
     mock_system.mock_pellet_ack(until_none=True)
-    pellet_m.send_pellet(force=True)
-    if trigger_count > 0:
-        assert machine._pellet_device.send_home.call_args_list == [mock.call()]
-        assert f'Forcing a send_home to reset to limits due to load + retract count greater-or-equal than threshold: {2 * trigger_count} vs {trigger_count}' in caplog.text
-    else:
-        assert machine._pellet_device.send_home.call_args_list == []
-        assert "Forcing a send_home to reset to limits" not in caplog.text, "when 0 it's disabled"
+    device.reset_mock()
+    ready = [False]  # an active stop
+    pellet_m.set_motion_readiness_callback(lambda: ready[0])
+    _wants_an_automatic_load(machine, monkeypatch)
+
+    for _ in range(20):
+        pellet_m.environment_changed(caller="pose")
+    assert _pellet_commands(device) == []
+
+    ready[0] = True  # homed
+    pellet_m.environment_changed(caller="pose")
+    assert _pellet_commands(device) == ["send_home", "load_pellet"]
+
+
+def test_a_refused_periodic_home_sends_no_load(machine, mock_system, monkeypatch):
+    pellet_m = machine.pellet
+    device = pellet_m._pellet_device
+    monkeypatch.setattr(reachaq.behavior.pellet.pellet_machine, "DEFAULT_LOAD_RETRACT_COUNT_FORCE_HOME", 1)
+    pellet_m.load_pellet(force=True)
+    mock_system.mock_pellet_ack(until_none=True)
+    device.reset_mock()
+    device.send_home.return_value = None  # the host refused it (a stop)
+    _wants_an_automatic_load(machine, monkeypatch)
+
+    pellet_m.environment_changed(caller="pose")
+
+    assert _pellet_commands(device) == ["send_home"]
+    assert pellet_m._api_status_token is None and pellet_m._token_move_home is None
+
+
+def test_the_drift_and_pause_homes_are_off_by_default():
+    from reachaq.core.configuration.behavior_configuration import BehaviorConfiguration
+
+    config = BehaviorConfiguration()
+    assert config.home_on_excessive_drift_distance.enabled is False
+    assert config.pellet_delivery.home_on_pause_enabled is False
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_pause_homes_the_stage_only_when_enabled(machine, enabled):
+    algo = machine.algorithm
+    device = machine.pellet._pellet_device
+    algo.pellet_delivery_config.home_on_pause_enabled = enabled
+
+    algo.algo_paused = True
+
+    assert device.send_home.call_count == (1 if enabled else 0)
+
+
+def test_a_drift_home_waits_for_the_motion_readiness(machine):
+    pellet_m = machine.pellet
+    pellet_m.set_motion_readiness_callback(lambda: False)
+
+    assert pellet_m.can_move_home() is False
+    assert pellet_m.can_move_home(force=True) is True
 
 
 def test_move_home(machine, mock_system):
@@ -551,15 +649,7 @@ def test_a_refused_release_wakes_prepare_cover_policy_without_waiting_for_the_ti
     pellet_m._covered_state = True
     outcome = []
     token = "release-1"
-
-    def release(*, force=False):
-        # Stands in for the relayed trigger, which returns None, not the
-        # transition's result: prepare_cover_policy would stop at "Could not
-        # queue" before it waits.
-        pellet_m._api_status_token = pellet_m._token_release_pellet = token
-        return True
-
-    pellet_m.release_pellet = release
+    pellet_m._pellet_device.release_pellet.return_value = token
 
     def prepare():
         started = time.monotonic()
@@ -615,21 +705,38 @@ def test_an_automatic_load_asks_the_motion_readiness_and_a_forced_one_does_not(m
 @pytest.mark.parametrize("forced", [False, True])
 def test_only_a_refused_automatic_cover_holds_automatic_covers_until_motion_readiness(machine, forced):
     pellet_m = machine.pellet
-    ready = [False]
+    ready = [True]
     pellet_m.set_motion_readiness_callback(lambda: ready[0])
     pellet_m._covered_state = None
     pellet_m.cover_pellet(force=forced)
     token = pellet_m._token_cover_pellet
     assert token is not None
+    ready[0] = False  # the refusal says an axis needs a home
 
     pellet_m._pellet_device_command_refused(token, refusal=_refusal(token, -1))
 
-    assert pellet_m.can_cover_pellet() is forced, "only an automatic command's refusal holds"
+    assert pellet_m.can_cover_pellet() is False, "nothing automatic goes while motion is not ready"
     assert pellet_m.can_cover_pellet(force=True) is True, "a forced command is never held"
     ready[0] = True  # an acknowledged home
-    assert pellet_m.can_cover_pellet() is True
+    assert pellet_m.can_cover_pellet() is True, "readiness came back: the hold ends"
     ready[0] = False
+    assert pellet_m.can_cover_pellet() is False, "not ready again"
+    ready[0] = True
     assert pellet_m.can_cover_pellet() is True, "the hold ended with the home"
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_only_an_automatic_covers_refusal_holds_while_motion_stays_ready(machine, forced):
+    """A refusal that did not take readiness away (travel, say) still holds an automatic cover."""
+    pellet_m = machine.pellet
+    pellet_m.set_motion_readiness_callback(lambda: True)
+    pellet_m._covered_state = None
+    pellet_m.cover_pellet(force=forced)
+    token = pellet_m._token_cover_pellet
+
+    pellet_m._pellet_device_command_refused(token, refusal=_refusal(token, -1))
+
+    assert pellet_m.can_cover_pellet() is forced
 
 
 def test_a_forced_command_sent_after_an_automatic_cover_does_not_relabel_the_covers_refusal(machine):
@@ -637,13 +744,14 @@ def test_a_forced_command_sent_after_an_automatic_cover_does_not_relabel_the_cov
     pellet_m = machine.pellet
     pellet_m._pellet_device.cover_pellet.return_value = "cover-1"
     pellet_m._pellet_device.release_pellet.return_value = "release-1"
-    ready = [False]
+    ready = [True]
     pellet_m.set_motion_readiness_callback(lambda: ready[0])
     pellet_m._covered_state = None
     pellet_m.cover_pellet()
     assert pellet_m._token_cover_pellet == "cover-1"
     pellet_m.release_pellet(force=True)  # a manual release, sent while the cover is pending
     assert pellet_m._token_release_pellet == "release-1"
+    ready[0] = False  # the refusal says an axis needs a home
 
     pellet_m._pellet_device_command_refused("cover-1", refusal=_refusal("cover-1", -1))
     pellet_m._api_status_token = None  # the release's ack would free the machine; it is not under test
@@ -668,6 +776,7 @@ def test_a_refused_automatic_load_holds_neither_covers_nor_releases(machine, mon
     ready[0] = False  # the refusal says an axis needs a home
 
     pellet_m._pellet_device_command_refused(token, refusal=_refusal(token, -1))
+    ready[0] = True  # homed; a hold would still stand, as readiness was never seen gone
 
     assert pellet_m.can_cover_pellet() is True
     assert pellet_m.can_release_pellet() is True
@@ -678,12 +787,13 @@ def test_a_refused_automatic_release_holds_automatic_covers_as_well(machine, mon
     monkeypatch.setattr(machine.algorithm, "can_cover_pellet", lambda: True)
     monkeypatch.setattr(machine.algorithm, "can_release_pellet", lambda **kwargs: True)
     pellet_m._pellet_device.release_pellet.return_value = "release-1"
-    ready = [False]
+    ready = [True]
     pellet_m.set_motion_readiness_callback(lambda: ready[0])
     pellet_m._covered_state = None
     pellet_m.release_pellet()
     token = pellet_m._token_release_pellet
     assert token == "release-1"
+    ready[0] = False  # the refusal says an axis needs a home
 
     pellet_m._pellet_device_command_refused(token, refusal=_refusal(token, -1))
 
@@ -703,19 +813,20 @@ def test_a_protocol_cover_policy_is_sent_while_a_refused_cover_holds(machine, mo
     monkeypatch.setattr(machine.algorithm, "can_release_pellet", lambda **kwargs: True)
     device.cover_pellet.return_value = "cover-1"
     device.release_pellet.return_value = "release-1"
-    pellet_m.set_motion_readiness_callback(lambda: False)  # an axis needs a home
+    ready = [True]
+    pellet_m.set_motion_readiness_callback(lambda: ready[0])
     pellet_m._covered_state = None
     pellet_m.cover_pellet()
+    assert pellet_m._token_cover_pellet == "cover-1"
+    ready[0] = False  # the refusal says an axis needs a home
     pellet_m._pellet_device_command_refused("cover-1", refusal=_refusal("cover-1", -1))
     assert pellet_m.can_cover_pellet() is False, "an automatic cover is held"
     assert pellet_m.can_release_pellet() is False, "and so is an automatic release"
     device.cover_pellet.reset_mock()
     device.release_pellet.reset_mock()
 
-    # What happens after the command goes out is not under test: the relayed
-    # trigger returns None today, so the call ends in "Could not queue"; once
-    # that is fixed it waits for an ack that never comes (TimeoutError).
-    with contextlib.suppress(PelletDeviceCommandFailed, TimeoutError):
+    # Sent, and then waited for: no ack comes here.
+    with pytest.raises(TimeoutError, match=f"Timed out waiting for protocol cover policy {policy}"):
         pellet_m.prepare_cover_policy(policy, timeout=0.05)
 
     getattr(device, command).assert_called_once()
@@ -762,3 +873,265 @@ def test_a_command_an_estop_stopped_clears_its_token_and_the_machine_is_free_aga
     assert pellet_m._api_status_token is None
     assert pellet_m.can_use_pellet_command(), "the machine must not wedge after a stop"
     assert attr not in pellet_m._servo_token_forced
+
+
+# -- B2-01: a command the hardware lost ends the machine's command --------------------------
+
+@pytest.mark.parametrize("outcome", ["failed", "unknown", "timed_out", "cancelled", None])
+def test_a_command_the_hardware_lost_ends_the_machines_command(machine, caplog, outcome):
+    """B2-01: a lost LOAD kept its token, so no automatic cycle ran again after Refresh Hardware."""
+    pellet_m = machine.pellet
+    device = pellet_m._pellet_device
+    device.load_pellet.return_value = "load-1"
+    outcomes = {"load-1": "pending"}
+    device.command_outcome.side_effect = lambda token: outcomes.get(token, "pending")
+    pellet_m.load_pellet(force=True)
+    pellet_m.environment_changed(caller="pose")
+    assert pellet_m._api_status_token == "load-1", "still running"
+
+    device.load_pellet.return_value = "load-2"  # any next load is still running
+    outcomes["load-1"] = outcome  # None: a token the hardware no longer knows
+    with caplog.at_level(logging.DEBUG, logger="reachaq.behavior.pellet.pellet_machine"):
+        for _ in range(3):
+            pellet_m.environment_changed(caller="pose")
+
+    assert pellet_m._token_pellet_load is None
+    assert pellet_m._api_status_token != "load-1"
+    lost = [r for r in caplog.records if "ended without an acknowledgement" in r.getMessage()]
+    assert len(lost) == 1 and lost[0].levelno == logging.WARNING
+
+
+@pytest.mark.parametrize("outcome", ["pending", "acknowledged", "refused", "stopped"])
+def test_an_outcome_its_own_event_reports_is_left_to_that_event(machine, outcome):
+    """An ack or a refusal reaches the machine as an event, which fires pellet_sent and the holds."""
+    pellet_m = machine.pellet
+    device = pellet_m._pellet_device
+    device.load_pellet.return_value = "load-1"
+    device.command_outcome.side_effect = {"load-1": outcome}.get
+    pellet_m.load_pellet(force=True)
+
+    pellet_m.environment_changed(caller="pose")
+
+    assert pellet_m._api_status_token == "load-1"
+
+
+def test_a_lost_periodic_home_is_ended_as_well(machine):
+    pellet_m = machine.pellet
+    device = pellet_m._pellet_device
+    device.command_outcome.side_effect = {"home-1": "unknown", "load-1": "pending"}.get
+    pellet_m._token_move_home = "home-1"
+    pellet_m._api_status_token = pellet_m._token_pellet_load = "load-1"
+    pellet_m.state = PelletState.loading
+
+    pellet_m.environment_changed(caller="pose")
+
+    assert pellet_m._token_move_home is None
+    assert pellet_m._api_status_token == "load-1"
+
+
+# -- B2-02: nothing automatic is tried while motion is not ready ----------------------------
+
+def _pose_frames(pellet_m, count=100):
+    for _ in range(count):
+        pellet_m.environment_changed(caller="pose")
+
+
+@pytest.mark.parametrize("where", ["in session, cover unknown", "intersession", "ready"])
+def test_while_motion_is_not_ready_no_automatic_cover_release_or_retract_is_tried(machine, caplog, where):
+    """B2-02: under a STOP, every pose frame re-issued a refused RELEASE, COVER or RETRACT."""
+    from reachaq.core.capture import CaptureProcessStatus
+
+    pellet_m = machine.pellet
+    algo = machine.algorithm
+    device = pellet_m._pellet_device
+    pellet_m.set_motion_readiness_callback(lambda: False)  # a stop holds
+    algo.update_pellet_seen(True)
+    algo.update_triangle_seen(True)
+    pellet_m.state = PelletState.monitoring
+    pellet_m._covered_state = False
+    if where == "in session, cover unknown":
+        algo._is_in_session = True
+        algo.capture_status = CaptureProcessStatus.RECORDING
+        pellet_m._covered_state = None
+    elif where == "intersession":
+        algo.system_state = SystemState.intersession
+    device.reset_mock()
+
+    with caplog.at_level(logging.DEBUG, logger="reachaq.behavior.pellet.pellet_machine"):
+        _pose_frames(pellet_m)
+
+    assert _pellet_commands(device) == []
+    held = [r for r in caplog.records if "Automatic pellet motion is held" in r.getMessage()]
+    assert len(held) == 1, "one line when it stops, not one per frame"
+
+
+def _wants(machine, command):
+    """Set the machine up so that the automatic `command` is wanted in monitoring."""
+    pellet_m = machine.pellet
+    algo = machine.algorithm
+    algo.update_pellet_seen(True)
+    algo.update_triangle_seen(True)
+    pellet_m.state = PelletState.monitoring
+    delivery = algo.active_config.pellet_delivery
+    if command == "send_retract":
+        delivery.retract_enabled = True  # wanted whenever not in session
+        algo.pellet_cover_enabled = False
+        pellet_m._covered_state = False
+    else:
+        delivery.retract_enabled = False
+        algo.pellet_cover_enabled = command == "cover_pellet"
+        pellet_m._covered_state = command != "cover_pellet"
+
+
+@pytest.mark.parametrize("command", ["release_pellet", "cover_pellet", "send_retract"])
+def test_a_host_refused_automatic_command_holds_until_readiness_comes_back(machine, caplog, command):
+    """B2-02: a host refusal (None) set no hold, so it was retried on every pose frame."""
+    pellet_m = machine.pellet
+    device = pellet_m._pellet_device
+    ready = [True]
+    pellet_m.set_motion_readiness_callback(lambda: ready[0])
+    _wants(machine, command)
+    device.reset_mock()
+    getattr(device, command).return_value = None  # the host refused it (travel, a stop)
+
+    with caplog.at_level(logging.DEBUG, logger="reachaq.behavior.pellet.pellet_machine"):
+        _pose_frames(pellet_m)
+
+    assert getattr(device, command).call_count == 1
+    held = [r for r in caplog.records if "is held after" in r.getMessage()]
+    assert len(held) == 1 and held[0].levelno == logging.WARNING
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+    ready[0] = False  # stopped
+    _pose_frames(pellet_m, 5)
+    ready[0] = True  # homed
+    _pose_frames(pellet_m, 5)
+    assert getattr(device, command).call_count == 2, "tried once more after readiness came back"
+
+
+def test_an_acknowledged_command_ends_the_hold(machine, mock_system):
+    pellet_m = machine.pellet
+    device = pellet_m._pellet_device
+    pellet_m.set_motion_readiness_callback(lambda: True)
+    _wants(machine, "release_pellet")
+    device.release_pellet.return_value = None
+    _pose_frames(pellet_m, 3)
+    assert device.release_pellet.call_count == 1
+
+    device.release_pellet.return_value = "release-1"
+    device.load_pellet.return_value = "load-1"
+    pellet_m.load_pellet(force=True)  # the operator's Load
+    pellet_m._pellet_device_ack_received("load-1")
+
+    assert device.release_pellet.call_count == 2
+
+
+def test_an_intersession_retract_waits_for_the_command_in_flight(machine):
+    pellet_m = machine.pellet
+    algo = machine.algorithm
+    device = pellet_m._pellet_device
+    algo.system_state = SystemState.intersession
+    pellet_m._api_status_token = pellet_m._token_pellet_load = "load-1"
+    pellet_m.state = PelletState.loading
+    device.reset_mock()
+
+    _pose_frames(pellet_m, 3)
+
+    assert device.send_retract.call_count == 0
+    assert pellet_m._api_status_token == "load-1", "the load's token is not overwritten"
+
+
+# -- B2-04: prepare_cover_policy on the algorithm's own thread ------------------------------
+
+@pytest.fixture
+def algorithm_thread(monkeypatch):
+    """The behaviour algorithm's own handler thread, as the app runs it."""
+    import threading
+
+    monkeypatch.setattr(BehaviorAlgorithm, "_no_handler_thread", False)
+    monkeypatch.setattr(BehaviorAlgorithm, "_handler_thread_queue", (threading.main_thread(), None, []))
+    BehaviorAlgorithm._check_start_thread(thread_lock=threading.RLock())
+    handler_thread = BehaviorAlgorithm._handler_thread_queue[0]
+    assert handler_thread.name == "AlgoHandler" and handler_thread.is_alive()
+    yield handler_thread
+    BehaviorAlgorithm.close_algorithm_handler()
+
+
+class _ServoDevice:
+    def __init__(self, refuse=False):
+        self.calls = []
+        self.refuse = refuse
+
+    def _token(self, name):
+        import uuid
+
+        token = None if self.refuse else uuid.uuid4()
+        self.calls.append((name, token))
+        return token
+
+    def cover_pellet(self):
+        return self._token("cover_pellet")
+
+    def release_pellet(self):
+        return self._token("release_pellet")
+
+
+def _threaded_machine(device):
+    from events import Events
+    from reachaq.behavior.pellet.pellet_machine import PelletMachine
+
+    handler = Events(("ack_received", "command_refused"))
+    return PelletMachine(BehaviorAlgorithm(), handler, device), handler
+
+
+@pytest.mark.parametrize("policy, command", [("cover", "cover_pellet"), ("reveal", "release_pellet")])
+def test_prepare_cover_policy_waits_for_the_moves_ack_and_prepares(algorithm_thread, policy, command):
+    """B2-04: the relayed trigger returns None, so the first call failed after queuing the move."""
+    import threading
+    import time
+
+    device = _ServoDevice()
+    pellet_m, handler = _threaded_machine(device)
+    assert pellet_m.covered_state is None
+    threading.Timer(0.3, lambda: handler.ack_received(device.calls[-1][1])).start()
+
+    started = time.monotonic()
+    pellet_m.prepare_cover_policy(policy, timeout=5)
+    waited = time.monotonic() - started
+
+    assert [name for name, _ in device.calls] == [command]
+    assert waited >= 0.25, "it waited for the move's ack"
+    assert pellet_m._prepared_cover_policy == policy
+    assert pellet_m._api_status_token is None
+
+
+def test_prepare_cover_policy_says_when_the_move_was_not_queued(algorithm_thread):
+    device = _ServoDevice(refuse=True)
+    pellet_m, _handler = _threaded_machine(device)
+
+    with pytest.raises(PelletDeviceCommandFailed, match="Could not queue protocol cover policy cover"):
+        pellet_m.prepare_cover_policy("cover", timeout=1)
+
+    assert [name for name, _ in device.calls] == ["cover_pellet"]
+    assert pellet_m._prepared_cover_policy is None
+
+
+def test_a_lost_cover_ends_prepare_cover_policy_without_waiting_for_the_timeout(algorithm_thread):
+    import time
+
+    device = _ServoDevice()
+    outcomes = {}
+    device.command_outcome = outcomes.get
+    pellet_m, _handler = _threaded_machine(device)
+    original = device.cover_pellet
+
+    def cover():
+        token = original()
+        outcomes[token] = "failed"  # the CAN command loop gave up on it
+        return token
+
+    device.cover_pellet = cover
+    started = time.monotonic()
+    with pytest.raises(PelletDeviceCommandFailed, match="ended without an acknowledgement"):
+        pellet_m.prepare_cover_policy("cover", timeout=10)
+    assert time.monotonic() - started < 5

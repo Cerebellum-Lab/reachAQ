@@ -1,3 +1,4 @@
+import collections
 import math
 import os
 import threading
@@ -24,7 +25,18 @@ from . import PelletState
 logger = get_verbose_logger(__name__)
 
 
+# The periodic home: after this many loads and retracts, the next automatic LOAD is preceded
+# by a home, between trials. 0 turns it off.
 DEFAULT_LOAD_RETRACT_COUNT_FORCE_HOME = int(os.getenv("REACHAQ_LOAD_RETRACT_COUNT_FORCE_HOME", "12"))
+
+# The machine's own command tokens.
+_TOKEN_ATTRS = (
+    "_token_pellet_send", "_token_pellet_load", "_token_cover_pellet",
+    "_token_release_pellet", "_token_move_retract", "_token_move_home",
+)
+# Outcomes a command's own event reports to the machine (an ack or a refusal), or none yet.
+# Any other outcome the hardware reports ends it without one: the command was lost.
+_OUTCOMES_REPORTED_BY_EVENT = frozenset({"pending", "acknowledged", "refused", "stopped"})
 
 
 class PelletLoadFailedEventT(Protocol):
@@ -127,17 +139,23 @@ class PelletMachine(StateMachine):
         self._prepared_embedded_tone = None
         self._prepared_pre_reveal_stimulus = None
         self._command_ack_condition = threading.Condition(threading.RLock())
-        # Refusals seen, and the token fields the last one cleared: a waiter
-        # tells its own command's refusal from its ack by these.
-        self._refusal_count = 0
-        self._last_refused_token_attrs = ()
-        # A refused automatic cover or release holds both until the motion readiness
-        # says an acknowledged home happened (_servo_hold_allows); a forced one never does.
+        # A refused automatic cover, release or retract holds all three until the motion
+        # readiness comes back after going, or a command of this machine is acknowledged
+        # (_servo_hold_allows); a forced one never holds.
         self._servo_reissue_held = False
-        # Whether each pending cover or release was sent forced, by its token's attribute
-        # name. An entry lives exactly as long as its token, so a command sent later
-        # cannot relabel an earlier one's refusal.
+        self._hold_saw_not_ready = False
+        # Whether each pending cover, release or retract was sent forced, by its token's
+        # attribute name. An entry lives exactly as long as its token, so a command sent
+        # later cannot relabel an earlier one's refusal.
         self._servo_token_forced: dict = {}
+        # The motion readiness last seen, so that a change is logged once, not per frame.
+        self._motion_was_ready: Optional[bool] = None
+        # For prepare_cover_policy: covers and releases sent, the last token of each, and
+        # the commands that ended without an ack (refused, or lost), as (sequence, token, how).
+        self._servo_sends = 0
+        self._last_servo_token: dict = {}
+        self._ended_unacknowledged = collections.deque(maxlen=32)
+        self._ended_sequence = 0
 
         self.machine = Machine(
             model=[self],
@@ -169,9 +187,31 @@ class PelletMachine(StateMachine):
         self._api_status_token = self._token_move_home = token
         self.post_event_content(ApiEventKind.pelletHomeBegin, data=dict(context=token))
 
+    def _periodic_home(self):
+        """Home the stage before this automatic LOAD, once the loads and retracts since the
+        last periodic home reach the threshold: between trials, never between a LOAD and its
+        SEND. Its token is tracked; the LOAD is queued after it and runs once it is done.
+        A forced (operator's) LOAD is never preceded by one."""
+        count = self._load_retract_current_count
+        threshold = DEFAULT_LOAD_RETRACT_COUNT_FORCE_HOME
+        if not 0 < threshold <= count:
+            return
+        logger.notice("Periodic pellet home before the next load: %s loads and retracts since the "
+                      "last one (REACHAQ_LOAD_RETRACT_COUNT_FORCE_HOME=%s)", count, threshold)
+        with self._algorithm.set_allow_reentrant(True):
+            token = self._pellet_device.send_home()
+        if token is None:
+            raise PelletDeviceCommandFailed("the periodic pellet home was refused")
+        self._token_move_home = token
+        self._load_retract_current_count = 0
+        self.post_event_content(ApiEventKind.pelletHomeReset, data=dict(cycles=count))
+        self.post_event_content(ApiEventKind.pelletHomeBegin, data=dict(context=token))
+
     def _before_load_pellet(self, *, reason: str="NA", force: bool=False, use_any_cam: bool=False):
         logger.verbose("before_load_pellet: force=%s use_any_cam=%s reason=%s",
                        force, use_any_cam, reason)
+        if not force:
+            self._periodic_home()
         token = self._pellet_device.load_pellet()
         if token is None:
             raise PelletDeviceCommandFailed
@@ -188,19 +228,6 @@ class PelletMachine(StateMachine):
         guard = self._send_guard_callback
         if guard is not None:
             guard()
-
-        # check for auto-home when load+retract counts >= threshold:
-        tot_count = self._load_retract_current_count
-        trigger_count = DEFAULT_LOAD_RETRACT_COUNT_FORCE_HOME
-        if 0 < trigger_count <= tot_count:
-            # eventual todo: use a configuration value for the threshold
-            logger.notice("Forcing a send_home to reset to limits due to load + retract "
-                          "count greater-or-equal than threshold: %s vs %s", self._load_retract_current_count,
-                          trigger_count)
-            self._load_retract_current_count = 0
-            self._event_manager.post_event_content(ApiEventKind.pelletHomeReset, data=dict(cycles=tot_count))
-            with algo.set_allow_reentrant(True):
-                self._pellet_device.send_home()
 
         # apply the pellet cover or release here right before sending
         # use can_cover which checks for both cover_pellet_enabled AND pellet_delivery_enabled:
@@ -233,8 +260,11 @@ class PelletMachine(StateMachine):
     def _before_cover_pellet(self, *, force: bool=False):
         token = self._pellet_device.cover_pellet()
         if token is None:
-            raise PelletDeviceCommandFailed
+            self._hold_after_host_refusal("cover", force)
+            raise PelletDeviceCommandFailed("the pellet cover was refused")
         self._servo_token_forced["_token_cover_pellet"] = bool(force)
+        self._last_servo_token["_token_cover_pellet"] = token
+        self._servo_sends += 1
         self._api_status_token = self._token_cover_pellet = token
         self._covered_state = True
         self.post_event_content(ApiEventKind.pelletCoverBegin, data=dict(context=token))
@@ -242,14 +272,18 @@ class PelletMachine(StateMachine):
     def _before_release_pellet(self, *, force: bool=False):
         token = self._pellet_device.release_pellet()
         if token is None:
-            raise PelletDeviceCommandFailed
+            self._hold_after_host_refusal("release", force)
+            raise PelletDeviceCommandFailed("the pellet release was refused")
         self._servo_token_forced["_token_release_pellet"] = bool(force)
+        self._last_servo_token["_token_release_pellet"] = token
+        self._servo_sends += 1
         self._api_status_token = self._token_release_pellet = token
         self._covered_state = False
         self.post_event_content(ApiEventKind.pelletReleaseBegin, data=dict(context=token))
 
     def can_move_home(self, *, force: bool=False):
-        can = force or self.can_use_pellet_command()
+        # An automatic (drift) home waits for the motion readiness as well; the operator's does not.
+        can = force or (self.can_use_pellet_command() and self._motion_ready())
         if can != self._prev_can_home:
             self._prev_can_home = can
         return can
@@ -261,8 +295,8 @@ class PelletMachine(StateMachine):
             can_use
             and self._algorithm.can_load_pellet(pellet_state=self._state, use_any_cam=use_any_cam)
         )
-        if can and not force and self._motion_readiness_callback is not None:
-            can = bool(self._motion_readiness_callback())
+        if can and not force:
+            can = self._motion_ready()
         if can != self._prev_can_load:
             self._prev_can_load = can
         return can
@@ -299,27 +333,37 @@ class PelletMachine(StateMachine):
             self._prepared_cover_policy = policy
             return
         trigger = self.cover_pellet if expected else self.release_pellet
-        refusals_before = self._refusal_count
-        if not trigger(force=True):
+        token_attr = "_token_cover_pellet" if expected else "_token_release_pellet"
+        sends_before = self._servo_sends
+        ended_before = self._ended_sequence
+        # A relayed trigger returns None, whatever the transition did: run it to its end
+        # on the algorithm's thread, then see whether it sent a command.
+        with BehaviorAlgorithm.set_put_func_call_mode(True):
+            trigger(force=True)
+        token = self._last_servo_token.get(token_attr)
+        if self._servo_sends == sends_before or token is None:
             raise PelletDeviceCommandFailed(
                 f"Could not queue protocol cover policy {policy}"
             )
-        token_attr = "_token_cover_pellet" if expected else "_token_release_pellet"
         deadline = time.monotonic() + float(timeout)
         with self._command_ack_condition:
-            while getattr(self, token_attr) is not None:
+            while getattr(self, token_attr) == token:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
                         f"Timed out waiting for protocol cover policy {policy}"
                     )
-                self._command_ack_condition.wait(remaining)
-            if (
-                self._refusal_count != refusals_before
-                and token_attr in self._last_refused_token_attrs
-            ):
+                self._command_ack_condition.wait(min(remaining, 0.1))
+                self._end_lost_commands(only=token)
+            ended = next((how for sequence, ended, how in self._ended_unacknowledged
+                          if sequence > ended_before and ended == token), None)
+            if ended == "refused":
                 raise PelletDeviceCommandFailed(
                     f"Pellet board refused the protocol cover policy {policy}"
+                )
+            if ended is not None:
+                raise PelletDeviceCommandFailed(
+                    f"The protocol cover policy {policy} ended without an acknowledgement ({ended})"
                 )
         self._prepared_cover_policy = policy
 
@@ -396,23 +440,64 @@ class PelletMachine(StateMachine):
             self._prev_can_release = can
         return can
 
+    def can_move_retract(self, *, force: bool=False):
+        return force or self._servo_hold_allows()
+
     def can_use_pellet_command(self):
         return self._api_status_token is None
 
-    def _servo_hold_allows(self) -> bool:
-        """Whether an automatic cover or release is free to go.
+    def _motion_ready(self) -> bool:
+        """The motion readiness (no stop, no axis needing a home), True when none is installed.
 
-        A refused one holds both until the motion readiness says the board will
-        accept automatic motion again (an acknowledged home), or at once when no
-        readiness is installed.
+        A change is logged once: while it is gone, no automatic motion is tried at all.
         """
-        if not self._servo_reissue_held:
-            return True
         readiness = self._motion_readiness_callback
-        if readiness is None or readiness():
-            self._servo_reissue_held = False
+        ready = True if readiness is None else bool(readiness())
+        was_ready, self._motion_was_ready = self._motion_was_ready, ready
+        if ready != was_ready and was_ready is not None or (was_ready is None and not ready):
+            if ready:
+                logger.info("Automatic pellet motion resumed: the stage is ready")
+            else:
+                logger.warning("Automatic pellet motion is held: the stage is stopped or an axis "
+                               "needs a home. It resumes once the stage is homed")
+        return ready
+
+    def _servo_hold_allows(self) -> bool:
+        """Whether an automatic cover, release or retract is free to go.
+
+        Never while the motion readiness is gone. A refused one (by the board or the host)
+        also holds all three until the readiness comes back after going (a home after a
+        stop), or a command of this machine is acknowledged; at once when no readiness is
+        installed.
+        """
+        ready = self._motion_ready()
+        if not self._servo_reissue_held:
+            return ready
+        if not ready:
+            self._hold_saw_not_ready = True
+            return False
+        if self._motion_readiness_callback is None or self._hold_saw_not_ready:
+            self._end_reissue_hold("the stage is ready again")
             return True
         return False
+
+    def _hold_reissue(self, why: str) -> None:
+        if not self._servo_reissue_held:
+            logger.warning("Automatic pellet cover, release and retract is held after %s. It resumes "
+                           "after the stage is homed, or once a pellet command is acknowledged", why)
+        self._servo_reissue_held = True
+        self._hold_saw_not_ready = False
+
+    def _end_reissue_hold(self, why: str) -> None:
+        if self._servo_reissue_held:
+            logger.info("Automatic pellet cover, release and retract resumed: %s", why)
+        self._servo_reissue_held = False
+        self._hold_saw_not_ready = False
+
+    def _hold_after_host_refusal(self, what: str, force: bool) -> None:
+        """The host refused an automatic cover, release or retract (the device returned None)."""
+        if not force:
+            self._hold_reissue(f"the host refused a {what}")
 
     def pellet_seen(self, seen: bool):
         self.environment_changed(seen, caller="pellet_seen", is_from_inference=True)
@@ -427,7 +512,9 @@ class PelletMachine(StateMachine):
                     self.cover_pellet()
         token = self._pellet_device.send_retract()
         if token is None:
-            raise PelletDeviceCommandFailed
+            self._hold_after_host_refusal("retract", force)
+            raise PelletDeviceCommandFailed("the pellet retract was refused")
+        self._servo_token_forced["_token_move_retract"] = bool(force)
         self._api_status_token = self._token_move_retract = token
         self.post_event_content(ApiEventKind.pelletRetractBegin, data=dict(context=token))
         self._load_retract_current_count += 1
@@ -470,6 +557,7 @@ class PelletMachine(StateMachine):
 
         elif token == self._token_move_retract:
             self._token_move_retract = None
+            self._servo_token_forced.pop("_token_move_retract", None)
             api_evt = ApiEventKind.pelletRetractEnd
 
         elif token == self._token_move_home:
@@ -486,6 +574,8 @@ class PelletMachine(StateMachine):
 
         if api_evt is not None:
             self.post_event_content(api_evt, data=dict(context=token))
+        # The board took a command of this machine again.
+        self._end_reissue_hold("a pellet command was acknowledged")
 
         with self._command_ack_condition:
             self._command_ack_condition.notify_all()
@@ -509,40 +599,72 @@ class PelletMachine(StateMachine):
         presented no pellet, a refused release revealed nothing. The command
         stopped part way, so a cover or release step may not have run.
 
-        A refused automatic cover or release also holds both until the motion
-        readiness says an acknowledged home happened: under E-stop the board
+        A refused automatic cover, release or retract also holds all three until the
+        motion readiness comes back (_servo_hold_allows): under E-stop the board
         refuses every servo move, and the same command went out on each frame.
         """
         if token is None:
             return
-        attrs = [
-            attr for attr in (
-                "_token_pellet_send", "_token_pellet_load", "_token_cover_pellet",
-                "_token_release_pellet", "_token_move_retract", "_token_move_home",
-            )
-            if getattr(self, attr) == token
-        ]
-        was_api_token = token == self._api_status_token
-        if not attrs and not was_api_token:
+        if not self._end_unacknowledged(token, "refused"):
             logger.debug("ignoring pellet refusal of an external command. token=%r", token)
             return
         # Below ERROR, which would land in the footer over the operator notice.
         logger.warning("pellet command refused: token=%s %s", token, getattr(refusal, "message", refusal))
+
+    def _end_unacknowledged(self, token, how: str) -> bool:
+        """End this machine's command of `token`, which will never be acknowledged.
+
+        False when the token is none of this machine's.
+        """
+        attrs = [attr for attr in _TOKEN_ATTRS if getattr(self, attr) == token]
+        was_api_token = token == self._api_status_token
+        if not attrs and not was_api_token:
+            return False
         with self._command_ack_condition:
-            # Cleared under the lock with the count, so a waiter that sees its
-            # token gone also sees the refusal.
+            # Cleared under the lock with the record, so a waiter that sees its
+            # token gone also sees how it ended.
             for attr in attrs:
                 setattr(self, attr, None)
-                # The refused command's own flag. None: not a cover or release.
+                # The command's own flag. None: not a cover, release or retract.
                 forced = self._servo_token_forced.pop(attr, None)
                 if forced is False:
-                    self._servo_reissue_held = True
+                    self._hold_reissue(f"a {attr[len('_token_'):].replace('_', ' ')} was {how}")
             if was_api_token:
                 self._api_status_token = None
             self._covered_state = None
-            self._refusal_count += 1
-            self._last_refused_token_attrs = tuple(attrs)
+            self._ended_sequence += 1
+            self._ended_unacknowledged.append((self._ended_sequence, token, how))
             self._command_ack_condition.notify_all()
+        return True
+
+    def _end_lost_commands(self, *, only=None) -> None:
+        """End the commands of this machine that the hardware gave up on (B2-01).
+
+        A command lost to a CAN command-loop failure, a dead reader, a timeout or a
+        teardown gets no ack and no refusal: without this, its token would hold the
+        machine, and no automatic cycle would run again, after a reconnect too. Acks and
+        refusals still come as events, which fire pellet_sent and the holds.
+        """
+        outcome_of = getattr(self._pellet_device, "command_outcome", None)
+        if outcome_of is None:
+            return
+        tokens = {only} if only is not None else (
+            {getattr(self, attr) for attr in _TOKEN_ATTRS} | {self._api_status_token})
+        tokens.discard(None)
+        for token in tokens:
+            try:
+                outcome = outcome_of(token)
+            except Exception:
+                logger.exception("Could not read the outcome of pellet command %s", token)
+                continue
+            if outcome is not None and not isinstance(outcome, str):
+                continue  # not an outcome this machine understands
+            if outcome in _OUTCOMES_REPORTED_BY_EVENT:
+                continue
+            how = outcome or "unknown to the hardware"
+            if self._end_unacknowledged(token, how):
+                logger.warning("Pellet command %s ended without an acknowledgement (%s): the pellet "
+                               "machine no longer waits for it", token, how)
 
     @property
     def pellet_send_end_perf_c(self) -> float:
@@ -649,6 +771,7 @@ class PelletMachine(StateMachine):
                 algo.system_state, algo.intersession_state, algo.pellet_presence_age, self._covered_state,
             )
 
+        self._end_lost_commands()
         perf_now = get_perf_now()
         cur_state = self._state
         can_use_command = self.can_use_pellet_command()
@@ -670,8 +793,9 @@ class PelletMachine(StateMachine):
             and cur_state != PelletState.retract
             and algo.can_retract_pellet(pellet_state=cur_state)
         ):
-            with algo.set_allow_reentrant(True):
-                self.move_retract()
+            if can_use_command:  # never over a command in flight: its token would be lost
+                reason = "move_retract_when_intersession"
+                self.__run_automatic(self.move_retract, reason)
             return
 
         if cur_state in {PelletState.loading, PelletState.retract, PelletState.home}:
@@ -721,11 +845,20 @@ class PelletMachine(StateMachine):
 
         if action is not None:
             logit()
+            self.__run_automatic(action, reason)
             with algo.set_allow_reentrant(True):
-                action()
                 if self._state in {PelletState.covering, PelletState.releasing}:
                     self.state = cur_state
                     # put back immediatelly cur_state after cover/release,
+
+    def __run_automatic(self, action, reason: str) -> None:
+        """Run an automatic step. A refused one is logged once here, without a traceback: the
+        refusal holds it (cover, release, retract) or the motion readiness does (load, send)."""
+        with self._algorithm.set_allow_reentrant(True):
+            try:
+                action()
+            except PelletDeviceCommandFailed as error:
+                logger.warning("Automatic pellet step %s was not sent: %s", reason, error or "refused")
 
     # region State Machine Requirements
     # Methods required for model_override=True to work.
@@ -743,7 +876,7 @@ class PelletMachine(StateMachine):
     def may_move_home(self):
         """May move home"""
 
-    def move_retract(self):
+    def move_retract(self, *, force: bool=False):
         """Trigger a move to "retract" position"""
 
     def may_move_retract(self):
@@ -852,6 +985,7 @@ class PelletMachine(StateMachine):
                 source="*",
                 dest=PelletState.retract,
                 before=_before_move_retract,
+                conditions=can_move_retract,
             ),
         ]
     )

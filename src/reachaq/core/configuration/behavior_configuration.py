@@ -101,6 +101,9 @@ class PelletDeliveryConfiguration:
 
     auto_correct_motors_drift: bool = False  # attempt "live" motor drift correction -- DISABLED in code
 
+    home_on_pause_enabled: bool = False
+    """If enabled: pausing the running algorithm homes the pellet stage (an automatic home)"""
+
     use_triangle_pellet_distance_too_far: bool = False
     """If enabled then a triangle-pellet too far distance also trigger a load-pellet"""
     triangle_pellet_expected_distance: float = 5  # mm
