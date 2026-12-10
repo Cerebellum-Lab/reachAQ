@@ -1275,6 +1275,8 @@ class AppModel(ObservableObject):
         #: latest start came while it was; see _on_nidaq_monitor_property_changed.
         self._nidaq_domain_start_active = False
         self._nidaq_stream_started_by_domain = False
+        # What the stream's status was before it hung, for when it delivers again.
+        self._nidaq_status_before_hang = None
         #: Why the loaded configuration's NI-DAQ plan was refused, or empty.
         #: While set, the stream has no channels and reads BLOCKED with it,
         #: until Edit DAQ Ports saves a plan that builds.
@@ -12257,6 +12259,7 @@ class AppModel(ObservableObject):
             # It says "starting" again, over whatever an Idle stream said
             # since the domain began.
             self._nidaq_stream_started_by_domain = self._nidaq_domain_start_active
+            self._nidaq_status_before_hang = None
             if self._nidaq_stream_started_by_domain:
                 self._set_subsystem_status(
                     SubsystemId.NIDAQ_STREAM,
@@ -12266,7 +12269,13 @@ class AppModel(ObservableObject):
             else:
                 self._begin_subsystem_start(SubsystemId.NIDAQ_STREAM)
         elif name == monitor.IS_RUNNING:
-            if value:
+            if value and self._nidaq_status_before_hang is not None:
+                # A stream that hung delivers again. It is what it was, also in
+                # System Mode, whose domain wrote the status and is long done.
+                before, self._nidaq_status_before_hang = self._nidaq_status_before_hang, None
+                self._set_subsystem_status(
+                    SubsystemId.NIDAQ_STREAM, before.state, reason=before.reason)
+            elif value:
                 # Not while the domain runs: an Idle start that turns ready
                 # then is about to be replaced, and its READY stood through
                 # the fresh start. Nor for the domain's own start, whose
@@ -12292,6 +12301,11 @@ class AppModel(ObservableObject):
                     reason="NI-DAQ stream stopped",
                 )
         elif name == monitor.ERROR_MESSAGE and value:
+            if monitor.is_stalled:
+                current = self._acquisition.subsystems.get(SubsystemId.NIDAQ_STREAM)
+                if current is not None and current.state in (
+                        SubsystemState.READY, SubsystemState.BLOCKED):
+                    self._nidaq_status_before_hang = current
             self._set_subsystem_status(
                 SubsystemId.NIDAQ_STREAM,
                 SubsystemState.FAILED,
@@ -13431,7 +13445,9 @@ class AppModel(ObservableObject):
     def _nidaq_tone_is_authoritative(self, channel: str) -> bool:
         monitor = self._nidaq_signal_monitor
         return bool(
-            monitor.is_running
+            # A stream that hangs stays the source: it may deliver again, and a
+            # trial must not change source under way.
+            (monitor.is_running or monitor.is_stalled)
             and any(
                 configured.name == channel
                 for configured in monitor.configuration.channels

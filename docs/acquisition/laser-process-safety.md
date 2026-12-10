@@ -62,6 +62,10 @@ command are written on demand, so neither needs the stopped clock.
 | it is stopped or restarted | marked before the worker is asked to stop | 9 ms |
 | its worker stalls, or its clock is lost, with no error | no stamp for 0.5 s (or five reads, if those are longer) | 0.49-0.51 s |
 
+reachAQ reports such a stall to the operator later than the laser acts on it: once the stream
+has read as lost for a further 2 s, it is shown as failed, as after a worker's failure. A
+recording goes on, with an alert. If samples resume, it reads as running again.
+
 **The worst case is about 0.5 s from the failure to the shutter's write.** The real
 driver's write comes on top, about a millisecond. The command's reset follows the
 abort: 24-40 ms on christielab10 for an ordinary cancel.
