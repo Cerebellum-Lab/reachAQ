@@ -53,9 +53,28 @@ All notable changes to reachAQ are recorded here. The format follows
   ERROR and a traceback each time. It now logs one line when it stops and one when it resumes.
   A refused automatic cover, release or retract (by the board or the host) is held until the
   stage is ready again or a pellet command is acknowledged, with one warning.
+- **`qualify_pellet_firmware.py --skip-reboot` no longer passes.** The skipped reboot is in the
+  record as a failed check, and the tool exits 1.
 
 ### Fixed
 
+- **A hung NI-DAQ read is shown as a failed stream.** When the driver's read neither returned
+  nor raised, the stream kept reading as running. It is now shown as failed after 2.5 s
+  without samples, with an alert during a recording, which goes on. If samples resume, it reads
+  as running again. The laser's own shutdown on a lost stream is unchanged.
+- **A NI-DAQ worker killed in the middle of a write no longer spoils later streams.** Until
+  reachAQ was restarted, every later stream delivered no samples to the graphs and the
+  recording, and a laser feedback read or a cleared graph could wait for ever.
+- **`qualify_laser_kill.py` no longer passes on a reader that saw nothing.** A reader on the
+  wrong or an unplugged input reads 0 V, as a safe output does, and the tool said it was safe to
+  reconnect. It now needs the commanded level seen at least once and at least one row with a
+  verdict; a run of only refused-by-design rows fails.
+- **`validate_can_hardware.py` stops the stage.** A home with no answer exited 0, and Ctrl-C
+  during one left the stage moving. Both now stop it (STOP on pellet 2.4.0, otherwise ESTOP)
+  before the bus closes, and fail. `version` and `discover` fail when nothing answers.
+- **`qualify_pellet_firmware.py` no longer passes a check it did not make.** It refuses
+  `--pulses` below 1, and fails when CAN health was not measured or when the board did not
+  acknowledge a tone.
 - **A lost pellet command no longer blocks automatic cycles.** When the CAN command loop gave
   up on a pellet command, or the CAN reader died, the pellet machine kept waiting for it, and
   after Refresh Hardware no automatic LOAD, SEND, cover or release ever ran again, with nothing
