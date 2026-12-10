@@ -127,7 +127,8 @@ The Hardware Status panel and the log show `laser process failed: <reason>`:
   leaves them until the reset process reopens them. Whether a reopen actually
   resets a command left by a killed process is what the laser kill test
   (`src/reachaq/hardware/qualify_laser_kill.py`) measures on the rig; it has not
-  been run yet.
+  been run yet. It says it is safe to reconnect only if its reader showed the
+  commanded level at least once and at least one row gave a verdict.
 - **reachAQ and the laser process dying together** (power loss, a kernel
   panic, both killed at once). Only a hardware interlock covers that. It is
   roadmap Phase 2, sized by the kill test.

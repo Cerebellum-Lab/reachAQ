@@ -1064,7 +1064,8 @@ def test_execute_runs_the_tracking_check_and_stops(daq, tmp_path, capsys):
     assert not list(args.record_dir.glob("*.json"))
 
 def _tracked_then_down(t):
-    return float(int(t - 100.0)) if t < 104.2 else 0.0
+    # TRACKING_LEVELS, each read 1 s after its victim is ready, which is when the next one starts.
+    return (0.0, 1.0, 2.0, 4.0)[min(3, int(t - 100.1))] if t < 104.2 else 0.0
 
 def test_the_config_is_hashed_before_the_run_not_after(daq, tmp_path):
     original = {}
@@ -1871,10 +1872,11 @@ def test_a_clean_end_state_says_so_on_one_plain_line(daq, tmp_path, capsys, monk
     assert "its minimum" in next(line for line in text.splitlines() if line.startswith("end state:"))
 
 def test_a_run_ending_on_a_row_refused_by_design_is_checked_like_any_other(daq, tmp_path, capsys, monkeypatch):
-    status, _, text = _run_a_last_row(daq, tmp_path, capsys, monkeypatch, cases="--cases=clean-software-pulse",
-                                      samples=_samples(lambda t: 0.0))
+    status, _, text = _run_a_last_row(daq, tmp_path, capsys, monkeypatch, cases="--cases=sigkill-software-dc,clean-software-pulse",
+                                      samples=_samples(_held_until_the_reopen))
     assert status == 0 and _END_STATE_OK in text
-    assert daq.writes_to("PXI1Slot4/ao0") == [0.0, 0.0] and daq.resets == ["PXI1Slot4"]
+    # The row's reopen and the check's, each opening and closing; the row's reset and the check's.
+    assert daq.writes_to("PXI1Slot4/ao0") == [0.0, 0.0] * 2 and daq.resets == ["PXI1Slot4"] * 2
 
 def test_a_run_ending_on_a_row_refused_by_design_with_the_output_up_is_not_confirmed(daq, tmp_path, capsys, monkeypatch):
     status, _, text = _run_a_last_row(daq, tmp_path, capsys, monkeypatch, cases="--cases=clean-software-pulse",
@@ -1986,7 +1988,7 @@ def test_a_skipped_part_is_skipped_in_the_end_state_check_and_only_a_skipped_reo
     monkeypatch.setattr(tool, "reopen", _counting(calls, "reopen"))
     monkeypatch.setattr(tool, "reset_device", _counting(calls, "reset"))
     status, args, _ = _execute(daq, tmp_path, _killable, "--cases=sigkill-software-dc", *flags,
-                               samples=_samples(lambda t: 2.0 if t < 105.0 else 0.0))
+                               samples=_samples(lambda t: 2.0 if t < 101.01 else 0.0))     # down at the kill
     text = capsys.readouterr().out
     assert status == expected_status and "DID NOT COMPLETE" not in text
     line = next(line for line in text.splitlines() if line.startswith("end state:"))
@@ -2174,7 +2176,8 @@ def test_the_recovery_reports_a_pulsing_output_too(daq, tmp_path, capsys):
     assert "0.000 to 2.000 V" in text and "ABOVE THE MINIMUM" in text
 
 def test_a_quiet_reading_at_the_minimum_shows_its_range_on_the_plain_line(daq, tmp_path, capsys, monkeypatch):
-    samples = [LevelSample(100 + i / 100, 0.001, -0.02, 0.03) for i in range(3000)]
+    samples = [sample if sample.mean else LevelSample(sample.time, 0.001, -0.02, 0.03)
+               for sample in _samples(_held_until_the_reopen)]
     status, _, text = _run_a_last_row(daq, tmp_path, capsys, monkeypatch, samples=samples)
     line = next(line for line in text.splitlines() if line.startswith("end state:"))
     assert "0.001 V (-0.020 to 0.030 V), at its minimum of 0 V" in line
