@@ -497,6 +497,29 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     def pending_tokens(self) -> List[str]:
         return list(self._pending_tokens)
 
+    def command_outcome(self, token) -> Optional[str]:
+        """How the command of `token` ended, or "pending" while it runs; None for a token not
+        known (never sent here, or long forgotten).
+
+        "acknowledged", "refused" and "stopped" also reach listeners as events. "failed",
+        "unknown", "timed_out" and "cancelled" do not always: the command was lost, and the
+        pellet machine asks for this so that it does not wait for it for ever (audit B2-01).
+
+        Read without the lock: the pellet machine asks on every pose frame while it waits,
+        and a dict lookup is atomic. A token still pending is "pending" even if its record
+        was forgotten, so a running command is never taken for a lost one.
+        """
+        if token in self._pending_tokens:
+            return "pending"
+        entry = self._command_outcomes.get(token)
+        return None if entry is None else entry[0]
+
+    @property
+    def pellet_stop_outstanding(self) -> bool:
+        """A stop was made and the stage was not homed or reconnected since: true from the
+        moment it is pressed, before the board's answer names the axes."""
+        return self._stop_outstanding
+
     @property
     def pellet_axes_needing_home(self) -> Tuple[str, ...]:
         """Pellet stepper axes ("X", "Y", "Z") that need a home: a refusal or a stop said so,

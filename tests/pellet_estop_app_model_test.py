@@ -335,3 +335,16 @@ def test_a_stop_pressed_after_the_operators_action_began_is_not_for_its_connect_
 
     assert known == [before] and hardware._last_stop is not before
     assert hardware._stop_known_to_operator() is hardware._last_stop, "the next action knows of it"
+
+
+def test_a_stop_holds_automatic_motion_before_the_board_reports_it(app_model):
+    """B2-02: an active stop counts as not ready, also before the board's answer names the axes."""
+    from reachaq.app.model.hardware_model import OPERATOR_STOP_REASON
+
+    hardware = app_model.hardware
+    hardware._note_stop(OPERATOR_STOP_REASON)  # STOP pressed; the board has not answered yet
+
+    assert hardware.pellet_axes_needing_home == ()
+    assert hardware.pellet_stop_outstanding
+    assert not app_model._pellet_motion_readiness()
+    assert not app_model._pellet_send_readiness()

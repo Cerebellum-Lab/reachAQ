@@ -8164,25 +8164,27 @@ class AppModel(ObservableObject):
         return axes if isinstance(axes, tuple) else ()
 
     def _pellet_motion_readiness(self) -> bool:
-        """Whether the board will accept automatic pellet motion: no axis needs a home.
+        """Whether the board will accept automatic pellet motion: no stop is outstanding and
+        no axis needs a home.
 
-        While a refusal says an axis needs a home, the board would refuse
-        automatic motion as well, so automation waits for an acknowledged
-        home. It is asked on every automatic load; a forced (manual) load is
-        not held.
-        While a refused automatic cover or release holds, it is also asked on
-        every automatic cover and release check, to end that hold.
+        While a stop holds, or a refusal says an axis needs a home, the board or the host
+        would refuse automatic motion as well, so automation waits for an acknowledged
+        home. It is asked before every automatic load, send, cover, release, retract and
+        drift or periodic home; a forced (manual) command is not held.
         """
+        if getattr(self._hardware, "pellet_stop_outstanding", False) is True:
+            return False
         return not self._pellet_axes_needing_home()
 
     def _pellet_send_readiness(self) -> bool:
         """Whether an automatic send may go: asked for every send that is not forced.
 
-        While a refusal says an axis needs a home, the board would refuse the
-        send as well, so automation waits for an acknowledged home. Asked each
-        time, it cannot outlive the state; a manual (forced) send is not held.
+        While a stop holds, or a refusal says an axis needs a home, the board
+        would refuse the send as well, so automation waits for an acknowledged
+        home. Asked each time, it cannot outlive the state; a manual (forced)
+        send is not held.
         """
-        if self._pellet_axes_needing_home():
+        if not self._pellet_motion_readiness():
             return False
         return self._protocol_send_readiness()
 
