@@ -11,7 +11,7 @@ Every command prints one JSON object on stdout:
 
 ``watch`` prints one JSON event per line instead.
 
-Commands that move the pellet stage need ``--confirm-motion``. Record also needs
+Commands that move the pellet stage or its arms need ``--confirm-motion``. Record also needs
 ``--confirm-laser`` when the selected protocol can fire a stimulus. The app checks
 both, so a raw client cannot skip them. ``stage stop`` (ESTOP) never needs one.
 
@@ -70,6 +70,7 @@ CONFIRMATIONS = {
     "capture.start": ("motion",),
     "hardware.refresh": ("motion",),
     "record.start": ("motion",),
+    "calib.dcs": ("motion",),
     "calib.make3d": ("motion",),
     "stage.home": ("motion",),
     "stage.set": ("motion",),
@@ -331,7 +332,7 @@ def _common() -> argparse.ArgumentParser:
     group.add_argument("--timeout", type=float, default=None,
                        help="seconds to wait for the result (default: 30, and a long job until it ends)")
     group.add_argument("--connect-timeout", type=float, default=5.0, help=argparse.SUPPRESS)
-    group.add_argument("--confirm-motion", action="store_true", help="allow the pellet stage to move")
+    group.add_argument("--confirm-motion", action="store_true", help="allow the pellet stage or its arms to move")
     group.add_argument("--confirm-laser", action="store_true", help="allow the laser or a stimulus to fire")
     group.add_argument("--lock-held", action="store_true",
                        help="the rig lock is held by the caller's own flock: check it, do not take it")
@@ -374,7 +375,7 @@ def make_parser() -> argparse.ArgumentParser:
     calib = actions("calib", "calibration", [
         ("list", "the calibration library"),
         ("activate", "set a library entry active"),
-        ("dcs", "Calibrate Coordinate System (send the pellet first)"),
+        ("dcs", "Calibrate Coordinate System (send the pellet first; moves the spoon arm and the cap)"),
         ("make3d", "Make 3D calibration (moves the stage)"),
     ])
     calib["activate"].add_argument("id", help="the calibration id")
@@ -382,7 +383,7 @@ def make_parser() -> argparse.ArgumentParser:
     calib["dcs"].add_argument("--output", help="where to save (default: the configured DCS file)")
     calib["dcs"].add_argument("--overwrite", action="store_true", help="replace an existing file")
     calib["dcs"].add_argument("--dry-run", action="store_true",
-                              help="capture and check only: save nothing, and print the numbers")
+                              help="set the arms, capture and check only: save nothing, and print the numbers")
     calib["make3d"].add_argument("--cameras", help="comma-separated camera names (default: all usable)")
     calib["make3d"].add_argument("--move-list", choices=("handwritten", "scout"), default="handwritten")
     calib["make3d"].add_argument("--rescout", action="store_true", help="scout again, ignoring the saved list")

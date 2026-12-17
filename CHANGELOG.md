@@ -41,6 +41,13 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Changed
 
+- **Calibrate Coordinate System sets the spoon arm and the cap before it measures**, from the GUI
+  and `reachaq-ctl`, in a dry run too. The Triangle rides the spoon, and a spoon arm pushed by hand
+  while its servo was off moved the saved Z offset by about 4 mm with every check passing. The
+  angles come from `move_config.yaml`. The run is refused, saving nothing, when the stage is
+  stopped, an angle cannot be determined, or a move is refused or not acknowledged. The GUI asks
+  before the arms move, and **`reachaq-ctl calib dcs` now needs `--confirm-motion`**. See
+  `docs/acquisition/remote-control.md`, "The arms".
 - **The periodic pellet home comes between trials.** After 12 loads and retracts
   (`REACHAQ_LOAD_RETRACT_COUNT_FORCE_HOME`, `0` off) the stage was homed between a LOAD and its
   SEND, with the pellet on the spoon. It now comes before the next automatic LOAD, waits for the

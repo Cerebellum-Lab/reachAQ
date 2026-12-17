@@ -249,10 +249,12 @@ def test_manual_commands_follow_the_panels_rule(hardware, reason):
 def test_a_cancelled_dcs_capture_never_reports_done(app_model, monkeypatch):
     from reachaq.app.model.dcs_calibration import DcsCapture
 
+    monkeypatch.setattr("reachaq.app.model.dcs_calibration.set_delivery_arms", lambda *args: {})
     monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
     done = []
     capture = DcsCapture(app_model, duration=60, timeout=60, on_done=lambda: done.append(1))
     capture.start()
+    capture._arms_thread.join(5)
     capture.cancel()
     capture._finish()  # the timeout firing late
     capture.stop()

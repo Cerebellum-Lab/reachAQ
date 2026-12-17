@@ -1135,3 +1135,16 @@ def test_a_lost_cover_ends_prepare_cover_policy_without_waiting_for_the_timeout(
     with pytest.raises(PelletDeviceCommandFailed, match="ended without an acknowledgement"):
         pellet_m.prepare_cover_policy("cover", timeout=10)
     assert time.monotonic() - started < 5
+
+
+def test_a_cap_opened_outside_the_machine_is_covered_again_when_asked(algorithm_thread):
+    """Calibrate Coordinate System opens the cap with a servo move of its own."""
+    import threading
+
+    device = _ServoDevice()
+    pellet_m, handler = _threaded_machine(device)
+    pellet_m._covered_state = True
+    pellet_m.cap_moved_externally(False)
+    threading.Timer(0.1, lambda: handler.ack_received(device.calls[-1][1])).start()
+    pellet_m.prepare_cover_policy("cover", timeout=5)
+    assert [name for name, _ in device.calls] == ["cover_pellet"]
