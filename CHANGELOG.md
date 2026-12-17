@@ -53,6 +53,9 @@ All notable changes to reachAQ are recorded here. The format follows
   ERROR and a traceback each time. It now logs one line when it stops and one when it resumes.
   A refused automatic cover, release or retract (by the board or the host) is held until the
   stage is ready again or a pellet command is acknowledged, with one warning.
+- **Refresh Hardware restarts all the synchronized reach cameras together**, and live pose with
+  them, when any one of them or live pose has failed. The previews of the healthy ones stop for
+  several seconds. CAN, NI-DAQ, the laser and a healthy stimCam are left alone.
 - **`qualify_pellet_firmware.py --skip-reboot` no longer passes.** The skipped reboot is in the
   record as a failed check, and the tool exits 1.
 
@@ -85,6 +88,24 @@ All notable changes to reachAQ are recorded here. The format follows
   retry passed without waiting for the move. It now waits for the cover's acknowledgement.
   See `docs/linux-install/runtime-configuration.md`, "Automatic pellet homes and automatic
   motion".
+- **Live pose works after Refresh Hardware brings it back.** It came back on a queue that was
+  already closed. No later recording closed its own live pose files, later sessions' poses
+  were written into the first session's files, and poses could stay a frame behind.
+- **Refresh Hardware no longer restarts one reach camera alone.** Its frame IDs then started
+  again at 0 while the others ran on, so frames from different times were paired: live pose
+  nearly stopped, and the session's videos were offset with nothing reported.
+- **A session whose cameras are offset in time is no longer saved as synchronized.** At the end
+  of a recording, each triggered camera's frame times are compared with the primary's. If frames
+  with the same ID are more than one frame apart for two seconds in a row, that camera fails
+  synchronization and the alert says by how much. `streams/camera_alignment.json` gains
+  `exposureOffsetSeconds` and `exposureMismatch`; older files are unchanged.
+- **A full disk no longer stops live pose.** One failed write of the live pose files ended live
+  pose until System Mode was restarted. Now only that recording's pose files stop. The session is
+  marked incomplete, an alert says so, and the next recording writes its own files.
+- **Live pose results that stop are reported.** A pose that raised an error ended its worker
+  process, which was replaced for ever, and one that died while starting was never replaced. Now
+  only that pose is lost, replacement stops after 8 deaths in 5 minutes, and an alert appears when
+  no results arrive.
 
 ## [4.3.2] - 2026-12-08
 

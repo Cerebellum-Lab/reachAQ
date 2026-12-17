@@ -120,7 +120,13 @@ unrelated cameras and hardware continue.
 The refresh icon is at the far right of the **Hardware Status** title bar. While
 idle it performs discovery and refreshes bindings. While System Mode is Running
 and the session state is Ready, it retries failed domains without restarting
-healthy domains. It is disabled during recording, stopping, abort cleanup, and
+healthy domains, with one exception: the synchronized reach cameras and live
+inference restart together when any of them has failed, so their previews stop
+for several seconds. A camera's frame IDs start again at 0 when it restarts, and
+poses, videos and timing pair the cameras by frame ID; live inference needs a
+new queue, which a camera takes only when it starts. The independent stimCam is
+not part of this. If live inference cannot start (no GPU, no usable model), the
+cameras are not interrupted for it. The refresh is disabled during recording, stopping, abort cleanup, and
 analysis. Stale callbacks from an older worker generation cannot overwrite the
 state of a newer retry.
 

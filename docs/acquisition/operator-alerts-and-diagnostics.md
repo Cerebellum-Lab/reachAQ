@@ -11,11 +11,11 @@ as before.
 | Severity | Shown as | Examples |
 |---|---|---|
 | Critical | Banner, plus a dialog | The recording stopped early (primary camera failed, the data drive filled, writing did not finish); a camera or pose writer did not close; video, timestamps or session data incomplete; the configuration could not be loaded |
-| Critical | Banner | Data drive below 1 minute (the "Recording stopped early" dialog follows) |
+| Critical | Banner | Data drive below 1 minute (the "Recording stopped early" dialog follows); live pose files failed: that recording's live poses could not be written (the "Session data incomplete" dialog follows) |
 | Error | Banner, plus a dialog | Pellet stage stopped (an ESTOP, or STOP on pellet firmware 2.4.0: a move not acknowledged, the board still moving, a failed calibration capture, the connection closed during a move, a fault the board reported: watchdog, limit fault, pressed switch, step DMA); it clears when Hardware Control ▸ Home succeeds |
 | Error | Banner | STOP registered, but not sent to the pellet board: STOP was pressed while the board could not be reached, so the stage may still be moving if it was; it is not homed until Refresh Hardware |
-| Error | Banner | A subsystem failed: a camera, reach camera synchronization, live pose, the pellet board (CAN), the NI-DAQ input stream, the laser, the RFID reader; a refused NI-DAQ plan; a pellet motor driver fault; recording failed to start (nothing was recorded); an internal software error |
-| Warning | Banner | Data drive below 30 or 10 minutes; projected capacity below the session length; pellet axes need homing; pellet stage stopped by the operator (STOP); camera synchronization incomplete |
+| Error | Banner | A subsystem failed: a camera, reach camera synchronization, live pose, the pellet board (CAN), the NI-DAQ input stream, the laser, the RFID reader; a refused NI-DAQ plan; a pellet motor driver fault; recording failed to start (nothing was recorded); live pose results stopped: poses are made but no result arrives (an alert within about 30 s); an internal software error |
+| Warning | Banner | Data drive below 30 or 10 minutes; projected capacity below the session length; pellet axes need homing; pellet stage stopped by the operator (STOP); camera synchronization incomplete (a camera missed frames, or its frames were taken at other times than the primary's frames with the same IDs; the alert then says by how many ms) |
 
 A failure that happens while recording says so: the NI-DAQ stream, the laser,
 live pose, a secondary camera or the pellet board can fail while the recording
