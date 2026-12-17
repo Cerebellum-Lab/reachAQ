@@ -191,10 +191,11 @@ def align_camera_timestamp_files(
             _exposure_offset_seconds(primary, table, max(1, round(primary_fps)))
             if source.shares_trigger and table is not primary else None
         )
-        # One frame period apart, a frame id no longer names one exposure. Recorded
-        # sessions of the rig (221 camera pairs) stay within 0.13 of a period.
+        # Past half a frame period, a frame id matches a neighbouring exposure better
+        # than its own, so a slip of a single frame is caught. Recorded sessions of the
+        # rig (221 camera pairs) stay within 0.13 of a period.
         exposure_mismatch = (
-            exposure_offset is not None and abs(exposure_offset) > frame_duration
+            exposure_offset is not None and abs(exposure_offset) > frame_duration / 2
         )
         camera_diagnostics[source.name] = {
             "firstFrameId": ids[0],

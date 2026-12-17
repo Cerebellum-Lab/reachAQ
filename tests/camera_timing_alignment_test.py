@@ -238,16 +238,25 @@ def test_a_secondary_that_slips_during_the_recording_is_not_synchronized(tmp_pat
     assert diagnostics["cameras"]["right"]["exposureOffsetSeconds"] == pytest.approx(3 * PERIOD)
 
 
+@pytest.mark.parametrize("frames", [1, -1])
+def test_a_slip_of_one_frame_is_not_synchronized(tmp_path, frames):
+    left = [3000 + index * PERIOD for index in range(600)]
+    diagnostics = _align_exposures(tmp_path, left, [perf + frames * PERIOD for perf in left])
+
+    assert not diagnostics["synchronizationComplete"]
+    assert diagnostics["cameras"]["right"]["exposureMismatch"] is True
+
+
 def test_host_jitter_on_single_frames_does_not_fail_a_good_session(tmp_path):
     """frame_perf is fitted to the host's poll. A busy host puts single frames tens of
-    ms off, and the cameras' own transfer times differ by a few ms throughout."""
+    ms off. The worst steady offset in the rig's recorded sessions is 0.83 ms."""
     left = [3000 + index * PERIOD for index in range(1500)]
-    right = [perf + 0.004 + (0.060 if index % 10 < 4 else 0) for index, perf in enumerate(left)]
+    right = [perf + 0.001 + (0.060 if index % 10 < 4 else 0) for index, perf in enumerate(left)]
 
     diagnostics = _align_exposures(tmp_path, left, right)
 
     assert diagnostics["synchronizationComplete"]
-    assert diagnostics["cameras"]["right"]["exposureOffsetSeconds"] == pytest.approx(0.004)
+    assert diagnostics["cameras"]["right"]["exposureOffsetSeconds"] == pytest.approx(0.001)
 
 
 def test_one_late_second_of_host_times_does_not_fail_a_good_session(tmp_path):

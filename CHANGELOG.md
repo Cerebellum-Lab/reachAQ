@@ -96,7 +96,7 @@ All notable changes to reachAQ are recorded here. The format follows
   nearly stopped, and the session's videos were offset with nothing reported.
 - **A session whose cameras are offset in time is no longer saved as synchronized.** At the end
   of a recording, each triggered camera's frame times are compared with the primary's. If frames
-  with the same ID are more than one frame apart for two seconds in a row, that camera fails
+  with the same ID are more than half a frame apart for two seconds in a row, that camera fails
   synchronization and the alert says by how much. `streams/camera_alignment.json` gains
   `exposureOffsetSeconds` and `exposureMismatch`; older files are unchanged.
 - **A full disk no longer stops live pose.** One failed write of the live pose files ended live
