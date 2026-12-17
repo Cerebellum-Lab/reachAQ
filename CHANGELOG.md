@@ -39,7 +39,9 @@ All notable changes to reachAQ are recorded here. The format follows
 - **A USV microphone channel can be validated** against the PXI-6221's single 250 kS/s analog
   input (`nidaqStream.usv`). Nothing records it yet.
 - **The pause home is an option, off by default** (`pelletDelivery.homeOnPauseEnabled`). Until
-  now, pausing the running algorithm always homed the pellet stage.
+  now, pausing the running algorithm always homed the pellet stage. The setting is written to
+  `system_configuration.yaml` only when it is on. v4.3.2 refuses a file that has it, so turn it off
+  before going back to v4.3.2.
 
 ### Changed
 

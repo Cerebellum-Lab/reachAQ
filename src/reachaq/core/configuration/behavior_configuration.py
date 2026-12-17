@@ -241,6 +241,11 @@ def add_behavior_configuration_representers(dumper: Type[yaml.SafeDumper]):
     for tag, cls in _tag_2_cls.items():
         add(cls, tag)
 
+    # homeOnPauseEnabled only when it is on: an older build of this configuration version raises
+    # TypeError on keys it does not know, so a rig at the default can still go back to it.
+    dumper.add_representer(PelletDeliveryConfiguration, make_camelize_representer(
+        "!PelletDeliveryConfiguration", omit_when_default=("home_on_pause_enabled",)))
+
     from reachaq.core.configuration import repr_offset3d_tuple
 
     dumper.add_representer(ShiftXYZTarget, repr_offset3d_tuple)

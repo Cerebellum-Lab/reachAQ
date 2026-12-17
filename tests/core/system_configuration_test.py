@@ -148,6 +148,20 @@ def test_rehome_after_can_failure_defaults_to_on_and_round_trips_off():
     assert SystemConfiguration.load_yaml(io.StringIO(text)).hardware.rehome_after_can_failure is False
 
 
+def test_home_on_pause_defaults_to_off_and_round_trips_on():
+    configuration = SystemConfiguration()
+    text = configuration.dump_yaml()
+    # Written only when on: a file left at the default still loads in the previous release.
+    assert "homeOnPauseEnabled" not in text
+    assert "pelletDelivery: !PelletDeliveryConfiguration" in text
+    assert SystemConfiguration.load_yaml(io.StringIO(text)).behavior.pellet_delivery.home_on_pause_enabled is False
+
+    configuration.behavior.pellet_delivery.home_on_pause_enabled = True
+    text = configuration.dump_yaml()
+    assert "homeOnPauseEnabled: true" in text
+    assert SystemConfiguration.load_yaml(io.StringIO(text)).behavior.pellet_delivery.home_on_pause_enabled is True
+
+
 def test_laser_board_trigger_wiring_round_trips_in_system_yaml():
     configuration = SystemConfiguration(
         laser=LaserSystemConfiguration.from_channels((
