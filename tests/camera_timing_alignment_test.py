@@ -185,3 +185,101 @@ def test_alignment_rejects_unprovable_frame_identity(
     )
     assert diagnostics["synchronizationComplete"] is False
     assert message in diagnostics["cameras"]["left"]["integrityError"]
+
+
+def _write_exposures(path, frame_ids, perf_times, *, blank=()):
+    """Rows as the recorder writes them; a frame in `blank` is one the capture filled in."""
+    with path.open("w", encoding="utf-8") as stream:
+        for frame_id, perf in zip(frame_ids, perf_times):
+            when = "nan" if frame_id in blank else 2_000_000 + frame_id
+            stream.write(f"{1000 + frame_id / 150}, 150, {when}, {perf}, {frame_id}\n")
+
+
+def _align_exposures(tmp_path, left, right, *, blank=(), **right_options):
+    count = len(left)
+    _write_exposures(tmp_path / "left.txt", range(count), left)
+    _write_exposures(tmp_path / "right.txt", range(count), right, blank=blank)
+    return align_camera_timestamp_files(
+        (
+            CameraTimestampInput("left", "left", tmp_path / "left.txt"),
+            CameraTimestampInput("right", "right", tmp_path / "right.txt", **right_options),
+        ),
+        output_path=tmp_path / "frame_timing.csv",
+        diagnostics_path=tmp_path / "camera_alignment.json",
+        primary_frame_id=0,
+        primary_fps=150,
+    )
+
+
+PERIOD = 1 / 150
+
+
+def test_equal_frame_ids_exposed_seconds_apart_are_not_synchronized(tmp_path):
+    """A secondary restarted alone counts its frames from 0 again: every id matches a
+    primary frame taken seconds earlier, with no gap, nothing missing and nothing extra."""
+    left = [3000 + index * PERIOD for index in range(600)]
+    diagnostics = _align_exposures(tmp_path, left, [perf + 2.0 for perf in left])
+
+    assert not diagnostics["synchronizationComplete"]
+    right = diagnostics["cameras"]["right"]
+    assert right["exposureMismatch"] is True
+    assert right["exposureOffsetSeconds"] == pytest.approx(2.0)
+    assert diagnostics["cameras"]["left"]["exposureMismatch"] is False
+    assert json.loads((tmp_path / "camera_alignment.json").read_text()) == diagnostics
+
+
+def test_a_secondary_that_slips_during_the_recording_is_not_synchronized(tmp_path):
+    left = [3000 + index * PERIOD for index in range(3000)]
+    right = [perf + (3 * PERIOD if index >= 2700 else 0) for index, perf in enumerate(left)]
+
+    diagnostics = _align_exposures(tmp_path, left, right)
+
+    assert not diagnostics["synchronizationComplete"]
+    assert diagnostics["cameras"]["right"]["exposureOffsetSeconds"] == pytest.approx(3 * PERIOD)
+
+
+def test_host_jitter_on_single_frames_does_not_fail_a_good_session(tmp_path):
+    """frame_perf is fitted to the host's poll. A busy host puts single frames tens of
+    ms off, and the cameras' own transfer times differ by a few ms throughout."""
+    left = [3000 + index * PERIOD for index in range(1500)]
+    right = [perf + 0.004 + (0.060 if index % 10 < 4 else 0) for index, perf in enumerate(left)]
+
+    diagnostics = _align_exposures(tmp_path, left, right)
+
+    assert diagnostics["synchronizationComplete"]
+    assert diagnostics["cameras"]["right"]["exposureOffsetSeconds"] == pytest.approx(0.004)
+
+
+def test_one_late_second_of_host_times_does_not_fail_a_good_session(tmp_path):
+    """The camera reuses its last host-clock fit while it works off a backlog, so one late
+    fit shifts every frame of the backlog. A camera that really slipped never comes back."""
+    left = [3000 + index * PERIOD for index in range(1500)]
+    right = [perf + (0.1 if 450 <= index < 600 else 0) for index, perf in enumerate(left)]
+
+    assert _align_exposures(tmp_path, left, right)["synchronizationComplete"]
+
+
+def test_a_frame_the_capture_filled_in_has_no_exposure_to_compare(tmp_path):
+    left = [3000 + index * PERIOD for index in range(150)]
+    right = [perf + (5.0 if index < 100 else 0.0) for index, perf in enumerate(left)]
+
+    assert _align_exposures(
+        tmp_path, left, right, blank=range(100))["synchronizationComplete"]
+
+
+def test_cameras_without_a_shared_trigger_are_not_held_to_one_exposure(tmp_path):
+    # Playback and random sources count their own frames from their own start.
+    left = [3000 + index * PERIOD for index in range(150)]
+    diagnostics = _align_exposures(
+        tmp_path, left, [perf + 0.5 for perf in left], shares_trigger=False)
+
+    assert diagnostics["synchronizationComplete"]
+    assert diagnostics["cameras"]["right"]["exposureOffsetSeconds"] is None
+
+
+def test_cameras_with_no_common_exposure_time_are_not_failed_on_timing(tmp_path):
+    left = [3000 + index * PERIOD for index in range(20)]
+    diagnostics = _align_exposures(tmp_path, left, ["nan"] * 20)
+
+    assert diagnostics["synchronizationComplete"]
+    assert diagnostics["cameras"]["right"]["exposureOffsetSeconds"] is None

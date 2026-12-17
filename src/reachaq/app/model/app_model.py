@@ -20,6 +20,7 @@ import subprocess
 import threading
 import sys
 import time
+import urllib.parse
 import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -85,6 +86,7 @@ from reachaq.core.multiproc import (
 from reachaq.core.pose_elements import SceneElement
 from reachaq.core.project.project_info import DATE_TIME_FORMAT
 from reachaq.video import VideoRecordMode
+from reachaq.video.video_manager import CameraKind
 
 from reachaq.inference import (
     PoseAlgorithm,
@@ -3908,6 +3910,13 @@ class AppModel(ObservableObject):
                     name=cam.name,
                     field_name=name,
                     path=Path(timestamp_path),
+                    # As is_trigger_synchronized on the camera, which lives in the
+                    # capture process: a random or playback source free-runs.
+                    shares_trigger=(
+                        urllib.parse.urlsplit(cam.camera_source.url).scheme.lower()
+                        in {CameraKind.Spinnaker.value, CameraKind.Simulated.value}
+                        and not self._is_independent_stim_camera(cam)
+                    ),
                 )
             )
         session_dir = Path(project.get_session_path().location)
@@ -4336,6 +4345,16 @@ class AppModel(ObservableObject):
                                 "Camera frame synchronization is incomplete; "
                                 "see streams/camera_alignment.json"
                             )
+                            mismatched = [
+                                f"{name} by {camera['exposureOffsetSeconds'] * 1e3:.1f} ms"
+                                for name, camera in alignment_diagnostics["cameras"].items()
+                                if camera["exposureMismatch"]
+                            ]
+                            if mismatched:
+                                message += (
+                                    ". Frames with the same ID were exposed at different "
+                                    f"times: {', '.join(mismatched)} from the primary camera"
+                                )
                             logger.warning(message)
                             self.on_error("Camera synchronization incomplete", message)
                             for camera in monitored_cams:
@@ -4346,6 +4365,7 @@ class AppModel(ObservableObject):
                                     camera_diagnostics["frameIdGapCount"]
                                     or camera_diagnostics["missingPrimaryFrameIds"]
                                     or camera_diagnostics["extraFrameIds"]
+                                    or camera_diagnostics["exposureMismatch"]
                                 )
                                 self._session_data_recorder.set_source_result(
                                     f"camera.{camera.name}",

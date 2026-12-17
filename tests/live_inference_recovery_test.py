@@ -22,8 +22,9 @@ import numpy
 import pytest
 
 from reachaq.app.model.app_model import WatchdogItems
+from reachaq.app.model.app_model_status import SessionRecordingStatus
 from reachaq.app.model.subsystem_status import SubsystemId, SubsystemState
-from reachaq.core import CameraId, FixedArrayMultiQueue
+from reachaq.core import CameraId, FixedArrayMultiQueue, SystemStatusMessageKind
 from reachaq.core.capture import CaptureProcessStatus
 from reachaq.core.frame_index import FrameIndexCategory
 from reachaq.inference.pose_process import take_newest_live_batch
@@ -378,3 +379,65 @@ def test_the_watchdogs_are_off_while_the_cameras_restart_and_back_after(make_rig
 
     assert supervised_at_stop == [set()]
     assert keys | {WatchdogItems.POSE_DATA_MONITOR_PROC} <= set(rig.watchdogs)
+
+
+def _merge(app_model, tmp_path, *, scheme, offset):
+    """Finalize two cameras' timestamp files, the second's exposures `offset` s from the first's."""
+    project = mock.Mock(short_id="s1", session=1)
+    project.get_frame_timing_path.return_value = tmp_path / "frame_timing.csv"
+    project.get_session_path.return_value = SimpleNamespace(location=str(tmp_path))
+    project.get_video_path.side_effect = lambda name, **_: (
+        tmp_path / f"{name}.mp4", tmp_path / f"{name}.txt", None)
+    cameras = []
+    for index, name in enumerate(NAMES[:2]):
+        camera = _Camera(name, index, [])
+        camera.camera_source = SimpleNamespace(url=f"{scheme}://{index}")
+        camera.active_config = SimpleNamespace(params={"fps": 150})
+        cameras.append(camera)
+        (tmp_path / f"{name}.txt").write_text("".join(
+            f"{1000 + frame / 150}, 150, {frame + 1}, {3000 + frame / 150 + index * offset}, {frame}\n"
+            for frame in range(300)))
+    with mock.patch.object(app_model, "_recording_session", SimpleNamespace(
+            boundary=SimpleNamespace(session_id="s1", primary_frame_id=0))):
+        return app_model._merge_camera_timestamp_files(project, tuple(cameras))
+
+
+@pytest.mark.parametrize("scheme, complete", [
+    ("spinnaker", False), ("sim", False), ("playback", True), ("random", True)])
+def test_finalization_holds_triggered_cameras_to_one_exposure(app_model, tmp_path, scheme, complete):
+    diagnostics = _merge(app_model, tmp_path, scheme=scheme, offset=2.0)
+
+    assert diagnostics["synchronizationComplete"] is complete
+
+
+def test_a_camera_exposing_at_other_times_is_named_and_fails_the_session(app_model, tmp_path):
+    for camera in app_model.reach_cameras:
+        camera.is_enabled = camera.is_recording_enabled = True
+    cameras = app_model._get_recording_cams()
+    good = {"frameIdGapCount": 0, "missingPrimaryFrameIds": [], "extraFrameIds": [],
+            "exposureMismatch": False, "exposureOffsetSeconds": 0.0}
+    diagnostics = {camera.name: dict(good) for camera in cameras}
+    late = [camera for camera in cameras if camera in app_model.reach_cameras][1].name
+    diagnostics[late].update(exposureMismatch=True, exposureOffsetSeconds=2.0)
+    session = app_model._recording_session
+    _, token = session.begin_record(app_model.project.short_id, {})
+    session.transition(SessionRecordingStatus.STOPPING,
+                       expected=(SessionRecordingStatus.ARMING,), token=token)
+    recorder, errors, closures = mock.Mock(), [], {}
+    with mock.patch.object(app_model, "_merge_camera_timestamp_files", return_value={
+            "synchronizationComplete": False, "cameras": diagnostics}), \
+            mock.patch.object(app_model, "_complete_stopped_recording"), \
+            mock.patch.object(app_model, "_session_data_recorder", recorder), \
+            mock.patch.object(app_model, "_abort_had_recording_started", False), \
+            mock.patch.object(app_model, "on_error", lambda *args: errors.append(args)):
+        for camera in cameras:
+            app_model._handle_proc_msg(
+                (SystemStatusMessageKind.CAMERA_RECORDING_CLOSED_FINISHED,
+                 (camera.camera_index, 10, app_model.project, token.generation)),
+                cams_closed_finished=closures)
+
+    (message,) = [text for title, text in errors if title == "Camera synchronization incomplete"]
+    assert f"{late} by 2000.0 ms" in message
+    failed = [call.args[0] for call in recorder.set_source_result.call_args_list
+              if call.kwargs.get("failure") == message]
+    assert failed == [f"camera.{late}"]
