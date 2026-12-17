@@ -1140,11 +1140,24 @@ def test_a_lost_cover_ends_prepare_cover_policy_without_waiting_for_the_timeout(
 def test_a_cap_opened_outside_the_machine_is_covered_again_when_asked(algorithm_thread):
     """Calibrate Coordinate System opens the cap with a servo move of its own."""
     import threading
+    import time
 
     device = _ServoDevice()
     pellet_m, handler = _threaded_machine(device)
     pellet_m._covered_state = True
     pellet_m.cap_moved_externally(False)
-    threading.Timer(0.1, lambda: handler.ack_received(device.calls[-1][1])).start()
-    pellet_m.prepare_cover_policy("cover", timeout=5)
+    deadline = time.monotonic() + 5
+    while pellet_m.covered_state is not False and time.monotonic() < deadline:
+        time.sleep(0.01)  # it is relayed to the algorithm thread, without waiting
+    assert pellet_m.covered_state is False
+
+    def acknowledge_the_cover():
+        deadline = time.monotonic() + 5
+        while not device.calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.05)  # the machine keeps the token once the device has returned it
+        handler.ack_received(device.calls[-1][1])
+
+    threading.Thread(target=acknowledge_the_cover, daemon=True).start()
+    pellet_m.prepare_cover_policy("cover", timeout=10)
     assert [name for name, _ in device.calls] == ["cover_pellet"]
