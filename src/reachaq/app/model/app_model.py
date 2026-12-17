@@ -10407,8 +10407,22 @@ class AppModel(ObservableObject):
             )
             for subsystem_id in failed
         )
-        if reach_failed:
-            if self._retry_reach_camera_domains():
+        inference = self._acquisition.subsystems.get(SubsystemId.LIVE_INFERENCE)
+        inference_lost = (
+            self._inference.is_enabled
+            and self._inference_queue is not None
+            and (inference is None or not inference.is_ready)
+        )
+        # Asked before the cameras are stopped: they are not interrupted for live
+        # inference that cannot come back.
+        inference_unavailable = (
+            inference_lost and not self._inference.can_start_live_inference()
+        )
+        restart_for_inference = inference_lost and not inference_unavailable
+        if reach_failed or restart_for_inference:
+            if self._retry_reach_camera_domains(
+                restart_for_inference=restart_for_inference,
+            ):
                 retried.append("reach cameras")
             # Also after a partial retry: each camera it brought back needs
             # supervising, as at Run.
@@ -10430,7 +10444,13 @@ class AppModel(ObservableObject):
             SubsystemId.REACH_SYNCHRONIZATION
         )
         inference = self._acquisition.subsystems.get(SubsystemId.LIVE_INFERENCE)
-        if (
+        if inference_unavailable:
+            self._set_subsystem_status(
+                SubsystemId.LIVE_INFERENCE,
+                SubsystemState.FAILED,
+                error="live inference cannot start: no GPU or no usable pose model; see the log",
+            )
+        elif (
             self._inference.is_enabled
             and synchronization is not None
             and synchronization.is_ready
@@ -10472,7 +10492,13 @@ class AppModel(ObservableObject):
             if status is not None and status.is_ready:
                 register(f"camera.{cam.name}", lambda cam=cam: cam.watchdog_capture_perf_c)
 
-    def _retry_reach_camera_domains(self) -> bool:
+    def _retry_reach_camera_domains(self, *, restart_for_inference: bool = False) -> bool:
+        """Bring the reach cameras back, the synchronized ones all together or not at all.
+
+        Every synchronized camera restarts when one of them is not ready, and for
+        `restart_for_inference`: live inference can only come back on a new queue, and a
+        camera takes its queue when it starts. The independent stimCam restarts alone.
+        """
         all_cameras = self._ordered_reach_cameras(enabled_only=True)
         independent_stim = next((
             camera for camera in all_cameras
@@ -10509,54 +10535,6 @@ class AppModel(ObservableObject):
                     )
         if not cameras:
             return stim_ready
-        primary = cameras[0]
-        primary_status = self._acquisition.subsystems.get(
-            SubsystemId.camera(primary.name)
-        )
-        inference_indices = {
-            camera: index
-            for index, camera in enumerate(self._inference_cameras)
-        }
-        if primary_status is None or not primary_status.is_ready:
-            # Secondaries depend on the primary trigger, so this is the one retry
-            # case where the complete reach-camera synchronization domain restarts.
-            for camera in cameras:
-                try:
-                    camera.on_capture_stop()
-                except Exception:
-                    logger.exception("Failed to reset reach camera %s", camera.name)
-            sync_ready = self._start_reach_camera_domains(inference_indices)
-            return sync_ready and stim_ready
-
-        generation = self._begin_subsystem_start(
-            SubsystemId.REACH_SYNCHRONIZATION,
-            reason="retrying unavailable secondary cameras",
-        )
-        for secondary in cameras[1:]:
-            status = self._acquisition.subsystems.get(
-                SubsystemId.camera(secondary.name)
-            )
-            if status is not None and status.is_ready:
-                continue
-            inference_index = inference_indices.get(secondary)
-            if not self._prepare_camera_domain(
-                secondary,
-                self._inference_queue if inference_index is not None else None,
-                inference_index,
-            ):
-                continue
-            camera_generation = self._acquisition.subsystems.get(
-                SubsystemId.camera(secondary.name)
-            ).generation
-            if self._enable_camera_capture_domain(
-                secondary,
-                camera_generation,
-                wait_for_first_frame=False,
-            ):
-                self._wait_camera_first_frame_domain(
-                    secondary,
-                    camera_generation,
-                )
         all_ready = all(
             (
                 status := self._acquisition.subsystems.get(
@@ -10566,18 +10544,106 @@ class AppModel(ObservableObject):
             and status.is_ready
             for camera in cameras
         )
+        if restart_for_inference or not all_ready:
+            # A camera's frame ids start again when it does, and poses, videos and
+            # timing all pair the cameras by that id. One restarted alone would be
+            # paired with the others' frames from another time.
+            self._restart_synchronized_cameras(cameras)
+            synchronization = self._acquisition.subsystems.get(
+                SubsystemId.REACH_SYNCHRONIZATION
+            )
+            return synchronization.is_ready and stim_ready
+
+        # Only the independent stimCam had failed.
         self._set_subsystem_status(
             SubsystemId.REACH_SYNCHRONIZATION,
-            SubsystemState.READY if all_ready else SubsystemState.FAILED,
-            reason=(
-                "all enabled reach cameras synchronized"
-                if all_ready
-                else "one or more enabled reach cameras unavailable"
-            ),
-            error="" if all_ready else "reach synchronization incomplete",
-            generation=generation,
+            SubsystemState.READY,
+            reason="all enabled reach cameras synchronized",
         )
-        return all_ready and stim_ready
+        return stim_ready
+
+    def _restart_synchronized_cameras(self, cameras: Tuple[VideoCaptureModel, ...]) -> None:
+        """Stop every synchronized camera, and live inference, then start the cameras together.
+
+        Live inference reads the queue these cameras write, so it is stopped with them
+        and left for the caller to start on the new queue. A queue is never reused: its
+        reader's stop closes it for good, and a new reader starts at slot 0 whatever
+        slot the writers are on.
+        """
+        # Not ready from here on, so Record stays refused until they are back.
+        self._begin_subsystem_start(
+            SubsystemId.REACH_SYNCHRONIZATION,
+            reason="restarting the synchronized reach cameras",
+        )
+        unregister = self._analysis.watchdog_monitor.unregister_watchdog
+        if self._inference_queue is not None:
+            inference = self._acquisition.subsystems.get(SubsystemId.LIVE_INFERENCE)
+            if inference is not None and inference.is_ready:
+                # Before the stop: a stop while READY is reported as a failure.
+                self._set_subsystem_status(
+                    SubsystemId.LIVE_INFERENCE,
+                    SubsystemState.BLOCKED,
+                    reason="reach cameras restarting",
+                )
+            unregister(WatchdogItems.POSE_DATA_MONITOR_PROC)
+            try:
+                self._inference.stop()
+            except Exception:
+                logger.exception("Failed to stop live inference for a camera restart")
+        for camera in cameras:
+            # A restart outlasts the camera watchdog; the caller registers them again.
+            unregister(f"camera.{camera.name}")
+        for camera in cameras:
+            try:
+                camera.on_capture_stop()
+            except Exception:
+                logger.exception("Failed to reset reach camera %s", camera.name)
+        if self._inference_queue is not None:
+            self._inference_queue = self._new_inference_queue(self._inference_cameras)
+        self._start_reach_camera_domains({
+            camera: index
+            for index, camera in enumerate(self._inference_cameras)
+        })
+
+    @staticmethod
+    def _new_inference_queue(cameras: Tuple[VideoCaptureModel, ...]) -> FixedArrayMultiQueue:
+        """A live inference queue for `cameras`, all of one frame size, in queue order."""
+        return FixedArrayMultiQueue(
+            # Depth 2, with PoseProcess draining to the newest batch.
+            #
+            # Depth 1 looked like the low-latency choice and is not.
+            # get_output frees the slot as soon as it has copied the
+            # frame out, at the start of predict, so the producer
+            # refills it immediately and then has nowhere to put
+            # anything else; the batch waiting at the next call is
+            # already a predict-period old. Measured on the rig at
+            # 150 fps, cspnext_m went 17.637 ms p50 / 22.185 p99 at
+            # depth 1 to 13.854 / 17.611 at depth 2, and the share of
+            # batches the capture loop could not hand over at all fell
+            # from 35.2% to 0.7%. cspnext_s, which is faster than the
+            # frame period and so never backs up, is unchanged:
+            # 7.000 / 7.486 against 6.981 / 7.521.
+            #
+            # Not deeper than 2: at depth 4 the drain pays a full
+            # frame copy and RGB expansion for each batch it skips,
+            # and cspnext_s regressed to 10.167 / 13.330.
+            #
+            # None of this touches acquisition. The capture loop puts
+            # with block=False and records on a separate queue, so a
+            # slow pose process can never stall capture or cost a
+            # recorded frame; what is skipped here is inference work.
+            2,
+            len(cameras),
+            # One frame per camera: the batch is released as soon as a frame
+            # arrives instead of accumulating three, which removes two frame
+            # periods of staleness. PoseProcess pads up to the model batch
+            # size, so the DeepLabCut graph and the offline path are unchanged.
+            1,
+            shape=cameras[0].shape,
+            primary=0,
+            name="inference_q",
+            mp_ctx=get_mp_ctx(),
+        )
 
     @operator_action
     def capture_start(
@@ -10762,42 +10828,7 @@ class AppModel(ObservableObject):
                         f"mismatched cameras: {', '.join(mismatched_cameras)}."
                     )
             if inference_error is None:
-                self._inference_queue = FixedArrayMultiQueue(
-                    # Depth 2, with PoseProcess draining to the newest batch.
-                    #
-                    # Depth 1 looked like the low-latency choice and is not.
-                    # get_output frees the slot as soon as it has copied the
-                    # frame out, at the start of predict, so the producer
-                    # refills it immediately and then has nowhere to put
-                    # anything else; the batch waiting at the next call is
-                    # already a predict-period old. Measured on the rig at
-                    # 150 fps, cspnext_m went 17.637 ms p50 / 22.185 p99 at
-                    # depth 1 to 13.854 / 17.611 at depth 2, and the share of
-                    # batches the capture loop could not hand over at all fell
-                    # from 35.2% to 0.7%. cspnext_s, which is faster than the
-                    # frame period and so never backs up, is unchanged:
-                    # 7.000 / 7.486 against 6.981 / 7.521.
-                    #
-                    # Not deeper than 2: at depth 4 the drain pays a full
-                    # frame copy and RGB expansion for each batch it skips,
-                    # and cspnext_s regressed to 10.167 / 13.330.
-                    #
-                    # None of this touches acquisition. The capture loop puts
-                    # with block=False and records on a separate queue, so a
-                    # slow pose process can never stall capture or cost a
-                    # recorded frame; what is skipped here is inference work.
-                    2,
-                    len(inference_cameras),
-                    # One frame per camera: the batch is released as soon as a frame
-                    # arrives instead of accumulating three, which removes two frame
-                    # periods of staleness. PoseProcess pads up to the model batch
-                    # size, so the DeepLabCut graph and the offline path are unchanged.
-                    1,
-                    shape=shape,
-                    primary=0,
-                    name="inference_q",
-                    mp_ctx=get_mp_ctx(),
-                )
+                self._inference_queue = self._new_inference_queue(inference_cameras)
                 inference_camera_indices = {
                     camera: camera_index
                     for camera_index, camera in enumerate(inference_cameras)
