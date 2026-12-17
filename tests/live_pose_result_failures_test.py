@@ -21,7 +21,7 @@ import pytest
 
 from reachaq.app.model.app_model import AppModel
 from reachaq.app.model.inference_model import InferenceModel
-from reachaq.app.model.operator_alerts import ERROR_RULES, AlertSeverity
+from reachaq.app.model.operator_alerts import ERROR_RULES, AlertSeverity, operator_text
 from reachaq.core.frame_index import FrameIndexCategory
 from reachaq.inference import InferenceMode, InferenceMonitorDataMsg, InferenceStatus, PoseResponse
 from reachaq.inference import pose_result_process
@@ -285,10 +285,12 @@ def _inference(app=None):
 def test_failed_pose_files_fail_the_sessions_pose_source_and_alert_the_operator():
     app = _app()
     _inference(app)._handle_monitor_data_proc_msg(
-        Msg.LIVE_POSE_FILES_FAILED, ((SimpleNamespace(short_id="s1"), "disk full"), {}))
+        Msg.LIVE_POSE_FILES_FAILED, ((SimpleNamespace(short_id="s1"), "OSError: [Errno 28] disk full"), {}))
 
     ((title, message),) = app.errors
-    assert "disk full" in message
+    # The alert shows the cause without Python's own words for it.
+    assert "disk full" in operator_text(message)
+    assert "OSError" in message and "OSError" not in operator_text(message)
     assert app.results == [(("pose",), {"failure": message})]
     assert ERROR_RULES[title].severity is AlertSeverity.CRITICAL
 
@@ -433,8 +435,10 @@ def test_poses_without_results_are_reported_once_until_results_return():
     assert len(app.errors) == 1
 
     model._handle_monitor_data_proc_msg(*result)
-    model._handle_monitor_data_proc_msg(Msg.LIVE_POSE_RESULTS_FAILED, (("KeyError",), {}))
-    assert len(app.errors) == 2 and "KeyError" in app.errors[1][1]
+    model._handle_monitor_data_proc_msg(Msg.LIVE_POSE_RESULTS_FAILED, (("KeyError: 'camera_pos'",), {}))
+    assert len(app.errors) == 2
+    text = operator_text(app.errors[1][1])
+    assert "camera_pos" in text and "KeyError" not in text
 
 
 @pytest.mark.parametrize("case", ["no poses", "replay"])

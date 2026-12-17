@@ -715,8 +715,8 @@ class InferenceMonitorDataProc(multiprocessing.Process):
             elif not live_workers_given_up:
                 live_workers_given_up = True
                 error = (f"live pose workers keep stopping ({len(live_worker_deaths)} within "
-                         f"{LIVE_WORKER_DEATHS_WINDOW / 60:.0f} minutes; last: {reason})")
-                logger.error("%s; no more are started", error)
+                         f"{LIVE_WORKER_DEATHS_WINDOW / 60:.0f} minutes)")
+                logger.error("%s; no more are started; last: %s", error, reason)
                 self._send_msg(InferenceMonitorDataMsg.LIVE_POSE_RESULTS_FAILED, error)
 
         cur_local_prj = self._project

@@ -13314,8 +13314,8 @@ class AppModel(ObservableObject):
         if name == InferenceModel.POSE_FILES_FAILED:
             session_id, error = value
             message = (
-                f"Live poses of {session_id} could not be written and stop part-way: {error}. "
-                "Live pose and the recording continue."
+                f"The live poses of {session_id} could not be written, so its pose files are "
+                f"incomplete. Live pose and the recording continue.\n{error}"
             )
             if session_id == self._recording_session.session_id:
                 self._session_data_recorder.set_source_result("pose", failure=message)
@@ -13324,9 +13324,9 @@ class AppModel(ObservableObject):
         if name == InferenceModel.LIVE_RESULTS_FAILED:
             self.on_error(
                 "Live pose results stopped",
-                f"No live pose results are arriving: {value}. Tracking and anything that "
-                "waits for it (pellet, reach and tongue detection) do not work until they "
-                "return. Video and recorded poses are not affected.",
+                "No live pose results are arriving. Whatever waits for them, such as pellet "
+                "detection, does not work until they return. Video and the saved poses are "
+                f"not affected.\n{value}",
             )
             return
         if name == InferenceModel.STATUS:
