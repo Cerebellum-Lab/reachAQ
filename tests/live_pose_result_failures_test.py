@@ -8,7 +8,9 @@ The monitor loop, the worker's loop and both models' handlers are the real ones,
 threads. Worker processes are fakes; there is no camera, GPU or model.
 """
 
+import logging
 import queue
+import signal
 import threading
 import time
 from types import SimpleNamespace
@@ -21,8 +23,10 @@ from reachaq.app.model.app_model import AppModel
 from reachaq.app.model.inference_model import InferenceModel
 from reachaq.app.model.operator_alerts import ERROR_RULES, AlertSeverity
 from reachaq.core.frame_index import FrameIndexCategory
-from reachaq.inference import InferenceMode, InferenceMonitorDataMsg, InferenceStatus
+from reachaq.inference import InferenceMode, InferenceMonitorDataMsg, InferenceStatus, PoseResponse
 from reachaq.inference import pose_result_process
+from reachaq.inference.pose_process import InferenceStatusMessageKind
+from reachaq.inference.pose_result_live_process import LivePoseResultProcessWorker
 from reachaq.inference.pose_result_process import InferenceMonitorDataProc
 
 CAMERAS = ("camera1", "camera2")
@@ -295,3 +299,152 @@ def test_failed_pose_files_of_another_session_are_not_charged_to_this_one():
         Msg.LIVE_POSE_FILES_FAILED, ((SimpleNamespace(short_id="s1"), "disk full"), {}))
 
     assert app.results == [] and len(app.errors) == 1
+
+
+# ---- live result workers
+
+
+class _LoggedErrors(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.ERROR)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def _run_worker(process, count):
+    """The real worker loop over `count` poses. Returns its messages and error records."""
+    inputs, outputs = queue.Queue(), queue.Queue()
+    worker = LivePoseResultProcessWorker(
+        pose_algo=SimpleNamespace(process=process), monitored_parts_offsets=[], input_q=inputs,
+        output_q=outputs, camera_names=CAMERAS, generation=1,
+        log_config={"version": 1, "disable_existing_loggers": False})
+    for sequence in range(count):
+        inputs.put(([], sequence, ((sequence,), (sequence,)), ()))
+    handler = _LoggedErrors()
+    logger = logging.getLogger("reachaq.inference.pose_result_live_process")
+    logger.addHandler(handler)
+    thread = threading.Thread(target=worker.run, daemon=True)
+    try:
+        with mock.patch.object(signal, "signal"):
+            thread.start()
+            _until(lambda: inputs.empty() or not thread.is_alive())
+            alive = thread.is_alive()
+            worker._stop_requested.set()
+            thread.join(5)
+    finally:
+        logger.removeHandler(handler)
+    assert alive, "the worker died"
+    return list(outputs.queue), handler.records
+
+
+def _result(sequence):
+    return PoseResponse(sequence=sequence)
+
+
+def test_a_pose_that_raises_costs_its_own_result_only():
+    def process(_pose, *, sequence, **_):
+        if sequence in (3, 4):
+            raise KeyError("camera_pos")
+        return _result(sequence)
+
+    messages, _records = _run_worker(process, 10)
+
+    assert [args[0].sequence for kind, (args, _) in messages
+            if kind is Msg.POSE_RESULT_READY] == [0, 1, 2, 5, 6, 7, 8, 9]
+    assert not [kind for kind, _ in messages if kind is Msg.LIVE_POSE_RESULTS_FAILED]
+
+
+def test_poses_that_keep_raising_are_reported_without_flooding_the_log():
+    messages, records = _run_worker(mock.Mock(side_effect=KeyError("camera_pos")), 200)
+
+    ((kind, (args, _)),) = messages
+    assert kind is Msg.LIVE_POSE_RESULTS_FAILED
+    assert "KeyError" in args[0] and "camera_pos" in args[0]
+    assert len(records) == 1 and records[0].exc_info
+
+
+def test_a_worker_that_dies_while_starting_is_replaced(make_monitor):
+    made = []
+
+    def worker(pose_algo, generation):
+        made.append(_Worker(pose_algo, generation, ready=len(made) >= 2, alive=len(made) >= 2))
+        return made[-1]
+
+    monitor = make_monitor(make_worker=worker)
+    monitor.preview(30)
+
+    assert len(made) == 6  # the four, and one for each that died
+    assert len(monitor.proc._live_pose_workers) == 4
+    assert monitor.sent(Msg.LIVE_POSE_RESULTS_FAILED) == []
+
+
+@pytest.mark.parametrize("ready", [False, True], ids=["while starting", "once ready"])
+def test_workers_that_always_die_are_given_up_on_and_reported(make_monitor, ready):
+    monitor = make_monitor(make_worker=lambda algo, generation: _Worker(
+        algo, generation, ready=ready, alive=False))
+    monitor.preview(200)
+
+    assert len(monitor.workers) <= 4 + 8, "workers are respawned for ever"
+    ((error,),) = monitor.sent(Msg.LIVE_POSE_RESULTS_FAILED)
+    assert "worker" in error
+
+    # A new pose configuration starts again with workers of its own.
+    made = len(monitor.workers)
+    monitor.proc._pose_algo = SimpleNamespace(pose_result_columns=None, part_count=1)
+    monitor.preview(5)
+    assert len(monitor.workers) > made
+
+
+def test_a_worker_that_cannot_be_started_does_not_end_the_monitor(make_monitor):
+    monitor = make_monitor(make_worker=mock.Mock(side_effect=OSError(24, "Too many open files")))
+    monitor.preview(50)
+
+    assert len(monitor.sent(Msg.LIVE_POSE_RESULTS_FAILED)) == 1
+
+
+def _performance(model, *, poses=True):
+    """One 15 s report of the pose process, through the real message loop."""
+    stats = (150.0, 2000, 5.0, 6.0, 7.0, 8.0) if poses else (0.0, 2000, *[float("nan")] * 4)
+    model._notif_msg_queue = queue.Queue()
+    model._notif_msg_queue.put((InferenceStatusMessageKind.Performance, stats))
+    model._notif_msg_queue.put(None)
+    model._msg_thread_exit = threading.Event()
+    model._monitor_msg_queue()
+
+
+def test_poses_without_results_are_reported_once_until_results_return():
+    app = _app()
+    app._session_telemetry = mock.Mock()
+    model = _inference(app)
+    result = (Msg.POSE_RESULT_READY, ((mock.Mock(),), {}))
+
+    model._handle_monitor_data_proc_msg(*result)
+    _performance(model)
+    _performance(model)
+    assert app.errors == [], "one window without a result is a worker being replaced"
+    for _ in range(3):
+        _performance(model)
+    ((title, message),) = app.errors
+    assert ERROR_RULES[title].severity is AlertSeverity.ERROR
+    # The workers' own report of the same failure adds no second alert.
+    model._handle_monitor_data_proc_msg(Msg.LIVE_POSE_RESULTS_FAILED, (("KeyError",), {}))
+    assert len(app.errors) == 1
+
+    model._handle_monitor_data_proc_msg(*result)
+    model._handle_monitor_data_proc_msg(Msg.LIVE_POSE_RESULTS_FAILED, (("KeyError",), {}))
+    assert len(app.errors) == 2 and "KeyError" in app.errors[1][1]
+
+
+@pytest.mark.parametrize("case", ["no poses", "replay"])
+def test_no_result_is_expected_without_live_poses(case):
+    app = _app()
+    app._session_telemetry = mock.Mock()
+    model = _inference(app)
+    if case == "replay":
+        model._status = InferenceStatus.intersession
+    for _ in range(5):
+        _performance(model, poses=case != "no poses")
+
+    assert app.errors == []

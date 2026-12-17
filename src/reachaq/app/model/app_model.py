@@ -13321,6 +13321,14 @@ class AppModel(ObservableObject):
                 self._session_data_recorder.set_source_result("pose", failure=message)
             self.on_error("Live pose files failed", message)
             return
+        if name == InferenceModel.LIVE_RESULTS_FAILED:
+            self.on_error(
+                "Live pose results stopped",
+                f"No live pose results are arriving: {value}. Tracking and anything that "
+                "waits for it (pellet, reach and tongue detection) do not work until they "
+                "return. Video and recorded poses are not affected.",
+            )
+            return
         if name == InferenceModel.STATUS:
             new_is_live = value == InferenceStatus.live
             if new_is_live:

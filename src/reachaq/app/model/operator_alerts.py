@@ -170,6 +170,10 @@ ERROR_RULES: Mapping[str, _ErrorRule] = {
         AlertSeverity.ERROR, "Wait for the writer to finish before closing the app."),
     "Camera synchronization incomplete": _ErrorRule(
         AlertSeverity.WARNING, "Review this session's camera alignment before analysis."),
+    "Live pose results stopped": _ErrorRule(
+        AlertSeverity.ERROR,
+        "Stop System Mode and start it again. If it returns, send support a diagnostic bundle "
+        "(Help ▸ Export Diagnostic Bundle)."),
     "Storage capacity warning": _ErrorRule(AlertSeverity.WARNING, STORAGE_REMEDY),
     "Session notes were not saved": _ErrorRule(
         AlertSeverity.ERROR, "Copy the notes elsewhere and check the session folder is writable."),

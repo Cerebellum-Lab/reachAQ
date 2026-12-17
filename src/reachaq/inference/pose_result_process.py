@@ -46,6 +46,10 @@ logger = get_verbose_logger(__name__)
 # default 1 hour renew delay:
 LIVE_WORKERS_RENEW_TIMER_DELAY = float(os.getenv("REACHAQ_LIVE_WORKERS_RENEW_TIMER_DELAY",
                                                  60 * 60))
+# Deaths among one generation of live workers, within the window, after which they are
+# no longer replaced. Each start costs seconds of CPU the live path needs.
+LIVE_WORKER_MAX_DEATHS = 8
+LIVE_WORKER_DEATHS_WINDOW = 300.0
 
 
 def _get_project_camera_names(project: ProjectInfo) -> Tuple[str, ...]:
@@ -482,6 +486,8 @@ class InferenceMonitorDataProc(multiprocessing.Process):
         live_check_worker_tasks: Dict[LivePoseResultProcessWorker, Callable] = {}
         live_workers_generation = 0
         live_pose_sequence = 0
+        live_worker_deaths = collections.deque()  # when, in the current generation
+        live_workers_given_up = False
 
         thread_post_process: Optional[threading.Thread] = None
         ib_pose_data_list = []
@@ -688,6 +694,31 @@ class InferenceMonitorDataProc(multiprocessing.Process):
                     pass
                 live_check_worker_tasks[w] = live_old_worker_give_up
 
+        def start_live_worker():
+            """Start a worker of the current generation, unless they keep dying."""
+            if live_workers_given_up:
+                return
+            try:
+                live_new_workers.append(self._make_new_worker(pose_algo, live_workers_generation))
+            except Exception as err:
+                logger.exception("a live worker could not be started")
+                live_worker_died(f"{type(err).__name__}: {err}")
+
+        def live_worker_died(reason):
+            nonlocal live_workers_given_up
+            now = get_perf_now()
+            live_worker_deaths.append(now)
+            while now - live_worker_deaths[0] > LIVE_WORKER_DEATHS_WINDOW:
+                live_worker_deaths.popleft()
+            if len(live_worker_deaths) < LIVE_WORKER_MAX_DEATHS:
+                start_live_worker()
+            elif not live_workers_given_up:
+                live_workers_given_up = True
+                error = (f"live pose workers keep stopping ({len(live_worker_deaths)} within "
+                         f"{LIVE_WORKER_DEATHS_WINDOW / 60:.0f} minutes; last: {reason})")
+                logger.error("%s; no more are started", error)
+                self._send_msg(InferenceMonitorDataMsg.LIVE_POSE_RESULTS_FAILED, error)
+
         cur_local_prj = self._project
         tot_count_data_received = 0
         last_generation_renew_perf_c = get_perf_now()
@@ -787,6 +818,12 @@ class InferenceMonitorDataProc(multiprocessing.Process):
                         logger.verbose("using new ready worker %s", wrk)
                         live_new_workers.remove(wrk)
                         live_pose_workers.append(wrk)
+                    elif not wrk.is_alive():
+                        wrk.join(0)
+                        logger.warning("live worker died while starting: %s", wrk)
+                        live_new_workers.remove(wrk)
+                        if wrk.generation == live_workers_generation:
+                            live_worker_died(f"{wrk} while starting")
 
             has_current_gen = any(
                 wrk.generation == live_workers_generation and wrk.is_alive()
@@ -807,7 +844,7 @@ class InferenceMonitorDataProc(multiprocessing.Process):
                     wrk.join(0)
                     logger.warning("detected unexpected dead live worker: %s", wrk)
                     to_remove.add(wrk)
-                    live_new_workers.append(self._make_new_worker(pose_algo, live_workers_generation))
+                    live_worker_died(str(wrk))
             for wrk in to_remove:
                 live_pose_workers.remove(wrk)
             # renew workers every X delay:
@@ -819,8 +856,10 @@ class InferenceMonitorDataProc(multiprocessing.Process):
                 live_workers_generation += 1
                 last_generation_renew_perf_c = perf_now
                 logger.notice("making new workers generation-%s..", live_workers_generation)
+                live_worker_deaths.clear()
+                live_workers_given_up = False
                 for _ in range(self._tot_live_workers):
-                    live_new_workers.append(self._make_new_worker(pose_algo, live_workers_generation))
+                    start_live_worker()
             # check for finished old workers:
             for wrk in tuple(live_old_workers):
                 if wrk.is_alive():
