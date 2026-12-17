@@ -6,6 +6,8 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.4.0] - 2026-12-17
+
 ### Added
 
 - **Host support for the CAN IO module**, off by default (`hardware.ioModuleEnabled`,
