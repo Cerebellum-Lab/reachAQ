@@ -49,9 +49,9 @@ from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingS
 from reachaq.app.model.calibration_install import install_new_calibration
 from reachaq.app.model.calibration_reminder import (
     MAKE_CALIBRATION_MENU_PATH, calibration_due, due_label_text, reminder_text)
-from reachaq.app.model.dcs_calibration import (DEFAULT_DCS_DURATION, DEFAULT_DCS_TIMEOUT, DCS_NOISY_DISTANCE,
+from reachaq.app.model.dcs_calibration import (ARMS_NOT_SET, DEFAULT_DCS_DURATION, DEFAULT_DCS_TIMEOUT, DCS_NOISY_DISTANCE,
                                                DcsCapture, DcsFailure, DcsSamples, default_dcs_path,
-                                               evaluate_dcs, save_dcs)
+                                               dcs_run_refusal, evaluate_dcs, save_dcs)
 from reachaq.app.model.dcs_state import DcsState
 from reachaq.app.model.operator_actions import (add_refresh_listener, begin_nidaq_discovery,
                                                 end_nidaq_discovery, hardware_refresh_refusal,
@@ -691,7 +691,7 @@ class MainWindow(QMainWindow):
             measurement = evaluate_dcs(app_model, samples, post_event=self._post_api_event)
         except DcsFailure as failure:
             # Too little or noisy data is only logged, as it always was; the rest are told.
-            if failure.reason in ("NoActiveCalibration", "StageScale"):
+            if failure.reason in ("NoActiveCalibration", "StageScale", ARMS_NOT_SET):
                 QMessageBox.warning(self, "Calibrate Coordinate System",
                                     str(failure).removeprefix("Coordinate-system calibration failed: "))
             return
@@ -751,7 +751,7 @@ class MainWindow(QMainWindow):
         action.setChecked(True)
         action.setIcon(_toolbar_icon("fa5s.crosshairs", color=_TOOLBAR_ICON_WARNING_COLOR))
         capture.start()
-        self._status_label.setText("Capturing data ..")
+        self._status_label.setText("Setting the arms and capturing data ..")
         #
         yield
         #
@@ -782,13 +782,25 @@ class MainWindow(QMainWindow):
                 logger.verbose("AppModelStatus not idle (%s), not starting acquisition", app_status)
 
     def on_calibrate_diamond_triangle(self, is_toggled):
-        refusal = self._app_model.dcs_refusal() if is_toggled and self._diamond_triangle_calib_run is None else None
+        starting = is_toggled and self._diamond_triangle_calib_run is None
+        refusal = self._app_model.dcs_refusal() if starting else None
+        if starting and refusal is None:
+            answer = QMessageBox.question(
+                self, "Calibrate Coordinate System",
+                "The spoon arm and the cap will move: the spoon arm goes to its delivery angle and the cap "
+                "opens, then the coordinate system is measured.\n\nKeep hands clear of the stage.",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Ok:
+                self.calib_diamond_triangle_action.setChecked(False)
+                return
+            # The app's state can change while the question is open (the local API).
+            refusal = dcs_run_refusal(self._app_model)
         if refusal is not None:
             logger.error("%s", refusal)
             self.calib_diamond_triangle_action.setChecked(False)
             QMessageBox.warning(self, "Calibrate Coordinate System", refusal)
             return
-        if is_toggled and self._diamond_triangle_calib_run is None:
+        if starting:
             self._diamond_triangle_calib_run = self._make_diamond_triangle_calib_run()
         calib_run = self._diamond_triangle_calib_run
         if is_toggled:

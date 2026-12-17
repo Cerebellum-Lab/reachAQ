@@ -32,7 +32,7 @@ def manual_ok(monkeypatch):
 
 
 def test_every_command_that_moves_the_stage_needs_motion_and_stop_needs_nothing():
-    moving = {"capture.start", "hardware.refresh", "record.start", "calib.make3d", "stage.home", "stage.set",
+    moving = {"capture.start", "hardware.refresh", "record.start", "calib.dcs", "calib.make3d", "stage.home", "stage.set",
               "pellet.load", "pellet.send", "pellet.retract", "pellet.release", "pellet.cover"}
     assert {name for name, c in COMMANDS.items() if "motion" in c.confirm} == moving
     assert COMMANDS["stage.stop"].confirm == frozenset()
@@ -308,7 +308,7 @@ def test_a_long_job_answers_pending_then_sends_its_result(app_model, monkeypatch
     monkeypatch.setattr(app_model, "_rpc_service", rpc)
     monkeypatch.setattr("reachaq.app.model.dcs_calibration.run_dcs",
                         lambda app, **kw: {"path": "/x.yaml", "kw": kw})
-    rsp = _call(app_model, "calib.dcs", {"duration": 5, "overwrite": True}, nonce="dcs1")
+    rsp = _call(app_model, "calib.dcs", _motion(duration=5, overwrite=True), nonce="dcs1")
     assert rsp.result is ApiCommandRequestResult.PENDING_WITH_NOTIFICATION
     assert done.wait(5)
     final, = sent
@@ -327,7 +327,7 @@ def test_a_long_job_that_is_refused_sends_the_reason(app_model, monkeypatch):
         raise DcsFailure("live 3D is off")
 
     monkeypatch.setattr("reachaq.app.model.dcs_calibration.run_dcs", refuse)
-    _call(app_model, "calib.dcs")
+    _call(app_model, "calib.dcs", _motion())
     assert done.wait(5)
     assert sent[0].result is ApiCommandRequestResult.FAILED and sent[0].error_message == "live 3D is off"
 
@@ -384,8 +384,8 @@ def test_one_long_job_at_a_time(app_model, monkeypatch):
 
     monkeypatch.setattr("reachaq.app.model.dcs_calibration.run_dcs", slow)
     try:
-        assert _call(app_model, "calib.dcs").result is ApiCommandRequestResult.PENDING_WITH_NOTIFICATION
-        rsp = _call(app_model, "calib.dcs", nonce="n2")
+        assert _call(app_model, "calib.dcs", _motion()).result is ApiCommandRequestResult.PENDING_WITH_NOTIFICATION
+        rsp = _call(app_model, "calib.dcs", _motion(), nonce="n2")
         assert rsp.result is ApiCommandRequestResult.FAILED and "calib.dcs is still running" in rsp.error_message
     finally:
         release.set()
@@ -402,7 +402,7 @@ def test_a_dcs_duration_out_of_range_is_refused(app_model, monkeypatch, duration
     monkeypatch.setattr(app_model, "_rpc_service", SimpleNamespace(
         send_command_result=lambda rsp: (sent.append(rsp), done.set())))
     monkeypatch.setattr("reachaq.app.model.dcs_calibration.run_dcs", pytest.fail)
-    _call(app_model, "calib.dcs", {"duration": duration})
+    _call(app_model, "calib.dcs", _motion(duration=duration))
     assert done.wait(5) and "duration" in sent[0].error_message
 
 
@@ -483,3 +483,9 @@ def test_a_pellet_transition_already_running_at_the_deadline_is_waited_for(monke
     _threading.Timer(0.4, release.set).start()  # finishes after the 0.2 s deadline
     assert remote_commands._pellet_transition(app, "send_pellet", force=True)["sent"] is True
     assert started.is_set() and event.calls == [{"force": True}]
+
+
+def test_a_dcs_run_moves_the_arms_so_it_needs_the_motion_confirmation(app_model, monkeypatch):
+    monkeypatch.setattr("reachaq.app.model.dcs_calibration.run_dcs", pytest.fail)
+    rsp = _call(app_model, "calib.dcs", {"dryRun": True})
+    assert rsp.result is ApiCommandRequestResult.FAILED and "--confirm-motion" in rsp.error_message

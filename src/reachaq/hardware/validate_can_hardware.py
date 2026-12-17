@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import signal
 import sys
 import time
 from pathlib import Path
@@ -20,7 +22,16 @@ from reachaq.device import (
     MotorConfigurationFile,
     Target,
 )
-from reachaq.device.device_interface import Acknowledge
+from reachaq.device.can_interface import STEPPER_STOP_UUID, _STEPPER_MAX_POS
+from reachaq.device.device_interface import Acknowledge, Version
+from reachaq.device.motion_deadline import home_deadline
+
+#: How long a home is waited for when the board did not report its homing velocity.
+DEFAULT_HOME_SECONDS = 10.0
+#: How long the board has to acknowledge a STOP before it is sent an ESTOP as well.
+STOP_CONFIRM_SECONDS = 0.5
+#: Signals that end the tool, and so must stop the stage first.
+_STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 
 
 def main() -> int:
@@ -49,11 +60,17 @@ def main() -> int:
         print(f"pellet board address: {interface.pellet_address}")
 
         if args.action == "discover":
-            return _refusal_exit_status(_listen(interface, args.listen_seconds))
+            messages = _listen(interface, args.listen_seconds)
+            if not messages:
+                raise RuntimeError("no answer: nothing was received from the board")
+            return _refusal_exit_status(messages)
         if args.action == "version":
             if not interface.request_version():
                 raise RuntimeError("firmware version request failed")
-            return _refusal_exit_status(_listen(interface, args.listen_seconds))
+            messages = _listen(interface, args.listen_seconds)
+            if not any(isinstance(message, Version) for message in messages):
+                raise RuntimeError("the board did not answer the version request")
+            return _refusal_exit_status(messages)
         if args.action == "listen":
             return _refusal_exit_status(_listen(interface, args.listen_seconds))
         if args.action == "request-motor-config":
@@ -86,7 +103,7 @@ def main() -> int:
         elif args.action == "move-cover-servo":
             _require_success(interface.move_cover_servo(args.position), args.action)
         elif args.action == "home":
-            _require_success(interface.stepper_home(_motor_from_name(args.motor)), args.action)
+            return _home(interface, _motor_from_name(args.motor), args.listen_seconds)
         else:
             raise RuntimeError(f"Unhandled action: {args.action}")
         return _refusal_exit_status(_listen(interface, args.listen_seconds))
@@ -143,25 +160,129 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _listen(interface: CanInterface, seconds: float) -> List[Acknowledge]:
+def _home(interface: CanInterface, motor: Motor, listen_seconds: float) -> int:
+    """Home one axis and wait for the board to say it ended.
+
+    The board acknowledges a home when the axis has finished. No acknowledgement
+    by the time the slowest home is over means the axis may still be moving, so
+    that, and anything else that ends the wait, stops the stage before the bus
+    is closed.
+    """
+    if motor in (Motor.PELLET_LOAD_SERVO, Motor.PELLET_COVER_SERVO):
+        raise RuntimeError("home needs --motor x, y or z")
+    seconds = max(listen_seconds, _home_seconds(interface, motor))
+    with _stop_the_stage_on_error(interface):
+        _require_success(interface.stepper_home(motor), "home")
+        uuid = interface.uuid()
+        messages = _listen(interface, seconds, until_uuid=uuid)
+        if not _acknowledged(messages, uuid):
+            raise RuntimeError(
+                f"the board did not answer the home within {seconds:.1f} s")
+    return _refusal_exit_status(messages)
+
+
+def _home_seconds(interface: CanInterface, motor: Motor) -> float:
+    """How long the axis may take to home: full travel at the homing velocity it reported."""
+    config = getattr(interface, "get_motor_configuration", lambda _motor: None)(motor)
+    seconds = home_deadline(getattr(config, "homing_velocity", None), _STEPPER_MAX_POS)
+    return DEFAULT_HOME_SECONDS if seconds is None else seconds
+
+
+def _acknowledged(messages: Sequence, uuid: int) -> bool:
+    return any(isinstance(message, Acknowledge) and message.uuid == uuid for message in messages)
+
+
+@contextlib.contextmanager
+def _stop_the_stage_on_error(interface: CanInterface):
+    """Stop the stage if the block ends in any error, an interrupt included.
+
+    SIGTERM and SIGHUP end it as Ctrl-C does. All of them are ignored while the
+    stop is sent, so that a second Ctrl-C cannot cut it short.
+    """
+    def interrupt(_number, _frame):
+        raise KeyboardInterrupt
+
+    signals = [getattr(signal, name) for name in _STOP_SIGNALS if hasattr(signal, name)]
+    previous = {number: signal.signal(number, interrupt) for number in signals}
+    try:
+        try:
+            yield
+        except BaseException:
+            for number in signals:
+                signal.signal(number, signal.SIG_IGN)
+            _stop_the_stage(interface)
+            raise
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def _stop_the_stage(interface: CanInterface) -> None:
+    """STEPPER_STOP where the board has it (capability bit 9), else ESTOP.
+
+    ESTOP follows a STOP the board does not acknowledge. It latches, so the
+    operator is told how to clear it. Nothing here raises.
+    """
+    if interface.has_stepper_motion_safety and _send_stop(interface):
+        print("STOP sent and acknowledged: the axis needs a home before it moves again.",
+              file=sys.stderr)
+        return
+    if any(_sent(lambda: interface.estop(True), "ESTOP") for _attempt in range(2)):
+        print(
+            "ESTOP sent: the board is latched and refuses motion. To clear it, use Hardware "
+            "Control > Home or Refresh Hardware in reachAQ.", file=sys.stderr)
+        return
+    print("ERROR: the stage could not be stopped: cut the stage's power now.", file=sys.stderr)
+
+
+def _send_stop(interface: CanInterface) -> bool:
+    """Send STEPPER_STOP to every axis. True only once the board has acknowledged it."""
+    if not _sent(interface.stepper_stop, "STOP"):
+        return False
+    end = time.perf_counter() + STOP_CONFIRM_SECONDS
+    try:
+        while time.perf_counter() < end:
+            for message in interface.read(50, collect_ms=5):
+                if (isinstance(message, Acknowledge) and message.uuid == STEPPER_STOP_UUID
+                        and message.error == 0):
+                    return True
+            time.sleep(0.005)
+    except Exception as error:
+        print(f"ERROR: reading the STOP's answer failed: {error}", file=sys.stderr)
+    return False
+
+
+def _sent(send, name: str) -> bool:
+    try:
+        if send():
+            return True
+        print(f"ERROR: {name} was not written to the bus", file=sys.stderr)
+    except Exception as error:
+        print(f"ERROR: {name} failed: {error}", file=sys.stderr)
+    return False
+
+
+def _listen(interface: CanInterface, seconds: float, *, until_uuid=None) -> List:
+    """Print and return what arrives in `seconds`, or until `until_uuid` is acknowledged."""
     print(f"listening for {seconds:.3f} seconds")
     end = time.perf_counter() + seconds
-    count = 0
-    refusals: List[Acknowledge] = []
+    received: List = []
     while time.perf_counter() < end:
         messages = interface.read(50, collect_ms=5)
         for message in messages:
-            count += 1
+            received.append(message)
             print(f"  {message!r}")
-            if isinstance(message, Acknowledge) and message.is_failure:
-                refusals.append(message)
+        if until_uuid is not None and _acknowledged(messages, until_uuid):
+            break
         if not messages:
             time.sleep(0.005)
-    print(f"received {count} translated CAN messages")
-    return refusals
+    print(f"received {len(received)} translated CAN messages")
+    return received
 
 
-def _refusal_exit_status(refusals: Sequence[Acknowledge]) -> int:
+def _refusal_exit_status(messages: Sequence) -> int:
+    refusals = [message for message in messages
+                if isinstance(message, Acknowledge) and message.is_failure]
     for refusal in refusals:
         print(f"ERROR: uuid {refusal.uuid}: {refusal.failure_reason}", file=sys.stderr)
     return 1 if refusals else 0
@@ -219,6 +340,9 @@ def _require_success(result: bool, action: str) -> None:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("ERROR: interrupted", file=sys.stderr)
+        raise SystemExit(130)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1)

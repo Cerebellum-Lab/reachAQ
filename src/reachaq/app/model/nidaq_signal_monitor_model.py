@@ -152,6 +152,15 @@ def _nidaq_signal_stream_worker(
         _put_worker_message(message_queue, (_WORKER_STOPPED, None))
 
 
+#: How long the stream's clock must read as lost, on top of its own 0.5 s, before a
+#: worker that has said nothing is reported. Longer than the 1 s a read may take to
+#: time out in the driver, whose own error names what failed and should come first.
+STALL_REPORT_AFTER_S = 2.0
+#: A longer gap than this between two looks means the monitor's own thread, or the whole
+#: machine, was held up. The silence before it then says nothing about the worker.
+_STALL_LOOK_GAP_S = 0.5
+
+
 class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
     CONFIGURATION = "configuration"
     HARDWARE_ENABLED = "hardware_enabled"
@@ -200,6 +209,8 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
         self.stream_clock = NidaqStreamClock(self._mp_ctx)
         self._is_starting = False
         self._is_running = False
+        #: The worker held hangs: alive, with no error, and delivering nothing.
+        self._is_stalled = False
         self._status_message = "NI-DAQ signal stream disabled"
         self._error_message = ""
         self._timing_configuration = NidaqTimingConfiguration()
@@ -233,6 +244,11 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
     @property
     def is_running(self) -> bool:
         return self._is_running
+
+    @property
+    def is_stalled(self) -> bool:
+        """Whether the stream hangs: reported as failed, with its worker still there."""
+        return self._is_stalled
 
     @property
     def is_starting(self) -> bool:
@@ -476,6 +492,10 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
         self._on_property_changed(self.CONFIGURATION, configuration, previous)
 
     def start(self) -> bool:
+        if self._is_stalled:
+            # Its worker is still there, holding the boards. Outside the lock,
+            # which the monitor's thread needs to end.
+            self.stop()
         with self._lock:
             if self._is_running or self._is_starting:
                 return True
@@ -691,8 +711,20 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
         worker_error = ""
         ready = False
         unexpected_exit = False
+        lost_since = None
+        looked_at = time.perf_counter()
         try:
             while True:
+                if ready and not worker_error and not stop_event.is_set():
+                    lost = self.stream_clock.lost(generation)
+                    now = time.perf_counter()
+                    if not lost or lost_since is None or now - looked_at > _STALL_LOOK_GAP_S:
+                        lost_since = now if lost else None
+                    looked_at = now
+                    if not lost:
+                        self._note_stream_delivers(process)
+                    elif now - lost_since >= STALL_REPORT_AFTER_S:
+                        self._note_stream_hangs(process, lost)
                 if (
                     process.is_alive()
                     and not ready
@@ -826,10 +858,46 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                         )
             self._finalize_worker(process)
 
+    def _note_stream_hangs(self, process, lost: str) -> None:
+        """Report a worker that delivers nothing as one that failed, once.
+
+        It is kept, as its read may still return or raise.
+        """
+        with self._lock:
+            if process is not self._process or self._is_stalled:
+                return
+            self._is_stalled = True
+            error = f"{lost}; its worker process hangs with no error"
+            log_hardware_initialization(
+                logger,
+                "FAILED | NI-DAQ signal stream | worker_pid=%s error=%s",
+                process.pid,
+                error,
+                level=logging.ERROR,
+            )
+            self._set_error(error)
+            self._set_running(False)
+            self._set_status("NI-DAQ signal stream hangs")
+
+    def _note_stream_delivers(self, process) -> None:
+        """Take back the report of a hang: the stream delivers again."""
+        if not self._is_stalled:
+            return
+        with self._lock:
+            if process is not self._process or not self._is_stalled:
+                return
+            self._is_stalled = False
+            logger.warning(
+                "The NI-DAQ input stream delivers samples again (worker pid=%s)", process.pid)
+            self._set_error("")
+            self._set_running(True)
+            self._set_status("NI-DAQ signal stream running")
+
     def _finalize_worker(self, process) -> None:
         with self._lock:
             if process is not self._process:
                 return
+            self._is_stalled = False
             self._process = None
             self._message_queue = None
             self._process_stop_event = None

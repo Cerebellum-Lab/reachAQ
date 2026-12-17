@@ -71,6 +71,9 @@ class _InterfaceThatAnswers:
     def stepper_home(self, motor):
         return True
 
+    def uuid(self):
+        return 7
+
     def read(self, max_count, *, collect_ms=0):
         out, self._pending = self._pending, []
         return out

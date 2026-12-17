@@ -57,7 +57,15 @@ from .device_interface import (
     SyncClapObservation,
     DigitalPulseStatus,
     PressureReading,
+    IoDigitalState,
+    IoAnalogBlock,
+    IoAnalogStopped,
+    IoPulseStatus,
+    IoCommandResult,
+    IoModuleState,
 )
+from .io_module import IoModuleBank
+from .io_module_supervisor import IoModuleSupervisor
 
 
 logger = get_verbose_logger(__name__)
@@ -363,7 +371,9 @@ class CanDevice(Device):
                  failure_callback: Optional[Callable[[CanFailure], None]] = None,
                  operation_callback: Optional[Callable[..., None]] = None,
                  estop_callback: Optional[Callable[[str, Tuple[Motor, ...], bool], None]] = None,
-                 hold_until_release: bool = False):
+                 hold_until_release: bool = False,
+                 io_module_enabled: bool = False,
+                 io_module_max_on_cap_s: float = 10.0):
         """
         Initialize the CANbus device interface.
 
@@ -378,10 +388,14 @@ class CanDevice(Device):
             hold_until_release: After a stop, refuse motion here until release_estop, on every
                 firmware (only 2.3.1's ESTOP latches on the board). False: only what was
                 accepted before the stop is refused.
+            io_module_enabled: Read the IO modules (board type 2) on the bus. SocketCAN only.
+            io_module_max_on_cap_s: The longest a power output may be left on, in seconds.
         """
         self._can_transport_configuration = can_transport or CanTransportConfiguration.from_environment()
         self._required_targets = tuple(required_targets or (Target.PELLET_DEVICE,))
         self._interface: Union[CanInterface, EmulationInterface] = self._make_device_interface(force_emulation)
+        if io_module_enabled:
+            self._enable_io_modules(io_module_max_on_cap_s)
 
         super().__init__(self._interface, api)
 
@@ -474,6 +488,8 @@ class CanDevice(Device):
         self._commands_handler_thread: Optional[threading.Thread] = None
         self._commands_handler_watchdog_perf_c = math.nan
         self._pellet_status_check_thread: Optional[threading.Thread] = None
+        self._io_supervisor: Optional[IoModuleSupervisor] = None
+        self._reader_watchdog: Optional[Callable[[], float]] = None
         self._next_clock_sync_perf = time.perf_counter() + 30.0
         # Optional latency-record hook, called as (stage, fields) from the
         # thread that reaches each stage: the caller (enqueue), the command
@@ -507,6 +523,27 @@ class CanDevice(Device):
 
     def is_motor_required(self, motor: Motor) -> bool:
         return self.is_target_required(target_of_motor(motor))
+
+    @property
+    def io_modules(self) -> Optional[IoModuleBank]:
+        """The IO modules on the bus, or None when they are not enabled or not possible."""
+        return getattr(self._interface, "io_modules", None)
+
+    @property
+    def io_supervisor_running(self) -> bool:
+        """Whether the thread that serves the IO modules is up. Without it a non-zero duty waits for ever."""
+        supervisor = self._io_supervisor
+        return supervisor is not None and supervisor.running
+
+    def _enable_io_modules(self, max_on_cap_s: float) -> None:
+        interface = self._interface
+        if (isinstance(interface, CanInterface)
+                and self._can_transport_configuration.kind == CanTransportKind.SOCKETCAN):
+            interface.enable_io_modules(max_on_cap_s=max_on_cap_s)
+        else:
+            logger.warning(
+                "IO modules are enabled, but they need the SocketCAN transport (this is %s): "
+                "they will not be used", self._can_transport_configuration.kind.value)
 
     def _make_device_interface(self, force_emulation: bool) -> Union[CanInterface, EmulationInterface]:
         transport = self._can_transport_configuration
@@ -805,6 +842,24 @@ class CanDevice(Device):
             ),
             SyncBarcodeReport: lambda message: self._api.send_message(
                 SystemStatusMessageKind.SYNC_BARCODE_REPORT, message,
+            ),
+            IoDigitalState: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_DIGITAL_STATE, message,
+            ),
+            IoAnalogBlock: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_ANALOG_BLOCK, message,
+            ),
+            IoAnalogStopped: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_ANALOG_STOPPED, message,
+            ),
+            IoPulseStatus: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_PULSE_STATUS, message,
+            ),
+            IoCommandResult: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_COMMAND_RESULT, message,
+            ),
+            IoModuleState: lambda message: self._api.send_message(
+                SystemStatusMessageKind.IO_MODULE_STATE, message,
             ),
 
             StepperFault: self._handle_stepper_fault,
@@ -1131,6 +1186,7 @@ class CanDevice(Device):
         be written), ESTOP otherwise. The release is always ESTOP(0): harmless on a board
         that is not latched, and needed by one that is."""
         if asserted and self.stepper_motion_safety and self._write_stepper_stop(reason):
+            self._stop_io_modules(reason)
             return True
         estop = getattr(self._interface, "estop", None)
         sent = False
@@ -1155,11 +1211,24 @@ class CanDevice(Device):
             self._forget_commanded_positions()  # where a stop left the axes is not known
         if asserted:
             logger.error("Pellet ESTOP %s: %s", "sent" if sent else "NOT SENT (bus write failed)", reason)
+            self._stop_io_modules(reason)
         elif sent:
             logger.notice("Pellet ESTOP released: %s", reason)
         else:
             logger.error("Pellet ESTOP release NOT SENT (bus write failed): %s", reason)
         return sent
+
+    def _stop_io_modules(self, reason: str) -> None:
+        """Every pellet stop also stops the IO modules (Ben, 2026-12-09), right after the pellet's
+        frame, also when that frame could not be written. Their frames go on a thread of their own,
+        so this never waits for the bus or an ack. The pellet's next written release takes it off."""
+        bank = self.io_modules
+        if bank is None:
+            return
+        try:
+            bank.follow_pellet_stop(reason)
+        except Exception:  # the pellet's stop is already written; nothing here may undo it
+            logger.exception("The IO modules could not follow the pellet stop (%s)", reason)
 
     def _notify_estop(self, reason: str, sent: bool) -> None:
         callback = self._estop_callback
@@ -1261,6 +1330,32 @@ class CanDevice(Device):
         board.kind = kind
         board.ctx = ctx
         self._end_stopped_commands(self._stop_reason, cur_commands)
+
+    def set_reader_watchdog(self, stamp: Callable[[], float]) -> None:
+        """How to read the CAN reader thread's stamp. That thread is ``DeviceConnection``'s, not
+        this class's, and the IO supervisor counts a reader it cannot read as stale."""
+        self._reader_watchdog = stamp
+        supervisor = self._io_supervisor
+        if supervisor is not None:
+            supervisor.reader_stamp = stamp
+
+    def _start_io_supervisor(self) -> None:
+        bank = self.io_modules
+        if bank is None:
+            return
+        for board in bank.boards():
+            board.last_frame_host_perf = None  # a frame of the last connection says nothing of this one
+            board.control.reopen()  # the last supervisor's stop closed it
+        interface = self._interface
+        self._io_supervisor = IoModuleSupervisor(
+            bank,
+            reader_stamp=self._reader_watchdog,
+            writer_stamp=lambda: self._commands_handler_watchdog_perf_c,
+            post=self._post_io_source,
+            request_capabilities=interface.request_capabilities,
+            request_clock_sync=interface.request_clock_sync,
+        )
+        self._io_supervisor.start()
 
     def _put_to_cmd_queue(self, obj):
         if self._want_exit.is_set():
@@ -2087,6 +2182,7 @@ class CanDevice(Device):
             target=self._command_handler, name="CanCommandHandler", daemon=True)
         thread.start()
         self._commands_handler_thread = thread  # only assign after start
+        self._start_io_supervisor()
         thread = self._pellet_status_check_thread
         if thread is not None and thread.is_alive():
             logger.debug("PelletStatus check thread already alive")
@@ -2149,6 +2245,13 @@ class CanDevice(Device):
                     self._write_stepper_stop("teardown: the CAN device is disconnecting", quiet=True)
         except Exception:
             logger.exception("Pellet stop before the device disconnect failed")
+        # Next, with the bus and both CAN threads still up: every IO output off, every lease stopped.
+        supervisor, self._io_supervisor = self._io_supervisor, None
+        if supervisor is not None:
+            try:
+                supervisor.stop("disconnect")
+            except Exception:  # the pellet's teardown below must not depend on the IO modules
+                logger.exception("Could not stop the IO module supervisor")
         with self._disconnect_lock:
             self._want_exit.set()
             with self._command_execution_lock:
@@ -2445,6 +2548,18 @@ class CanDevice(Device):
         # DeviceConnection), never with when it was processed: after a stall of the whole
         # process the first batch holds frames received before the deadline.
         self._last_rx_perf = get_perf_now() if read_started is None else float(read_started)
+
+    def _post_io_source(self, source) -> None:
+        """Hand on what the IO supervisor reports, as a frame's Source is handed on, without the
+        reader's stamp: that stamp proves a read begun after a motion deadline has completed, and a
+        supervisor tick that runs before the reader after a stall proves nothing of the kind."""
+        if self._api is None:
+            return
+        handler = self._data_handlers.get(type(source))
+        if handler is None:
+            logger.warning("Unhandled data type: %s", type(source))
+        else:
+            handler(source)
 
     def _report_stepper_status(self, message: StepperStatus):
         """

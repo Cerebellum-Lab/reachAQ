@@ -218,7 +218,9 @@ def _analysis_plot_worker(
                 for buffer in buffers.values():
                     buffer.clear()
                 latest_x = 0.0
-                last_raw_sample_index = raw_ring.current_end_sample_index()
+                end_sample_index = raw_ring.current_end_sample_index()
+                if end_sample_index is not None:
+                    last_raw_sample_index = end_sample_index
                 dirty = True
 
         if stopped:

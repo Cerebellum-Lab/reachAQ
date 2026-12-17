@@ -9,12 +9,13 @@ pairing the timekeeper's barcode times with the edges the NI-DAQ sampled gives
 timekeeper -> NI time. Composing them puts pellet events on the NI sample
 timeline the cameras and tones are already on.
 
-Post-session and read-only over the recorded evidence: it never rewrites a
-device row's event time.
+Post-session and read-only over the recorded evidence. It never rewrites a row;
+`_apply_chain_tier` uses its record.
 """
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import json
 import math
@@ -140,6 +141,9 @@ PAIRING_HOST_TIME, PAIRING_HOST_ENDPOINTS = "host_time", "host_endpoints"
 #: slope is within this of 1: the two clocks differ by tens of ppm, so anything else is a bad stamp.
 ENDPOINT_SLOPE_TOLERANCE = 0.01
 NI_TIME_NOTE = "NI sample index / sample rate (s); cameraNidaqAlignment.niToHost maps it to host perf time"
+#: The event-time tier of a row the chain moved, between an NI physical edge and board_clock_affine.
+EVENT_TIMESTAMP_METHOD = "board_clock_chain"
+EVENT_TIMING_CONFIDENCE = "nidaq_chain"
 #: Every edge of a kept frame is a fit point, and a frame has 2 to 34 of them.
 BARCODE_FIT_MIN_FRAMES = 10
 BARCODE_FIT_MIN_POINTS = 20
@@ -666,4 +670,128 @@ def board_clock_chain(
     return _record(
         "fitted", "", timekeeper=timekeeper, ignored=ignored, rejected=rejected, boards=boards,
         pairing=pairing, outside=outside,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _BootLink:
+    """One board boot's map to NI seconds, and the board seconds the evidence for it covers."""
+    to_ni: clocks.PiecewiseClockFit
+    first_seconds: float
+    last_seconds: float
+
+
+@dataclasses.dataclass(frozen=True)
+class BoardEventMapper:
+    """Board time to NI seconds and host perf time, only where a chain has the evidence.
+
+    A time outside its boot's span, or of a boot with no link, has no answer: the
+    table it would be read from continues past the evidence, but that is extrapolation.
+    Rows name a boot and not a board, so this is keyed on the boot alone.
+    """
+    links: Mapping[int, _BootLink]
+    ni_to_host: clocks.PiecewiseClockFit
+    cross_checked: bool
+
+    def has_boot(self, boot_id: int) -> bool:
+        return boot_id in self.links
+
+    def ni_seconds_array(self, boot_ids, board_us) -> numpy.ndarray:
+        """NI seconds of each (boot, board microseconds), NaN where there is none. One table lookup a boot, not a row."""
+        boots = numpy.asarray(boot_ids, dtype=numpy.int64)
+        seconds = numpy.asarray(board_us, dtype=numpy.float64) / 1e6
+        ni_seconds = numpy.full(seconds.shape, numpy.nan)
+        for boot_id, link in self.links.items():
+            covered = numpy.flatnonzero(
+                (boots == boot_id) & (seconds >= link.first_seconds) & (seconds <= link.last_seconds),
+            )
+            if covered.size:
+                ni_seconds[covered] = link.to_ni.map(seconds[covered])
+        return ni_seconds
+
+    def ni_seconds(self, boot_id: int, board_us: int) -> Optional[float]:
+        """None for an unknown boot or a time outside the evidence span."""
+        found = float(self.ni_seconds_array([boot_id], [board_us])[0])
+        return None if math.isnan(found) else found
+
+    def perf_times(self, ni_seconds) -> numpy.ndarray:
+        return numpy.asarray(self.ni_to_host.map(ni_seconds), dtype=numpy.float64)
+
+    def perf_time(self, ni_seconds: float) -> float:
+        return float(self.ni_to_host.map(ni_seconds))
+
+    def as_summary(self) -> dict:
+        """`boardClockChain.applied` before any row has been counted."""
+        return {**not_applied(""), "applied": True, "crossChecked": self.cross_checked}
+
+
+def not_applied(reason: str) -> dict:
+    """`boardClockChain.applied` of a session whose rows the chain did not move, and why."""
+    return {
+        "applied": False, "reason": reason, "rows": 0, "skippedNoLink": 0, "skippedOutsideSpan": 0,
+        "crossChecked": False,
+    }
+
+
+def _ni_to_host_table(ni_fit) -> Optional[clocks.PiecewiseClockFit]:
+    """The fit as alignment.json's reader gets it back: what a mapped row is checked against, to the last digit."""
+    return clocks.fit_from_record(ni_fit.as_record(include_knots=True))
+
+
+def mapper_refusal(record, ni_fit) -> str:
+    """Why `record` may not move event times, or "" when it may."""
+    if record.get("status") != "fitted":
+        return f"the chain is {record.get('status')}: {record.get('reason')}"
+    if ni_fit is None or not getattr(ni_fit, "valid", False):
+        return f"no valid NI-to-host fit: {getattr(ni_fit, 'reason', 'the session has none')}"
+    failed = [
+        board for board in record.get("boards", ())
+        if (board.get("toneCrossCheck") or {}).get("meetsTarget") is False
+    ]
+    if failed:
+        return "the tone cross-check failed for " + ", ".join(
+            f"board {board.get('address')} boot {board.get('bootId'):#x}" for board in failed
+        )
+    if _ni_to_host_table(ni_fit) is None:
+        return "the NI-to-host fit cannot be read back from its record"
+    if clocks.fit_from_record((record.get("timekeeper") or {}).get("toNi")) is None:
+        return "the timekeeper's link to the NI-DAQ cannot be read back from its record"
+    return ""
+
+
+def event_mapper(record, ni_fit) -> Optional[BoardEventMapper]:
+    """What `record` makes of a board time, or None when it may not (mapper_refusal says why).
+
+    The timekeeper's span is its link's. A board's is the claps' (its toTimekeeper
+    span, since its toNi table runs past them) cut to the timekeeper times the
+    barcodes cover: a clap after the last barcode is evidence for the board's link
+    and none for the timekeeper's. T3's limit stays: one timekeeper boot is used, so
+    a mid-session timekeeper reset leaves the other boot's rows with no link.
+    """
+    if mapper_refusal(record, ni_fit):
+        return None
+    timekeeper_to_ni = clocks.fit_from_record(record["timekeeper"]["toNi"])
+    found = [(
+        int(record["timekeeper"]["bootId"]),
+        _BootLink(timekeeper_to_ni, timekeeper_to_ni.x_min, timekeeper_to_ni.x_max),
+    )]
+    for board in record.get("boards", ()):
+        to_ni = clocks.fit_from_record(board.get("toNi"))
+        to_timekeeper = clocks.fit_from_record(board.get("toTimekeeper"))
+        if to_ni is None or to_timekeeper is None:
+            continue
+        barcode_first, barcode_last = to_timekeeper.inverse(
+            numpy.array([timekeeper_to_ni.x_min, timekeeper_to_ni.x_max]),
+        ).tolist()
+        found.append((int(board["bootId"]), _BootLink(
+            to_ni, max(to_timekeeper.x_min, barcode_first), min(to_timekeeper.x_max, barcode_last),
+        )))
+    # A row names only its boot, so a boot id two boards report cannot say whose clock the row is on.
+    reports = collections.Counter(boot_id for boot_id, _ in found)
+    return BoardEventMapper(
+        links={boot_id: link for boot_id, link in found if reports[boot_id] == 1},
+        ni_to_host=_ni_to_host_table(ni_fit),
+        cross_checked=any(
+            (board.get("toneCrossCheck") or {}).get("meetsTarget") is True for board in record.get("boards", ())
+        ),
     )

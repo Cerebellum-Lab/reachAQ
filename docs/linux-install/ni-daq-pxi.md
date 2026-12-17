@@ -347,6 +347,50 @@ final bounded Qt curve draw. The digital graph uses fixed limits of `[-10, 0]`
 seconds and `[-0.2, 1.2]`, supports horizontal-only zoom, and provides **Live**
 to move the right edge to zero while preserving the current zoom width.
 
+## USV recording on a PXI-6221
+
+`nidaqStream.usv` names the one analog channel an ultrasonic vocalisation (USV)
+recording samples. It is written to the configuration file only when set, so a
+file that never used it stays readable by an earlier build:
+
+```yaml
+nidaqStream: !NidaqSignalStreamConfiguration
+  usv: !NidaqUsvConfiguration
+    physicalChannel: PXI1Slot5/ai0
+    sampleRateHz: 250000.0
+    minimum: -5.0
+    maximum: 5.0
+```
+
+Only `physicalChannel` is required; the rest take the values shown, and
+`minimum` and `maximum` are the input range in volts.
+
+A PXI-6221 has one analog-to-digital converter, shared by every analog input
+on the card, with 250 kS/s in all. USV takes all of it, which has three
+consequences:
+
+- No other analog channel of the stream can be on the USV channel's device.
+  christielab10 streams `laser1_diode` (`PXI1Slot5/ai8`),
+  `laser1_command_copy` (`ai3`), `laser2_diode` (`ai4`) and
+  `laser2_command_copy` (`ai5`) on its 6221, so on a rig with laser feedback on
+  the same card the two cannot run together until a second analog input
+  device exists.
+- The stream's digital lines stay on the card. With no analog task beside them
+  they take their sample clock from `ctr0`, as a digital-only stream always
+  has, at the stream's rate. That rate must be at least 5 kHz
+  (`MIN_BARCODE_RATE_HZ`), or the barcode cannot be read.
+- `ctr0` is then in use for as long as the stream runs, and DAQmx lets one
+  task hold a counter. `src/reachaq/hardware/qualify_pellet_firmware.py` counts
+  edges on `<device>/ctr0` in its drops check, so it cannot run while the
+  stream's digital lines are clocked from that counter.
+
+`validate_usv_configuration` returns one message for each analog stream channel
+on the USV channel's device, named as `name (physical channel)`, and one each
+for a USV rate above 250 kS/s and a stream rate below the barcode minimum.
+Nothing calls it at runtime yet, and nothing records the channel yet: the
+configuration and its checks exist ahead of the capture, which waits on the DAQ
+audio output.
+
 ## Check the wiring
 
 A channel role in the configuration is a claim about which cable is on which

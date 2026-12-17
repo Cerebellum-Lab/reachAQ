@@ -15,11 +15,12 @@ from .. import make_camelize_representer, make_decamelize_constructor
 from .behavior_configuration import BehaviorConfiguration, add_behavior_configuration_representers, \
     add_behavior_configuration_constructors
 from .camera_configuration import CameraConfiguration, CameraId
-from .hardware_configuration import HardwareConfiguration
+from .hardware_configuration import HardwareConfiguration, hardware_configuration_representer
 from .inference_configuration import InferenceConfiguration
 from .laser_configuration import LaserChannelConfiguration, LaserSystemConfiguration
 from .nidaq_port_configuration import NidaqPortConfiguration
-from .nidaq_stream_configuration import NidaqSignalChannelConfiguration, NidaqSignalStreamConfiguration
+from .nidaq_stream_configuration import NidaqSignalChannelConfiguration, NidaqSignalStreamConfiguration, \
+    nidaq_stream_configuration_representer
 from .persistence_configuration import PersistenceConfiguration
 
 logger = get_verbose_logger(__name__)
@@ -158,17 +159,11 @@ def add_repr(_tag, _cls):
 for tag, cls in _tag_2_cls.items():
     add_repr(tag, cls)
 
-
-def _hardware_representer(dumper: yaml.SafeDumper, hardware: HardwareConfiguration):
-    """rehome_after_can_failure is written only when off: an older release refuses a file
-    with a key it does not know, so one left at the default still loads there."""
-    node = make_camelize_representer("!HardwareConfiguration")(dumper, hardware)
-    if hardware.rehome_after_can_failure:
-        node.value = [(key, value) for key, value in node.value if key.value != "rehomeAfterCanFailure"]
-    return node
-
-
-SystemConfigurationDumper.add_representer(HardwareConfiguration, _hardware_representer)
+# In place of the one above: the same, but rehomeAfterCanFailure and the IO module's keys only when
+# they are not the default.
+SystemConfigurationDumper.add_representer(HardwareConfiguration, hardware_configuration_representer)
+# And the stream's, which leaves out `usv` until a USV channel is set.
+SystemConfigurationDumper.add_representer(NidaqSignalStreamConfiguration, nidaq_stream_configuration_representer)
 
 
 add_behavior_configuration_representers(SystemConfigurationDumper)

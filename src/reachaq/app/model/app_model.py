@@ -20,6 +20,7 @@ import subprocess
 import threading
 import sys
 import time
+import urllib.parse
 import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -85,6 +86,7 @@ from reachaq.core.multiproc import (
 from reachaq.core.pose_elements import SceneElement
 from reachaq.core.project.project_info import DATE_TIME_FORMAT
 from reachaq.video import VideoRecordMode
+from reachaq.video.video_manager import CameraKind
 
 from reachaq.inference import (
     PoseAlgorithm,
@@ -1275,6 +1277,8 @@ class AppModel(ObservableObject):
         #: latest start came while it was; see _on_nidaq_monitor_property_changed.
         self._nidaq_domain_start_active = False
         self._nidaq_stream_started_by_domain = False
+        # What the stream's status was before it hung, for when it delivers again.
+        self._nidaq_status_before_hang = None
         #: Why the loaded configuration's NI-DAQ plan was refused, or empty.
         #: While set, the stream has no channels and reads BLOCKED with it,
         #: until Edit DAQ Ports saves a plan that builds.
@@ -1540,6 +1544,9 @@ class AppModel(ObservableObject):
 
         self._rpc_service: Optional[RpcService] = None
 
+        # Which IO module faults the operator has been told of, as (address, kind). Each is told once
+        # as it begins, under _acquisition.lock.
+        self._io_module_faults_told = frozenset()
         self._hardware.property_changed += self._on_hardware_property_changed
         self.property_changed += self._track_own_property_changed
         self._hardware.command_failed += self._on_hardware_command_failed
@@ -2233,6 +2240,21 @@ class AppModel(ObservableObject):
                 "path": "streams/device.csv",
                 "runtimeState": runtime_state(SubsystemId.CAN_PELLET),
             })
+        if self._hardware.io_module_enabled:
+            sources.extend((
+                {
+                    "id": "io_module.digital",
+                    "kind": "io_digital_events",
+                    "path": "streams/io_digital.csv",
+                    "runtimeState": runtime_state(SubsystemId.CAN_IO_MODULE),
+                },
+                {
+                    "id": "io_module.analog",
+                    "kind": "io_analog",
+                    "path": "streams/io_analog.h5",
+                    "runtimeState": runtime_state(SubsystemId.CAN_IO_MODULE),
+                },
+            ))
         if (
             self._stim_camera is not None
             and self._stim_camera._stim_detection_configuration is not None
@@ -2476,6 +2498,14 @@ class AppModel(ObservableObject):
     def stop_recording(self) -> bool:
         return self._stop_recording(RecordingEndingReason.MANUAL_STOP)
 
+    def _turn_io_module_outputs_off(self, reason: str) -> None:
+        """Every IO module power output off as a session or System Mode ends. Its TTL outputs keep
+        their state. Nothing here may get in the way of what is ending it."""
+        try:
+            self._hardware.io_all_power_off(reason)
+        except Exception:
+            logger.exception("Could not turn the IO modules' outputs off (%s)", reason)
+
     def abort_recording(
         self,
         *,
@@ -2523,6 +2553,7 @@ class AppModel(ObservableObject):
             return False
         self._aborted_session_ids.add(self._aborting_project.short_id)
         self._cancel_protocol_operation(token, "recording aborted")
+        self._turn_io_module_outputs_off("session aborted")
         self._intertrial_analysis.cancel_session()
         self._live_tracking.clear()
         self._trial_window_start = None
@@ -3879,6 +3910,13 @@ class AppModel(ObservableObject):
                     name=cam.name,
                     field_name=name,
                     path=Path(timestamp_path),
+                    # As is_trigger_synchronized on the camera, which lives in the
+                    # capture process: a random or playback source free-runs.
+                    shares_trigger=(
+                        urllib.parse.urlsplit(cam.camera_source.url).scheme.lower()
+                        in {CameraKind.Spinnaker.value, CameraKind.Simulated.value}
+                        and not self._is_independent_stim_camera(cam)
+                    ),
                 )
             )
         session_dir = Path(project.get_session_path().location)
@@ -4307,6 +4345,16 @@ class AppModel(ObservableObject):
                                 "Camera frame synchronization is incomplete; "
                                 "see streams/camera_alignment.json"
                             )
+                            mismatched = [
+                                f"{name} by {camera['exposureOffsetSeconds'] * 1e3:.1f} ms"
+                                for name, camera in alignment_diagnostics["cameras"].items()
+                                if camera["exposureMismatch"]
+                            ]
+                            if mismatched:
+                                message += (
+                                    ". Frames with the same ID were exposed at different "
+                                    f"times: {', '.join(mismatched)} from the primary camera"
+                                )
                             logger.warning(message)
                             self.on_error("Camera synchronization incomplete", message)
                             for camera in monitored_cams:
@@ -4317,6 +4365,7 @@ class AppModel(ObservableObject):
                                     camera_diagnostics["frameIdGapCount"]
                                     or camera_diagnostics["missingPrimaryFrameIds"]
                                     or camera_diagnostics["extraFrameIds"]
+                                    or camera_diagnostics["exposureMismatch"]
                                 )
                                 self._session_data_recorder.set_source_result(
                                     f"camera.{camera.name}",
@@ -4796,6 +4845,7 @@ class AppModel(ObservableObject):
                 or any(camera.is_recording_enabled for camera in synchronized_reach)
             ),
         )
+        io_module_enabled = configuration.hardware.io_module_enabled
         intent = (
             (
                 SubsystemId.LIVE_INFERENCE,
@@ -4807,6 +4857,7 @@ class AppModel(ObservableObject):
                 self._hardware.requires_connection,
                 self._hardware.requires_connection,
             ),
+            (SubsystemId.CAN_IO_MODULE, io_module_enabled, io_module_enabled),
             (
                 SubsystemId.NIDAQ_STREAM,
                 configuration.hardware.nidaq_enabled
@@ -4858,6 +4909,13 @@ class AppModel(ObservableObject):
             reason="no completed pellet trial pending",
             required_for_recording=False,
         )
+        if io_module_enabled:
+            # The status has just been rewritten, and the modules already reporting may not say
+            # anything for a long time: the supervisor posts a state only when it changes. What it
+            # read before is read as new, so a fault still standing is told again.
+            with self._acquisition.lock:
+                self._io_module_faults_told = frozenset()
+            self._refresh_io_module_status()
 
     @property
     def configured_nidaq_device_names(self) -> Tuple[str, ...]:
@@ -8128,25 +8186,27 @@ class AppModel(ObservableObject):
         return axes if isinstance(axes, tuple) else ()
 
     def _pellet_motion_readiness(self) -> bool:
-        """Whether the board will accept automatic pellet motion: no axis needs a home.
+        """Whether the board will accept automatic pellet motion: no stop is outstanding and
+        no axis needs a home.
 
-        While a refusal says an axis needs a home, the board would refuse
-        automatic motion as well, so automation waits for an acknowledged
-        home. It is asked on every automatic load; a forced (manual) load is
-        not held.
-        While a refused automatic cover or release holds, it is also asked on
-        every automatic cover and release check, to end that hold.
+        While a stop holds, or a refusal says an axis needs a home, the board or the host
+        would refuse automatic motion as well, so automation waits for an acknowledged
+        home. It is asked before every automatic load, send, cover, release, retract and
+        drift or periodic home; a forced (manual) command is not held.
         """
+        if getattr(self._hardware, "pellet_stop_outstanding", False) is True:
+            return False
         return not self._pellet_axes_needing_home()
 
     def _pellet_send_readiness(self) -> bool:
         """Whether an automatic send may go: asked for every send that is not forced.
 
-        While a refusal says an axis needs a home, the board would refuse the
-        send as well, so automation waits for an acknowledged home. Asked each
-        time, it cannot outlive the state; a manual (forced) send is not held.
+        While a stop holds, or a refusal says an axis needs a home, the board
+        would refuse the send as well, so automation waits for an acknowledged
+        home. Asked each time, it cannot outlive the state; a manual (forced)
+        send is not held.
         """
-        if self._pellet_axes_needing_home():
+        if not self._pellet_motion_readiness():
             return False
         return self._protocol_send_readiness()
 
@@ -10209,6 +10269,8 @@ class AppModel(ObservableObject):
         )
         for _ in range(5):
             end_sample_index = ring.current_end_sample_index()
+            if end_sample_index is None:
+                continue
             if end_sample_index <= 0:
                 break
             read = ring.copy_since(end_sample_index - 1, scratch)
@@ -10365,8 +10427,22 @@ class AppModel(ObservableObject):
             )
             for subsystem_id in failed
         )
-        if reach_failed:
-            if self._retry_reach_camera_domains():
+        inference = self._acquisition.subsystems.get(SubsystemId.LIVE_INFERENCE)
+        inference_lost = (
+            self._inference.is_enabled
+            and self._inference_queue is not None
+            and (inference is None or not inference.is_ready)
+        )
+        # Asked before the cameras are stopped: they are not interrupted for live
+        # inference that cannot come back.
+        inference_unavailable = (
+            inference_lost and not self._inference.can_start_live_inference()
+        )
+        restart_for_inference = inference_lost and not inference_unavailable
+        if reach_failed or restart_for_inference:
+            if self._retry_reach_camera_domains(
+                restart_for_inference=restart_for_inference,
+            ):
                 retried.append("reach cameras")
             # Also after a partial retry: each camera it brought back needs
             # supervising, as at Run.
@@ -10388,7 +10464,13 @@ class AppModel(ObservableObject):
             SubsystemId.REACH_SYNCHRONIZATION
         )
         inference = self._acquisition.subsystems.get(SubsystemId.LIVE_INFERENCE)
-        if (
+        if inference_unavailable:
+            self._set_subsystem_status(
+                SubsystemId.LIVE_INFERENCE,
+                SubsystemState.FAILED,
+                error="live inference cannot start: no GPU or no usable pose model; see the log",
+            )
+        elif (
             self._inference.is_enabled
             and synchronization is not None
             and synchronization.is_ready
@@ -10430,7 +10512,13 @@ class AppModel(ObservableObject):
             if status is not None and status.is_ready:
                 register(f"camera.{cam.name}", lambda cam=cam: cam.watchdog_capture_perf_c)
 
-    def _retry_reach_camera_domains(self) -> bool:
+    def _retry_reach_camera_domains(self, *, restart_for_inference: bool = False) -> bool:
+        """Bring the reach cameras back, the synchronized ones all together or not at all.
+
+        Every synchronized camera restarts when one of them is not ready, and for
+        `restart_for_inference`: live inference can only come back on a new queue, and a
+        camera takes its queue when it starts. The independent stimCam restarts alone.
+        """
         all_cameras = self._ordered_reach_cameras(enabled_only=True)
         independent_stim = next((
             camera for camera in all_cameras
@@ -10467,54 +10555,6 @@ class AppModel(ObservableObject):
                     )
         if not cameras:
             return stim_ready
-        primary = cameras[0]
-        primary_status = self._acquisition.subsystems.get(
-            SubsystemId.camera(primary.name)
-        )
-        inference_indices = {
-            camera: index
-            for index, camera in enumerate(self._inference_cameras)
-        }
-        if primary_status is None or not primary_status.is_ready:
-            # Secondaries depend on the primary trigger, so this is the one retry
-            # case where the complete reach-camera synchronization domain restarts.
-            for camera in cameras:
-                try:
-                    camera.on_capture_stop()
-                except Exception:
-                    logger.exception("Failed to reset reach camera %s", camera.name)
-            sync_ready = self._start_reach_camera_domains(inference_indices)
-            return sync_ready and stim_ready
-
-        generation = self._begin_subsystem_start(
-            SubsystemId.REACH_SYNCHRONIZATION,
-            reason="retrying unavailable secondary cameras",
-        )
-        for secondary in cameras[1:]:
-            status = self._acquisition.subsystems.get(
-                SubsystemId.camera(secondary.name)
-            )
-            if status is not None and status.is_ready:
-                continue
-            inference_index = inference_indices.get(secondary)
-            if not self._prepare_camera_domain(
-                secondary,
-                self._inference_queue if inference_index is not None else None,
-                inference_index,
-            ):
-                continue
-            camera_generation = self._acquisition.subsystems.get(
-                SubsystemId.camera(secondary.name)
-            ).generation
-            if self._enable_camera_capture_domain(
-                secondary,
-                camera_generation,
-                wait_for_first_frame=False,
-            ):
-                self._wait_camera_first_frame_domain(
-                    secondary,
-                    camera_generation,
-                )
         all_ready = all(
             (
                 status := self._acquisition.subsystems.get(
@@ -10524,18 +10564,106 @@ class AppModel(ObservableObject):
             and status.is_ready
             for camera in cameras
         )
+        if restart_for_inference or not all_ready:
+            # A camera's frame ids start again when it does, and poses, videos and
+            # timing all pair the cameras by that id. One restarted alone would be
+            # paired with the others' frames from another time.
+            self._restart_synchronized_cameras(cameras)
+            synchronization = self._acquisition.subsystems.get(
+                SubsystemId.REACH_SYNCHRONIZATION
+            )
+            return synchronization.is_ready and stim_ready
+
+        # Only the independent stimCam had failed.
         self._set_subsystem_status(
             SubsystemId.REACH_SYNCHRONIZATION,
-            SubsystemState.READY if all_ready else SubsystemState.FAILED,
-            reason=(
-                "all enabled reach cameras synchronized"
-                if all_ready
-                else "one or more enabled reach cameras unavailable"
-            ),
-            error="" if all_ready else "reach synchronization incomplete",
-            generation=generation,
+            SubsystemState.READY,
+            reason="all enabled reach cameras synchronized",
         )
-        return all_ready and stim_ready
+        return stim_ready
+
+    def _restart_synchronized_cameras(self, cameras: Tuple[VideoCaptureModel, ...]) -> None:
+        """Stop every synchronized camera, and live inference, then start the cameras together.
+
+        Live inference reads the queue these cameras write, so it is stopped with them
+        and left for the caller to start on the new queue. A queue is never reused: its
+        reader's stop closes it for good, and a new reader starts at slot 0 whatever
+        slot the writers are on.
+        """
+        # Not ready from here on, so Record stays refused until they are back.
+        self._begin_subsystem_start(
+            SubsystemId.REACH_SYNCHRONIZATION,
+            reason="restarting the synchronized reach cameras",
+        )
+        unregister = self._analysis.watchdog_monitor.unregister_watchdog
+        if self._inference_queue is not None:
+            inference = self._acquisition.subsystems.get(SubsystemId.LIVE_INFERENCE)
+            if inference is not None and inference.is_ready:
+                # Before the stop: a stop while READY is reported as a failure.
+                self._set_subsystem_status(
+                    SubsystemId.LIVE_INFERENCE,
+                    SubsystemState.BLOCKED,
+                    reason="reach cameras restarting",
+                )
+            unregister(WatchdogItems.POSE_DATA_MONITOR_PROC)
+            try:
+                self._inference.stop()
+            except Exception:
+                logger.exception("Failed to stop live inference for a camera restart")
+        for camera in cameras:
+            # A restart outlasts the camera watchdog; the caller registers them again.
+            unregister(f"camera.{camera.name}")
+        for camera in cameras:
+            try:
+                camera.on_capture_stop()
+            except Exception:
+                logger.exception("Failed to reset reach camera %s", camera.name)
+        if self._inference_queue is not None:
+            self._inference_queue = self._new_inference_queue(self._inference_cameras)
+        self._start_reach_camera_domains({
+            camera: index
+            for index, camera in enumerate(self._inference_cameras)
+        })
+
+    @staticmethod
+    def _new_inference_queue(cameras: Tuple[VideoCaptureModel, ...]) -> FixedArrayMultiQueue:
+        """A live inference queue for `cameras`, all of one frame size, in queue order."""
+        return FixedArrayMultiQueue(
+            # Depth 2, with PoseProcess draining to the newest batch.
+            #
+            # Depth 1 looked like the low-latency choice and is not.
+            # get_output frees the slot as soon as it has copied the
+            # frame out, at the start of predict, so the producer
+            # refills it immediately and then has nowhere to put
+            # anything else; the batch waiting at the next call is
+            # already a predict-period old. Measured on the rig at
+            # 150 fps, cspnext_m went 17.637 ms p50 / 22.185 p99 at
+            # depth 1 to 13.854 / 17.611 at depth 2, and the share of
+            # batches the capture loop could not hand over at all fell
+            # from 35.2% to 0.7%. cspnext_s, which is faster than the
+            # frame period and so never backs up, is unchanged:
+            # 7.000 / 7.486 against 6.981 / 7.521.
+            #
+            # Not deeper than 2: at depth 4 the drain pays a full
+            # frame copy and RGB expansion for each batch it skips,
+            # and cspnext_s regressed to 10.167 / 13.330.
+            #
+            # None of this touches acquisition. The capture loop puts
+            # with block=False and records on a separate queue, so a
+            # slow pose process can never stall capture or cost a
+            # recorded frame; what is skipped here is inference work.
+            2,
+            len(cameras),
+            # One frame per camera: the batch is released as soon as a frame
+            # arrives instead of accumulating three, which removes two frame
+            # periods of staleness. PoseProcess pads up to the model batch
+            # size, so the DeepLabCut graph and the offline path are unchanged.
+            1,
+            shape=cameras[0].shape,
+            primary=0,
+            name="inference_q",
+            mp_ctx=get_mp_ctx(),
+        )
 
     @operator_action
     def capture_start(
@@ -10720,42 +10848,7 @@ class AppModel(ObservableObject):
                         f"mismatched cameras: {', '.join(mismatched_cameras)}."
                     )
             if inference_error is None:
-                self._inference_queue = FixedArrayMultiQueue(
-                    # Depth 2, with PoseProcess draining to the newest batch.
-                    #
-                    # Depth 1 looked like the low-latency choice and is not.
-                    # get_output frees the slot as soon as it has copied the
-                    # frame out, at the start of predict, so the producer
-                    # refills it immediately and then has nowhere to put
-                    # anything else; the batch waiting at the next call is
-                    # already a predict-period old. Measured on the rig at
-                    # 150 fps, cspnext_m went 17.637 ms p50 / 22.185 p99 at
-                    # depth 1 to 13.854 / 17.611 at depth 2, and the share of
-                    # batches the capture loop could not hand over at all fell
-                    # from 35.2% to 0.7%. cspnext_s, which is faster than the
-                    # frame period and so never backs up, is unchanged:
-                    # 7.000 / 7.486 against 6.981 / 7.521.
-                    #
-                    # Not deeper than 2: at depth 4 the drain pays a full
-                    # frame copy and RGB expansion for each batch it skips,
-                    # and cspnext_s regressed to 10.167 / 13.330.
-                    #
-                    # None of this touches acquisition. The capture loop puts
-                    # with block=False and records on a separate queue, so a
-                    # slow pose process can never stall capture or cost a
-                    # recorded frame; what is skipped here is inference work.
-                    2,
-                    len(inference_cameras),
-                    # One frame per camera: the batch is released as soon as a frame
-                    # arrives instead of accumulating three, which removes two frame
-                    # periods of staleness. PoseProcess pads up to the model batch
-                    # size, so the DeepLabCut graph and the offline path are unchanged.
-                    1,
-                    shape=shape,
-                    primary=0,
-                    name="inference_q",
-                    mp_ctx=get_mp_ctx(),
-                )
+                self._inference_queue = self._new_inference_queue(inference_cameras)
                 inference_camera_indices = {
                     camera: camera_index
                     for camera_index, camera in enumerate(inference_cameras)
@@ -11051,6 +11144,24 @@ class AppModel(ObservableObject):
                 "System Mode stopped; pellet board still connected"
                 if self._hardware.connected
                 else "CAN/pellet controller stopped"
+            ),
+        )
+        # The IO modules are on that connection, so nothing above has turned their outputs off.
+        if self._hardware.io_module_enabled:
+            self._turn_io_module_outputs_off("System Mode stopped")
+        self._set_subsystem_status(
+            SubsystemId.CAN_IO_MODULE,
+            (
+                SubsystemState.STOPPED
+                if self._hardware.io_module_enabled
+                else SubsystemState.DISABLED
+            ),
+            reason=(
+                "IO module disabled"
+                if not self._hardware.io_module_enabled
+                else "System Mode stopped; power outputs off"
+                if self._hardware.connected
+                else "CAN connection stopped"
             ),
         )
 
@@ -12199,6 +12310,7 @@ class AppModel(ObservableObject):
             # It says "starting" again, over whatever an Idle stream said
             # since the domain began.
             self._nidaq_stream_started_by_domain = self._nidaq_domain_start_active
+            self._nidaq_status_before_hang = None
             if self._nidaq_stream_started_by_domain:
                 self._set_subsystem_status(
                     SubsystemId.NIDAQ_STREAM,
@@ -12208,7 +12320,13 @@ class AppModel(ObservableObject):
             else:
                 self._begin_subsystem_start(SubsystemId.NIDAQ_STREAM)
         elif name == monitor.IS_RUNNING:
-            if value:
+            if value and self._nidaq_status_before_hang is not None:
+                # A stream that hung delivers again. It is what it was, also in
+                # System Mode, whose domain wrote the status and is long done.
+                before, self._nidaq_status_before_hang = self._nidaq_status_before_hang, None
+                self._set_subsystem_status(
+                    SubsystemId.NIDAQ_STREAM, before.state, reason=before.reason)
+            elif value:
                 # Not while the domain runs: an Idle start that turns ready
                 # then is about to be replaced, and its READY stood through
                 # the fresh start. Nor for the domain's own start, whose
@@ -12234,6 +12352,11 @@ class AppModel(ObservableObject):
                     reason="NI-DAQ stream stopped",
                 )
         elif name == monitor.ERROR_MESSAGE and value:
+            if monitor.is_stalled:
+                current = self._acquisition.subsystems.get(SubsystemId.NIDAQ_STREAM)
+                if current is not None and current.state in (
+                        SubsystemState.READY, SubsystemState.BLOCKED):
+                    self._nidaq_status_before_hang = current
             self._set_subsystem_status(
                 SubsystemId.NIDAQ_STREAM,
                 SubsystemState.FAILED,
@@ -12440,6 +12563,10 @@ class AppModel(ObservableObject):
     def _on_session_capture_ended(self, reason: RecordingEndingReason):
         self._recording_ending_reason = RecordingEndingReason(reason)
         logger.debug("session capture trigger ended: %s", reason)
+        # Here and not after end_capture_session returns: this fires on every real end, the delayed one
+        # (a stop within 1.5 s of Record returns False and ends later on a timer) and one whose caller then
+        # raises included, and not on a refusal, which leaves the session recording with its outputs as they were.
+        self._turn_io_module_outputs_off("session ended")
         # Freeze the counters here rather than waiting for finalization. The
         # pose process finishes its backlog after capture stops, and those
         # predicts are not frames of this session getting a live pose - once
@@ -13019,6 +13146,8 @@ class AppModel(ObservableObject):
                 self.recording_blockers,
                 None,
             )
+        elif name == hard.IO_MODULE_STATE_PROPERTY:
+            self._refresh_io_module_status()
         elif animal is not None and name in {hard.SET_X, hard.SET_Y, hard.SET_Z}:
             # Protocol actions temporarily move the motors without redefining
             # the animal's manually configured base position.
@@ -13118,6 +13247,60 @@ class AppModel(ObservableObject):
                 reason="CAN/pellet controller stopped",
             )
 
+    def _refresh_io_module_status(self) -> None:
+        """Set the IO modules' status from what they last reported, and tell the operator of each new fault.
+
+        This is all a failure does. A recording goes on: nothing that reads a subsystem's status
+        during one stops it, and Record reads recording_blockers only as it is taken. Read and set
+        under the acquisition lock, so that two threads cannot leave the older reading behind, and
+        announced after it, as _set_laser_status_after_close is.
+        """
+        hardware = self._hardware
+        acquisition = self._acquisition
+        with acquisition.lock:
+            if (
+                not hardware.io_module_enabled
+                or not (acquisition.started or acquisition.starting)
+                or acquisition.stopping
+            ):
+                return
+            faults = hardware.io_module_faults
+            state, reason, error = self._io_module_status(faults)
+            to_tell = tuple(
+                fault for fault in faults
+                if (fault.address, fault.kind) not in self._io_module_faults_told
+            )
+            self._io_module_faults_told = frozenset((fault.address, fault.kind) for fault in faults)
+            status = acquisition.subsystems.get(SubsystemId.CAN_IO_MODULE)
+            changed = (status.state, status.reason, status.error) != (state, reason, error)
+            if changed:
+                previous = acquisition.subsystems.statuses
+                acquisition.subsystems.transition(
+                    SubsystemId.CAN_IO_MODULE, state, reason=reason, error=error,
+                )
+                current = acquisition.subsystems.statuses
+        if changed:
+            self.property_changed(self.Props.SUBSYSTEM_STATUSES, current, previous)
+            self.property_changed(self.Props.RECORDING_BLOCKERS, self.recording_blockers, None)
+        for fault in to_tell:
+            self.on_error(fault.title, fault.message)
+
+    def _io_module_status(self, faults) -> Tuple[SubsystemState, str, str]:
+        """The state, reason and error the IO modules come to together: the worst module's, with
+        the text naming it. Capabilities not known yet are no verdict, so neither ready nor failed."""
+        hardware = self._hardware
+        refusal = hardware.io_module_transport_refusal
+        if refusal:
+            return SubsystemState.FAILED, "", refusal
+        if not hardware.io_module_states:
+            return SubsystemState.BLOCKED, "IO module not on the bus", ""
+        if faults:
+            return SubsystemState.FAILED, "", " ".join(fault.message for fault in faults)
+        waiting = hardware.io_modules_awaiting_capabilities
+        if waiting:
+            return SubsystemState.STARTING, f"Module {waiting[0]}: waiting for its capabilities", ""
+        return SubsystemState.READY, "IO module qualified and reporting", ""
+
     def _on_inference_property_changed(self, name: str, value, _):
         if name == InferenceModel.LIVE_POSE_STATS and value is not None:
             # Windowed timing from the pose process, folded into the session
@@ -13127,6 +13310,24 @@ class AppModel(ObservableObject):
                 pose_count, mean_ms, max_ms,
                 sensor_to_result_mean_ms=e2e_mean_ms,
                 sensor_to_result_max_ms=e2e_max_ms)
+            return
+        if name == InferenceModel.POSE_FILES_FAILED:
+            session_id, error = value
+            message = (
+                f"The live poses of {session_id} could not be written, so its pose files are "
+                f"incomplete. Live pose and the recording continue.\n{error}"
+            )
+            if session_id == self._recording_session.session_id:
+                self._session_data_recorder.set_source_result("pose", failure=message)
+            self.on_error("Live pose files failed", message)
+            return
+        if name == InferenceModel.LIVE_RESULTS_FAILED:
+            self.on_error(
+                "Live pose results stopped",
+                "No live pose results are arriving. Whatever waits for them, such as pellet "
+                "detection, does not work until they return. Video and the saved poses are "
+                f"not affected.\n{value}",
+            )
             return
         if name == InferenceModel.STATUS:
             new_is_live = value == InferenceStatus.live
@@ -13313,7 +13514,9 @@ class AppModel(ObservableObject):
     def _nidaq_tone_is_authoritative(self, channel: str) -> bool:
         monitor = self._nidaq_signal_monitor
         return bool(
-            monitor.is_running
+            # A stream that hangs stays the source: it may deliver again, and a
+            # trial must not change source under way.
+            (monitor.is_running or monitor.is_stalled)
             and any(
                 configured.name == channel
                 for configured in monitor.configuration.channels
@@ -13605,6 +13808,10 @@ class AppModel(ObservableObject):
             min_ack_timeout=loaded_hardware.min_ack_timeout,
             board_status_timeout=loaded_hardware.board_status_timeout,
             rehome_after_can_failure=loaded_hardware.rehome_after_can_failure,
+            io_module_enabled=loaded_hardware.io_module_enabled,
+            io_module_power_max_on_seconds=loaded_hardware.io_module_power_max_on_seconds,
+            io_module_analog_divider_ratio=loaded_hardware.io_module_analog_divider_ratio,
+            io_module_analog_modes=loaded_hardware.io_module_analog_modes,
         )
 
         cameras = []

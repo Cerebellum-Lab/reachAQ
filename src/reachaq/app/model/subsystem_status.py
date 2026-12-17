@@ -15,6 +15,7 @@ class SubsystemId(str, enum.Enum):
     TOP_CAPTURE = "top_capture"
     LIVE_INFERENCE = "live_inference"
     CAN_PELLET = "can_pellet"
+    CAN_IO_MODULE = "can_io_module"
     NIDAQ_STREAM = "nidaq_stream"
     LASER = "laser"
     SESSION_LOGS = "session_logs"

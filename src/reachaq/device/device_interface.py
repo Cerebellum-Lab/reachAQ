@@ -156,6 +156,8 @@ class BoardTimeSync(Source):
     request_receive_time_us: int = 0
     response_queue_time_us: int = 0
     clock_model: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    #: The board that answered. ``target`` names only the pellet, so an IO module has this alone.
+    board_address: Optional[int] = None
 
 
 @dataclass
@@ -328,6 +330,110 @@ class SyncBarcodeReport(Source):
     """The timekeeper started barcode `tick` on the NI-DAQ line; its board timing (PHYSICAL_START) says when."""
     board_address: int = 0
     tick: int = 0
+
+
+# IO module Sources. They carry no `target`: the pellet is the only Target, and an IO module
+# is named by its CAN `board_address` (8-11) instead.
+
+@dataclass
+class IoDigitalState(Source):
+    """Every readable pin of an IO module: bit n of `state` is GPIO index n.
+
+    OBSERVED when a digital input changed, SAMPLED for the 100 ms periodic read. `coalesced` is
+    the board's flag that it merged several changes into this one under its message rate cap.
+    """
+    board_address: int = 0
+    state: int = 0
+    coalesced: bool = False
+
+
+@dataclass
+class IoAnalogBlock(Source):
+    """Raw 12-bit ADC counts from an IO module, `scan_count` scans of `channel_count` channels.
+
+    `samples` is scan-major: scan 0 channels 0..n-1, then scan 1. Its board time (SAMPLED) is
+    the first scan's trigger; the next scan is `scan_period_us` later.
+    """
+    board_address: int = 0
+    instance: int = 0
+    channel_count: int = 0
+    scan_count: int = 0
+    scan_period_us: int = 0
+    samples: Tuple[int, ...] = ()
+
+
+@dataclass
+class IoAnalogStopped(Source):
+    """An IO module's analog stream stopped. The board restarts it only when it resets.
+
+    `detected_by` is "flag" when the board said so in its last ANALOG_BLOCK (and gave the
+    reason), or "silence" when the host found the blocks gone. A stop found by silence can turn out
+    to have been a gap: if a block of the same boot comes after it, the stream never stopped, and
+    the module's `IoModuleState.analog_state` goes back to "running". A flagged stop holds.
+    """
+    board_address: int = 0
+    reason_code: int = 0
+    reason: str = ""
+    detected_by: str = ""
+
+
+@dataclass
+class IoPulseStatus(Source):
+    """One phase of a TTL pulse on an IO module: "rejected", "asserted" or "completed".
+
+    The host adds two when it closes a pulse the board did not: "completed_inferred" (no
+    COMPLETED came, but two reads in a row found the pin low after the pulse should have ended)
+    and "board_reset" (the board reset while the pulse was running).
+
+    `channel` is the operator's name for the output, None for a pin that is no digital input
+    or TTL output. A pulse is matched by (`uuid`, `gpio_idx`), never by arrival order.
+    """
+    board_address: int = 0
+    gpio_idx: int = 0
+    channel: Optional[str] = None
+    uuid: int = 0
+    duration_us: int = 0
+    phase: str = ""
+    error: int = 0
+
+
+@dataclass
+class IoCommandResult(Source):
+    """How a command to an IO module ended: `outcome`, and `refusal` when it did not take effect.
+
+    `outcome` is "ok", "refused", "ack_lost", "send_failed", "superseded", "board_reset" or
+    "disconnected" (the connection was closing before an answer came, so whether it took effect is
+    not known). `error` is the board's return code (negative for a refusal), or for "send_failed" the
+    host's own negative errno, which is Linux's and not the board's. `request` is what was asked.
+    """
+    board_address: int = 0
+    command: str = ""
+    channel: Optional[str] = None
+    uuid: int = 0
+    outcome: str = ""
+    error: int = 0
+    refusal: Optional[str] = None
+    request: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclass
+class IoModuleState(Source):
+    """An IO module as the host knows it: what it reported, and what the host allows it."""
+    board_address: int = 0
+    boot_id: Optional[int] = None
+    capabilities: Optional[int] = None
+    wire_schema_version: Optional[int] = None
+    commands_allowed: bool = False
+    heartbeat_active: bool = False
+    #: The duty last accepted for each power output, in permyriad.
+    duties: Tuple[int, ...] = (0, 0, 0, 0)
+    period_us: Optional[int] = None
+    estop_latched: bool = False
+    board_fault: bool = False
+    analog_state: str = "waiting"
+    analog_stop_reason: Optional[str] = None
+    silent: bool = False
+    detail: str = ""
 
 
 @dataclass
@@ -723,11 +829,14 @@ class Acknowledge(Source):
     uuid: int = 0
     #: The board's return code for the command it is acknowledging. Zero means
     #: it ran. Negative is a system errno, which is how a board reports that it
-    #: refused: -EPERM for a pulse aimed at a tone confirmation line, -EBUSY for
-    #: a second pulse while one is in flight, -EINVAL for a duration out of
-    #: range, -ENOTSUP for a board with no pulse counter. An acknowledgement is
-    #: not by itself a success, so callers that care must read this. -EAGAIN
-    #: is the exception: the axis is already at the target (board_refusal).
+    #: refused: -EPERM for a pulse aimed at a tone confirmation line, -EINVAL
+    #: for a duration out of range, -ENOTSUP for a board with no pulse counter.
+    #: -EBUSY is a second pulse the board cannot start: on the pellet, while its
+    #: one board-wide pulse is in flight; on the IO module, only if that same
+    #: output is still pulsing or all 8 slots are in use.
+    #: An acknowledgement is not by itself a success, so callers that care must
+    #: read this. -EAGAIN is the exception: the axis is already at the target
+    #: (board_refusal).
     error: int = 0
 
     @property

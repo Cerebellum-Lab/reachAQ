@@ -4,8 +4,9 @@ import csv
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
+import numpy
 import pandas
 
 from reachaq.app.model.atomic_session_io import (
@@ -32,6 +33,9 @@ class CameraTimestampInput:
     name: str
     field_name: str
     path: Path
+    # Whether this camera exposes on the trigger the primary shares, so that equal
+    # frame ids are one exposure. A free-running source counts its own frames.
+    shares_trigger: bool = True
 
 
 def _load_timestamp_table(source: CameraTimestampInput) -> pandas.DataFrame:
@@ -82,6 +86,37 @@ def _finite(value) -> bool:
         return math.isfinite(float(value))
     except (TypeError, ValueError):
         return False
+
+
+def _exposure_offset_seconds(
+    primary: pandas.DataFrame,
+    table: pandas.DataFrame,
+    frames_per_block: int,
+) -> Optional[float]:
+    """How far apart the two cameras exposed the same frame ids, at its worst.
+
+    `frame_perf` puts both cameras on the host's clock. It is fitted to when the host
+    collected the frame, so single frames can be tens of ms off on a busy host; the
+    median over about a second of frames is not. A late fit can shift one whole second,
+    while the camera works off a backlog; a camera that slipped never comes back. So an
+    offset counts once two seconds in a row have it, and the worst such is returned,
+    signed. None when the cameras have no frame in common that both really took: the
+    capture fills a lost frame in with a row that has no arrival time.
+    """
+    def exposures(rows):
+        rows = rows[["frame_when", "frame_perf"]].apply(pandas.to_numeric, errors="coerce")
+        taken = numpy.isfinite(rows.to_numpy(dtype=float)).all(axis=1)
+        return rows.loc[taken, "frame_perf"]
+
+    left, right = exposures(primary).align(exposures(table), join="inner")
+    if left.empty:
+        return None
+    offsets = (right - left).to_numpy(dtype=float)
+    blocks = numpy.array_split(offsets, max(1, len(offsets) // frames_per_block))
+    medians = [float(numpy.median(block)) for block in blocks]
+    if len(medians) > 1:
+        medians = [min(pair, key=abs) for pair in zip(medians, medians[1:])]
+    return max(medians, key=abs)
 
 
 def align_camera_timestamp_files(
@@ -152,6 +187,16 @@ def align_camera_timestamp_files(
             1 for frame_when in table["frame_when"].reindex(primary_ids)
             if _finite(frame_when)
         )
+        exposure_offset = (
+            _exposure_offset_seconds(primary, table, max(1, round(primary_fps)))
+            if source.shares_trigger and table is not primary else None
+        )
+        # Past half a frame period, a frame id matches a neighbouring exposure better
+        # than its own, so a slip of a single frame is caught. Recorded sessions of the
+        # rig (221 camera pairs) stay within 0.13 of a period.
+        exposure_mismatch = (
+            exposure_offset is not None and abs(exposure_offset) > frame_duration / 2
+        )
         camera_diagnostics[source.name] = {
             "firstFrameId": ids[0],
             "lastFrameId": ids[-1],
@@ -162,8 +207,10 @@ def align_camera_timestamp_files(
             "extraFrameIds": list(extra),
             "earlyFrameIds": list(early),
             "lateFrameIds": list(late),
+            "exposureOffsetSeconds": exposure_offset,
+            "exposureMismatch": exposure_mismatch,
         }
-        if gaps or missing or extra:
+        if gaps or missing or extra or exposure_mismatch:
             synchronization_complete = False
 
     camera_fields = [source.field_name for source in sources]

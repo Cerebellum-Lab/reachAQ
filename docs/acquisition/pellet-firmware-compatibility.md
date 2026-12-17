@@ -125,7 +125,9 @@ their return to low, confirms the board refuses pulses on tone lines, counts
 claims board time without the capability for it, and reconnects and reboots
 the board. It writes a JSON record under
 `~/reachAQ/pellet_firmware_qualification/` and exits non-zero if any check
-fails. It drives STIM0-STIM3 and plays tones, but moves no motor and opens no
+fails. The board must also acknowledge every tone, and CAN health must have
+been measured before and after. A check that was skipped (`--skip-reboot`) is in
+the record as failed, so that run does not qualify the firmware. It drives STIM0-STIM3 and plays tones, but moves no motor and opens no
 shutter.
 
 Then record a short session with a tone and a STIM pulse, check it with

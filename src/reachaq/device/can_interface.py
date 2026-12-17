@@ -16,6 +16,7 @@ a list of data sets that are then propagated to the rest of the application.
 import logging
 import inspect
 import math
+import threading
 import time
 import warnings
 import dataclasses
@@ -44,7 +45,7 @@ else:
 
 from reachaq.core import get_perf_now, Offset3DTuple
 from reachaq.core.logging import get_verbose_logger
-from .can_transport import CanTransportConfiguration
+from .can_transport import CanTransportConfiguration, CanTransportKind
 from .can_ownership import CanChannelOwnership, CanChannelInUseError
 from .device_interface import (
     DeviceInterface,
@@ -77,6 +78,8 @@ from .device_interface import (
     CAPABILITY_STEPPER_MOTION_SAFETY,
 )
 from .board_clock import BoardClockModel, BoardSequenceTracker
+from .io_module import IoModuleBank, is_io_module_address
+from .io_module_protocol import NUCLEO_H1_CHANNEL_MAP, IoChannelMap
 from .stepper_motor import mm_to_turns, turns_to_mm
 from .socketcan_jerrycan import SocketCanJerryCAN
 from . import socketcan_jerrycan
@@ -450,12 +453,18 @@ class CanInterface(DeviceInterface):
         # None until the board has answered (firmware 2.2.0 and older never does).
         self._board_capabilities: Optional[int] = None
         self._foreign_board_addresses = set()
+        # None until enable_io_modules(). Until then the IO modules' frames are foreign
+        # traffic, as for any board without a driver; after it, their own bank reads them.
+        self._io_modules: Optional[IoModuleBank] = None
+        self._io_translate_failures = set()
         # One clock and one sequence per board address: a second board's
         # trailer is not a reboot of the first.
         self._board_clocks: Dict[int, BoardClockModel] = {}
         self._board_sequences: Dict[int, BoardSequenceTracker] = {}
         self._time_sync_requests = {}
         self._next_time_sync_request_id = 1
+        # The pellet's check thread, the IO supervisor and the reader all use the two above.
+        self._time_sync_lock = threading.Lock()
 
         self._servo_configs = {}
         self.load_config = ServoConfig()
@@ -552,6 +561,32 @@ class CanInterface(DeviceInterface):
             )
             if kind is not None
         )
+        # What an IO module's frame still gets from the handlers above when IO modules are
+        # enabled; every other type is read by the IO bank. Later tasks add to it. A time-sync
+        # answer is here and not in _any_board_types: it fits the clock of the board that sent
+        # it, but with IO modules off it is foreign traffic like the rest. A clap is here so that
+        # its handler drops it. The bank must not see these: its first act is to note the board as
+        # alive, and a timer can go on making them when the board has stopped answering.
+        self._io_passthrough_types = self._any_board_types.union(
+            kind for kind in (getattr(cmd_type, "TIME_SYNC_RESPONSE", None), getattr(cmd_type, "SYNC_CLAP", None))
+            if kind is not None
+        )
+
+    def enable_io_modules(self, channel_map: IoChannelMap = NUCLEO_H1_CHANNEL_MAP,
+                          max_on_cap_s: float = 10.0) -> IoModuleBank:
+        """Read the IO modules' frames (board type 2) instead of ignoring them.
+
+        SocketCAN only. Replaces any bank enabled before.
+        """
+        if self._can_transport.kind != CanTransportKind.SOCKETCAN:
+            raise ValueError("IO modules need the SocketCAN transport")
+        self._io_modules = IoModuleBank(self._jc, channel_map, max_on_cap_s)
+        return self._io_modules
+
+    @property
+    def io_modules(self) -> Optional[IoModuleBank]:
+        """The IO module bank, or None while IO modules are not enabled."""
+        return self._io_modules
 
     def __allow_fake_status_time(self, motor):
         if _debug_path_fake_status_timeout.exists():
@@ -1590,6 +1625,9 @@ class CanInterface(DeviceInterface):
         """
         res = self._jc.EStop(bool(asserted))
         logger.debug("EStop(%s) res=%s", bool(asserted), res)
+        if res == 0 and not asserted and self._io_modules is not None:
+            # The IO modules obey the broadcast too. Their stop is CanDevice's (_stop_io_modules).
+            self._io_modules.note_pellet_release()
         return res == 0
 
     def send_heartbeat(self) -> bool:
@@ -1734,11 +1772,14 @@ class CanInterface(DeviceInterface):
         uuid = CanInterface.next_uuid()
         return pulse(addr, 0, gpio_index, duration_us, uuid) == 0
 
-    def request_capabilities(self) -> bool:
+    def request_capabilities(self, address: Optional[int] = None) -> bool:
+        """Ask the board at ``address`` for its capabilities; the pellet when no address is given."""
         request = getattr(self._jc, "RequestCapabilities", None)
-        if request is None or self.pellet_address is None:
+        if address is None:
+            address = self.pellet_address
+        if request is None or address is None:
             return False
-        return request(self.pellet_address) == 0
+        return request(address) == 0
 
     def request_boot_chain(self) -> bool:
         """Ask the pellet board for its BOOT_CHAIN report (pellet 2.4.0; moves nothing).
@@ -1757,19 +1798,28 @@ class CanInterface(DeviceInterface):
             return False
         return self._jc.BootloaderCommand(self.pellet_address, boot_chain, uuid=CanInterface.next_uuid()) == 0
 
-    def request_clock_sync(self) -> bool:
+    def request_clock_sync(self, address: Optional[int] = None) -> bool:
+        """Send one time-sync request to the board at ``address``; the pellet when no address is given.
+
+        Request ids are unique across boards, so the answer finds its request whoever sends it.
+        """
         request = getattr(self._jc, "TimeSync", None)
-        if request is None or self.pellet_address is None:
+        if address is None:
+            address = self.pellet_address
+        if request is None or address is None:
             return False
-        request_id = self._next_time_sync_request_id
-        self._next_time_sync_request_id = (request_id + 1) & 0xFFFFFFFF
-        host_send_ns = time.perf_counter_ns()
-        self._time_sync_requests[request_id] = host_send_ns
-        if request(self.pellet_address, request_id, host_send_ns) != 0:
-            self._time_sync_requests.pop(request_id, None)
-            return False
-        while len(self._time_sync_requests) > 128:
-            self._time_sync_requests.pop(next(iter(self._time_sync_requests)))
+        with self._time_sync_lock:
+            request_id = self._next_time_sync_request_id
+            self._next_time_sync_request_id = (request_id + 1) & 0xFFFFFFFF
+            host_send_ns = time.perf_counter_ns()
+            self._time_sync_requests[request_id] = host_send_ns
+        sent = request(address, request_id, host_send_ns) == 0
+        with self._time_sync_lock:
+            if not sent:
+                self._time_sync_requests.pop(request_id, None)
+                return False
+            while len(self._time_sync_requests) > 128:
+                self._time_sync_requests.pop(next(iter(self._time_sync_requests)))
         return True
 
     @staticmethod
@@ -1789,7 +1839,10 @@ class CanInterface(DeviceInterface):
         sequence_status = self._observe_board_sequence(message)
         if _is_pellet_by_addr(message.dst_id):
             self._check_pellet_identity(message, sequence_status)
-        if not _is_pellet_by_addr(message.dst_id) and message.type not in self._any_board_types:
+        if self._io_modules is not None and is_io_module_address(message.dst_id):
+            if message.type not in self._io_passthrough_types:
+                return self._translate_io(message, sequence_status)
+        elif not _is_pellet_by_addr(message.dst_id) and message.type not in self._any_board_types:
             self._ignore_foreign_board(message.dst_id)
             return None
         handler = self._handlers.get(message.type, None)
@@ -1798,11 +1851,7 @@ class CanInterface(DeviceInterface):
             return None
         res = handler(message)
         if res is not None:
-            if not isinstance(res, Source):
-                raise TypeError(f"CAN decoder returned unsupported value: {type(res)}")
-            res.timestamp_ns = self._get_timestamp_ns(message)
-            res.index = self._get_index(message)
-            self._apply_board_timing(res, message, sequence_status)
+            self._stamp_source(res, message, sequence_status)
         return res
 
     def _refuse_backend_without_stop(self, capabilities: int) -> None:
@@ -1845,6 +1894,36 @@ class CanInterface(DeviceInterface):
                 request()
             except Exception as error:
                 logger.warning("Could not ask the pellet board again (%s): %s", request.__name__, error)
+
+    def _stamp_source(self, source: Any, message, sequence_status: dict) -> None:
+        if not isinstance(source, Source):
+            raise TypeError(f"CAN decoder returned unsupported value: {type(source)}")
+        source.timestamp_ns = self._get_timestamp_ns(message)
+        source.index = self._get_index(message)
+        self._apply_board_timing(source, message, sequence_status)
+
+    def _translate_io(self, message, sequence_status: dict) -> Optional[Any]:
+        """Read an IO module's frame with the IO bank.
+
+        An IO module streams hundreds of frames a second and is not the pellet: a frame the
+        bank cannot read must cost read() neither the rest of its batch nor a log line per
+        frame, so the first failure for each (address, type) is logged and the frame dropped.
+        """
+        try:
+            res = self._io_modules.translate(message)
+            if res is not None:
+                self._stamp_source(res, message, sequence_status)
+            return res
+        except Exception:
+            key = (int(message.dst_id), int(message.type))
+            if key not in self._io_translate_failures:
+                self._io_translate_failures.add(key)
+                logger.exception(
+                    "Dropping a %s frame from IO module %d that could not be read "
+                    "(logged once per address and type)",
+                    getattr(message.type, "name", message.type), message.dst_id,
+                )
+            return None
 
     def _ignore_foreign_board(self, address: int) -> None:
         """Skip traffic from a board this host has no driver for.
@@ -1916,7 +1995,8 @@ class CanInterface(DeviceInterface):
     def _translate_time_sync(self, message) -> BoardTimeSync:
         response = message.time_sync_response
         request_id = int(response.request_id)
-        host_send_ns = self._time_sync_requests.pop(request_id, None)
+        with self._time_sync_lock:
+            host_send_ns = self._time_sync_requests.pop(request_id, None)
         model = {}
         timing = getattr(message, "timing", None)
         if (
@@ -1936,15 +2016,18 @@ class CanInterface(DeviceInterface):
             except ValueError as error:
                 # One bad exchange must not abort read(): open() and the
                 # 30 s resync both run through it.
-                logger.warning("Rejected board time-sync exchange %d: %s", request_id, error)
+                logger.warning("Rejected board time-sync exchange %d from board %d: %s",
+                               request_id, message.dst_id, error)
             else:
                 model = dataclasses.asdict(estimate)
+        # Only the pellet is a Target; an IO module is named by its address alone.
         return BoardTimeSync(
-            target=_addr2tgt(message.dst_id),
+            target=_addr2tgt(message.dst_id) if _is_pellet_by_addr(message.dst_id) else None,
             request_id=request_id,
             request_receive_time_us=int(response.request_receive_time_us),
             response_queue_time_us=int(response.response_queue_time_us),
             clock_model=model,
+            board_address=int(message.dst_id),
         )
 
     def _translate_capabilities(self, message) -> BoardCapabilities:

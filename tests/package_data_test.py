@@ -50,6 +50,8 @@ def test_the_firmware_policy_is_package_data():
 
     assert not (REPO_ROOT / "config" / "pellet-firmware-compatibility.yaml").exists()
     assert (SOURCE / "app" / "model" / "pellet-firmware-compatibility.yaml").is_file()
+    assert not (REPO_ROOT / "config" / "io-module-firmware-compatibility.yaml").exists()
+    assert (SOURCE / "app" / "model" / "io-module-firmware-compatibility.yaml").is_file()
     FirmwareCompatibilityPolicy.load()
 
 

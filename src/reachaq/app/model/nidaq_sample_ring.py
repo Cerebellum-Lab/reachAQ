@@ -12,6 +12,11 @@ from reachaq.core.multiproc import get_nidaq_mp_ctx
 from reachaq.device import NidaqSignalSampleBlock
 
 
+#: How long current_end_sample_index waits for a write to end. One takes microseconds;
+#: the rest is for a writer that loses the processor in the middle of it.
+_END_READ_TIMEOUT_S = 0.1
+
+
 @dataclasses.dataclass(frozen=True)
 class SharedSampleRead:
     start_sample_index: int
@@ -121,7 +126,14 @@ class SharedNidaqSampleRing:
         return int(self._gap_count.value)
 
     def reset(self) -> None:
-        self._write_sequence.value += 1
+        """Empty the ring for the next stream, readable whatever the last writer left.
+
+        No writer may be running. One killed inside write_block leaves the
+        sequence odd, so it is made odd here and even at the end, not stepped
+        twice: that would keep every later stream unreadable.
+        """
+        sequence = int(self._write_sequence.value) | 1
+        self._write_sequence.value = sequence
         self._end_sample_index.value = 0
         self._valid_sample_count.value = 0
         self._source_perf_time.value = 0.0
@@ -134,7 +146,7 @@ class SharedNidaqSampleRing:
         self._gap_count.value = 0
         self._epoch.value += 1
         self._generation.value = 0
-        self._write_sequence.value += 1
+        self._write_sequence.value = sequence + 1
 
     def write_block(self, block: NidaqSignalSampleBlock) -> None:
         if not math.isclose(float(block.sample_rate_hz), self.sample_rate_hz):
@@ -267,14 +279,22 @@ class SharedNidaqSampleRing:
             source_start_sample_index=source_start_sample_index,
         )
 
-    def current_end_sample_index(self) -> int:
+    def current_end_sample_index(self) -> Optional[int]:
+        """The index after the newest sample, or None if no write ended in time to read it.
+
+        None means the writer was killed or stopped inside a write, and lasts
+        until reset().
+        """
+        deadline = time.monotonic() + _END_READ_TIMEOUT_S
         while True:
             sequence_before = int(self._write_sequence.value)
-            if sequence_before & 1:
-                continue
-            end_sample_index = int(self._end_sample_index.value)
-            if sequence_before == int(self._write_sequence.value):
-                return end_sample_index
+            if not sequence_before & 1:
+                end_sample_index = int(self._end_sample_index.value)
+                if sequence_before == int(self._write_sequence.value):
+                    return end_sample_index
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.0001)
 
     def _set_epoch_anchor(self, block: NidaqSignalSampleBlock) -> None:
         sample_index = int(block.sample_index)

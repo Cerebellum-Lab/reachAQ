@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 from .can_transport import CanTransportConfiguration, CanTransportKind
+from .io_module_protocol import check_lease_timing
 
 
 JERRYCAN_ACTUAL_PAYLOAD_SIZE = 64
@@ -1058,20 +1059,22 @@ class SocketCanJerryCAN:
             )
             return -errno.EMSGSIZE
         try:
-            import can
-            message = can.Message(
-                arbitration_id=can_id,
-                data=payload,
-                is_extended_id=False,
-                is_fd=self.configuration.fd or len(payload) > 8,
-                bitrate_switch=self.configuration.fd,
-            )
-            self._bus.send(message)
+            self._bus.send(self._can_message(can_id, payload))
         except OSError as exc:
             return -getattr(exc, "errno", errno.EIO)
         except Exception:
             return -errno.EIO
         return 0
+
+    def _can_message(self, can_id: int, payload: bytes):
+        import can
+        return can.Message(
+            arbitration_id=can_id,
+            data=payload,
+            is_extended_id=False,
+            is_fd=self.configuration.fd or len(payload) > 8,
+            bitrate_switch=self.configuration.fd,
+        )
 
     def ReceiveMessage(self) -> Optional[JerryCANMsg]:
         messages = self.ReceiveMessages(1, 0)
@@ -1195,17 +1198,44 @@ class SocketCanJerryCAN:
         )
         self._error_notice_log[description] = (now + _ERROR_NOTICE_LOG_PERIOD_S, 0)
 
-    def Heartbeat(self) -> int:
+    @staticmethod
+    def _heartbeat_message() -> JerryCANMsg:
         msg = JerryCANMsg()
         msg.type = JerryCANCmdType.HEARTBEAT
         msg.heartbeat.rsvd = 0xFF
-        return self.SendMessage(msg, 0x1F)
+        return msg
 
-    def EStop(self, enable: bool) -> int:
+    def Heartbeat(self, dst_id: int = 0x1F) -> int:
+        return self.SendMessage(self._heartbeat_message(), dst_id)
+
+    def start_heartbeat_task(self, dst_id: int, period_s: float, lease_s: float):
+        """Have the kernel send a HEARTBEAT to ``dst_id`` every ``period_s`` for ``lease_s``.
+
+        Returns python-can's ``CyclicSendTask``, which runs on a SocketCAN BCM socket: the
+        kernel owns the timing, so the frames keep their period while this process stalls,
+        and stop when ``lease_s`` has run out, when the task is stopped, or when the socket
+        is closed (which includes the process dying). The frame is the one ``Heartbeat``
+        sends. Raises ``ValueError`` for a task that would not run out, and ``OSError`` when
+        the transport is not open.
+
+        The caller owns the task, so the bus does not keep it: ``shutdown`` would stop it again, and
+        with the adapter unplugged that raises before the raw socket closes. Closing the bus's BCM
+        socket ends a task still running.
+        """
+        check_lease_timing(period_s, lease_s)
+        if self._bus is None:
+            raise OSError(errno.ENOTCONN, "CAN transport is not open")
+        can_id, payload = encode_frame(self._heartbeat_message(), dst_id)
+        return self._bus.send_periodic(
+            self._can_message(can_id, payload), period_s, duration=lease_s, store_task=False)
+
+    def EStop(self, enable: bool, dst_id: int = 0x1F) -> int:
+        """ESTOP, or its release. Every board on the bus obeys the broadcast (0x1F): the pellet stops
+        and latches its steppers, an IO module switches its power outputs off."""
         msg = JerryCANMsg()
         msg.type = JerryCANCmdType.ESTOP
         msg.estop.rsvd = int(enable)
-        return self.SendMessage(msg, 0x1F)
+        return self.SendMessage(msg, dst_id)
 
     def StepperMove(self, dst_id: int, motor_id: int, position: float, max_velocity: float,
                     max_acceleration: float, abs_or_rel: AbsOrRel, save: bool, uuid: int) -> int:
@@ -1381,4 +1411,11 @@ class SocketCanJerryCAN:
         msg.type = JerryCANCmdType.GPIO_PULSE
         msg.uuid = uuid
         msg.gpio_pulse = GPIOPulse(instance, gpio_idx, duration_us)
+        return self.SendMessage(msg, dst_id)
+
+    def PwmSet(self, dst_id: int, channel: int, duty_permyriad: int, period_us: int, uuid: int) -> int:
+        msg = JerryCANMsg()
+        msg.type = JerryCANCmdType.PWM_SET
+        msg.uuid = uuid
+        msg.pwm_set = PwmSet(channel, duty_permyriad, period_us)
         return self.SendMessage(msg, dst_id)

@@ -64,11 +64,11 @@ the GUI.
 ```bash
 reachaq-ctl status
 reachaq-ctl pellet send --confirm-motion
-reachaq-ctl calib dcs --overwrite
+reachaq-ctl calib dcs --overwrite --confirm-motion
 reachaq-ctl stage stop
 ```
 
-- **Confirmations.** Anything that can move the stage needs `--confirm-motion`, and Record
+- **Confirmations.** Anything that can move the stage or its arms needs `--confirm-motion`, and Record
   with a stimulus protocol also needs `--confirm-laser`. The app enforces both. `stage stop`
   (ESTOP) needs neither.
 - **The rig lock.** Commands that change anything take the rig exclusive lock
@@ -493,7 +493,8 @@ without restarting healthy domains.
   the NI-DAQ stream blocked and the reason in the status bar, until a valid
   save here.
 * Tools -> Calibrate Coordinate System / Make 3D calibration - run the available
-  calibration workflows.
+  calibration workflows. Calibrate Coordinate System first moves the spoon arm to its delivery
+  angle and opens the cap, after asking.
 * Tools -> DAQ Monitor - while idle, watch every line on every NI-DAQ card,
   drive tones, board stimulus lines and laser commands to see which line moves,
   and run the wiring test. The application's NI-DAQ input stream pauses while

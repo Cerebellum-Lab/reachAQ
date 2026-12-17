@@ -136,6 +136,14 @@ class PelletHardwareProtocol(Protocol):
         :return: A token to expect from the device message handler when the request is complete.
         """
 
+    def command_outcome(self, token) -> Optional[str]:
+        """
+        How the command of `token` ended ("acknowledged", "refused", "stopped", "failed",
+        "unknown", "timed_out", "cancelled"), "pending" while it runs, or None when the token
+        is not known. Optional: the pellet machine reads it, when there is one, to stop
+        waiting for a command that was lost without an ack or a refusal.
+        """
+
     def send_home(self) -> Optional[UUID]:
         """
         Request a move to 0, 0, 0.

@@ -62,6 +62,10 @@ command are written on demand, so neither needs the stopped clock.
 | it is stopped or restarted | marked before the worker is asked to stop | 9 ms |
 | its worker stalls, or its clock is lost, with no error | no stamp for 0.5 s (or five reads, if those are longer) | 0.49-0.51 s |
 
+reachAQ reports such a stall to the operator later than the laser acts on it: once the stream
+has read as lost for a further 2 s, it is shown as failed, as after a worker's failure. A
+recording goes on, with an alert. If samples resume, it reads as running again.
+
 **The worst case is about 0.5 s from the failure to the shutter's write.** The real
 driver's write comes on top, about a millisecond. The command's reset follows the
 abort: 24-40 ms on christielab10 for an ordinary cancel.
@@ -127,7 +131,8 @@ The Hardware Status panel and the log show `laser process failed: <reason>`:
   leaves them until the reset process reopens them. Whether a reopen actually
   resets a command left by a killed process is what the laser kill test
   (`src/reachaq/hardware/qualify_laser_kill.py`) measures on the rig; it has not
-  been run yet.
+  been run yet. It says it is safe to reconnect only if its reader showed the
+  commanded level at least once and at least one row gave a verdict.
 - **reachAQ and the laser process dying together** (power loss, a kernel
   panic, both killed at once). Only a hardware interlock covers that. It is
   roadmap Phase 2, sized by the kill test.

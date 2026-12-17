@@ -128,6 +128,7 @@ from .nidaq_stream_configuration import (
     NidaqDeliveryCalibration,
     NidaqSignalChannelConfiguration,
     NidaqSignalStreamConfiguration,
+    NidaqUsvConfiguration,
 )
 from .persistence_configuration import PersistenceConfiguration
 from .system_configuration import SystemConfiguration

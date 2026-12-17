@@ -332,21 +332,21 @@ def test_a_refused_automatic_servo_command_is_not_reissued_until_an_acknowledged
 ):
     """Under E-stop the board refuses servo moves too (-1) and marks every axis.
 
-    With loads held the machine covers or releases instead, and the refusal
-    reset covered_state to unknown, so the same command went out every frame.
+    The refusal reset covered_state to unknown, so the same command went out
+    every frame. While an axis needs a home none is tried at all.
     """
     pellet, device = mock_system.pellet, mock_system.pellet_dev
     mock_system.algo.pellet_cover_enabled = cover_enabled
     _start_session_and_drain(app_model, mock_system, f"refused-{command}-test")
     servo = getattr(device, command)
     servo.side_effect = lambda: f"{command}-{servo.call_count}"
-    app_model.hardware._set_axes_needing_home(("X", "Y", "Z"))  # automatic loads are held while an axis needs a home
     pellet.state = PelletState.loading
     pellet._covered_state = None
 
-    mock_system.mock_pose_response(pellet_seen=False)
+    getattr(pellet, command)()  # the automatic trigger, sent before the E-stop is known here
     assert servo.call_count == 1
 
+    app_model.hardware._set_axes_needing_home(("X", "Y", "Z"))
     mock_system.msg_handler.command_refused(f"{command}-1", perf_c=None, refusal=_refusal(
         f"{command}-1", -1, kind, RefusedCommandClass.SERVO_MOVE, (Motor.PELLET_COVER_SERVO,)))
     for _ in range(3):
@@ -356,3 +356,20 @@ def test_a_refused_automatic_servo_command_is_not_reissued_until_an_acknowledged
 
     app_model.hardware._set_axes_needing_home(())  # what an acknowledged home does
     assert getattr(pellet, f"can_{command}")() is True, "the hold ends with the home"
+
+
+@pytest.mark.parametrize("cover_enabled", [True, False])
+def test_no_automatic_cover_or_release_is_tried_while_a_pellet_axis_needs_homing(
+    app_model, mock_system, cover_enabled,
+):
+    pellet, device = mock_system.pellet, mock_system.pellet_dev
+    mock_system.algo.pellet_cover_enabled = cover_enabled
+    _start_session_and_drain(app_model, mock_system, "held-servo-test")
+    app_model.hardware._set_axes_needing_home(("X", "Y", "Z"))
+    pellet.state = PelletState.loading
+    pellet._covered_state = None
+
+    for _ in range(3):
+        mock_system.mock_pose_response(pellet_seen=False)
+    device.cover_pellet.assert_not_called()
+    device.release_pellet.assert_not_called()

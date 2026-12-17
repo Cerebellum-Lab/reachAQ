@@ -60,6 +60,7 @@ INSTALLER_NEEDS = (
     "reachaq/app/view/icons/reachaq.svg",
     *(f"reachaq/app/view/icons/reachaq-{size}.png"
       for size in (16, 22, 24, 32, 48, 64, 96, 128, 192, 256, 512)),
+    "reachaq/app/model/io-module-firmware-compatibility.yaml",
     "reachaq/app/model/pellet-firmware-compatibility.yaml",
     "reachaq/app/data/breakouts/bnc-2090a.yaml",
     "reachaq/app/data/breakouts/bnc-2110.yaml",

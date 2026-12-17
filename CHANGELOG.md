@@ -6,6 +6,118 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.4.0] - 2026-12-17
+
+### Added
+
+- **Host support for the CAN IO module**, off by default (`hardware.ioModuleEnabled`,
+  SocketCAN only). It has not run against a real module yet, and the app has no controls for
+  the outputs: they are reached through `HardwareModel.io_outputs`.
+  - **Inputs.** A session records the module's digital reads (`streams/io_digital.csv`) and
+    its 1 kHz analog inputs (`streams/io_analog.h5`). The new `io_module.streams` rule
+    checks both. An enabled module that is missing or failed blocks Record. One that fails
+    during a session does not stop it, but marks it incomplete.
+  - **Outputs.** Every power output needs a maximum on-time, capped by
+    `hardware.ioModulePowerMaxOnSeconds` (10 s). A heartbeat lease that the kernel sends and
+    reachAQ renews keeps outputs on, so they go off by themselves if the app stalls or dies.
+    They are also turned off when a session, System Mode or the CAN connection ends.
+  - **Stops.** Every pellet stop also stops the module, the operator's STOP and the app's own
+    stops alike, on every pellet firmware: right after the pellet's frame the host sends the
+    module its own ESTOP and turns its heartbeat off. The module shows as in ESTOP until the
+    pellet's stop is cleared by a Home or a reconnect, and no output then comes back on without
+    a new command. The module's own ESTOP is addressed to it alone, so it never stops or releases
+    the pellet stage. See `docs/rigs/io-module-bench-check.md`.
+  - **Lost data.** 0.1 s or more of analog blocks missing, analog blocks the disk could not keep,
+    or more than 1 s without a digital read makes the session incomplete. An IO file that cannot
+    be written fails its own source, not the session's finalization.
+  - **Event times.** With a module enabled, device events move to the NI-DAQ timeline where
+    the board clock chain covers them, and the captured times stay. `alignment.json` is then
+    schema 5, and `device.csv` and `pressure.csv` gain `board_ni_seconds` (`pressure.csv` also
+    `board_boot_id`). Without a module these files keep schema 4 and their columns.
+
+  See `docs/acquisition/session-recording-and-synchronization.md`.
+- **A USV microphone channel can be validated** against the PXI-6221's single 250 kS/s analog
+  input (`nidaqStream.usv`). Nothing records it yet.
+- **The pause home is an option, off by default** (`pelletDelivery.homeOnPauseEnabled`). Until
+  now, pausing the running algorithm always homed the pellet stage. The setting is written to
+  `system_configuration.yaml` only when it is on. v4.3.2 refuses a file that has it, so turn it off
+  before going back to v4.3.2.
+
+### Changed
+
+- **Calibrate Coordinate System sets the spoon arm and the cap before it measures**, from the GUI
+  and `reachaq-ctl`, in a dry run too. The Triangle rides the spoon, and a spoon arm pushed by hand
+  while its servo was off moved the saved Z offset by about 4 mm with every check passing. The
+  angles come from `move_config.yaml`. The run is refused, saving nothing, when the stage is
+  stopped, an angle cannot be determined, or a move is refused or not acknowledged. The GUI asks
+  before the arms move, and **`reachaq-ctl calib dcs` now needs `--confirm-motion`**. See
+  `docs/acquisition/remote-control.md`, "The arms".
+- **The periodic pellet home comes between trials.** After 12 loads and retracts
+  (`REACHAQ_LOAD_RETRACT_COUNT_FORCE_HOME`, `0` off) the stage was homed between a LOAD and its
+  SEND, with the pellet on the spoon. It now comes before the next automatic LOAD, waits for the
+  stage to be ready, is refused while a stop holds, and its token is tracked. The operator's
+  Load never starts one.
+- **No automatic pellet motion is tried while the stage is not ready.** While a stop holds
+  (from the moment STOP is pressed) or an axis needs a home, the pellet machine no longer
+  tries an automatic cover, release, retract or drift home; loads and sends already waited.
+  Under a STOP it re-issued a refused RELEASE, COVER or RETRACT on every pose frame, with an
+  ERROR and a traceback each time. It now logs one line when it stops and one when it resumes.
+  A refused automatic cover, release or retract (by the board or the host) is held until the
+  stage is ready again or a pellet command is acknowledged, with one warning.
+- **Refresh Hardware restarts all the synchronized reach cameras together**, and live pose with
+  them, when any one of them or live pose has failed. The previews of the healthy ones stop for
+  several seconds. CAN, NI-DAQ, the laser and a healthy stimCam are left alone.
+- **`qualify_pellet_firmware.py --skip-reboot` no longer passes.** The skipped reboot is in the
+  record as a failed check, and the tool exits 1.
+
+### Fixed
+
+- **A hung NI-DAQ read is shown as a failed stream.** When the driver's read neither returned
+  nor raised, the stream kept reading as running. It is now shown as failed after 2.5 s
+  without samples, with an alert during a recording, which goes on. If samples resume, it reads
+  as running again. The laser's own shutdown on a lost stream is unchanged.
+- **A NI-DAQ worker killed in the middle of a write no longer spoils later streams.** Until
+  reachAQ was restarted, every later stream delivered no samples to the graphs and the
+  recording, and a laser feedback read or a cleared graph could wait for ever.
+- **`qualify_laser_kill.py` no longer passes on a reader that saw nothing.** A reader on the
+  wrong or an unplugged input reads 0 V, as a safe output does, and the tool said it was safe to
+  reconnect. It now needs the commanded level seen at least once and at least one row with a
+  verdict; a run of only refused-by-design rows fails.
+- **`validate_can_hardware.py` stops the stage.** A home with no answer exited 0, and Ctrl-C
+  during one left the stage moving. Both now stop it (STOP on pellet 2.4.0, otherwise ESTOP)
+  before the bus closes, and fail. `version` and `discover` fail when nothing answers.
+- **`qualify_pellet_firmware.py` no longer passes a check it did not make.** It refuses
+  `--pulses` below 1, and fails when CAN health was not measured or when the board did not
+  acknowledge a tone.
+- **A lost pellet command no longer blocks automatic cycles.** When the CAN command loop gave
+  up on a pellet command, or the CAN reader died, the pellet machine kept waiting for it, and
+  after Refresh Hardware no automatic LOAD, SEND, cover or release ever ran again, with nothing
+  shown. A command that ends without an acknowledgement or a refusal now ends in the pellet
+  machine too, with a warning.
+- **A protocol row's cover policy prepares on the first try.** When the cover had to move,
+  the preparation queued the move and then failed ("Pellet trial was not sent"), and the
+  retry passed without waiting for the move. It now waits for the cover's acknowledgement.
+  See `docs/linux-install/runtime-configuration.md`, "Automatic pellet homes and automatic
+  motion".
+- **Live pose works after Refresh Hardware brings it back.** It came back on a queue that was
+  already closed. No later recording closed its own live pose files, later sessions' poses
+  were written into the first session's files, and poses could stay a frame behind.
+- **Refresh Hardware no longer restarts one reach camera alone.** Its frame IDs then started
+  again at 0 while the others ran on, so frames from different times were paired: live pose
+  nearly stopped, and the session's videos were offset with nothing reported.
+- **A session whose cameras are offset in time is no longer saved as synchronized.** At the end
+  of a recording, each triggered camera's frame times are compared with the primary's. If frames
+  with the same ID are more than half a frame apart for two seconds in a row, that camera fails
+  synchronization and the alert says by how much. `streams/camera_alignment.json` gains
+  `exposureOffsetSeconds` and `exposureMismatch`; older files are unchanged.
+- **A full disk no longer stops live pose.** One failed write of the live pose files ended live
+  pose until System Mode was restarted. Now only that recording's pose files stop. The session is
+  marked incomplete, an alert says so, and the next recording writes its own files.
+- **Live pose results that stop are reported.** A pose that raised an error ended its worker
+  process, which was replaced for ever, and one that died while starting was never replaced. Now
+  only that pose is lost, replacement stops after 8 deaths in 5 minutes, and an alert appears when
+  no results arrive.
+
 ## [4.3.2] - 2026-12-08
 
 ### Added

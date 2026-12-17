@@ -116,9 +116,11 @@ Current hardware bring-up tools live under `src/reachaq/hardware`:
 * `src/reachaq/hardware/validate_can_hardware.py` - discover the pellet CAN board,
   request status/configuration, or perform explicitly enabled motion tests.
   It exits 1, naming the code, when the board refuses a command (any ACK
-  error other than 0 and -11). Exit 0 means only that no refusal arrived
-  within the listen window (`--listen-seconds`, default 2.0 s); a slow
-  command such as a home can outlast it.
+  error other than 0 and -11), when nothing answers `version` or `discover`,
+  and when a `home` is not acknowledged in time; it then stops the stage, as
+  it does on Ctrl-C (exit 130). For the other actions exit 0 means only that
+  no refusal arrived within the listen window (`--listen-seconds`, default
+  2.0 s).
 * `src/reachaq/hardware/validate_laser_hardware.py` - validate configured NI-DAQ laser
   channels one controlled operation at a time.
 * `src/reachaq/hardware/verify_nidaq_wiring.py` - drive each board output and laser

@@ -105,6 +105,7 @@ cleanup, and retry path. A failure does not stop unrelated healthy hardware.
 | Reach synchronization | A record-enabled reach camera exists, or multiple reach cameras are enabled | All enabled reach cameras must form one valid primary-to-secondary topology |
 | Live inference and pose | Live inference is configured | Requires ready synchronized reach cameras |
 | CAN/pellet device | The configured hardware requires the connection | Independent of cameras and NI-DAQ |
+| CAN IO module | An IO module is enabled in the hardware configuration | SocketCAN only; enabled on another transport it is Failed with that reason |
 | NI-DAQ stream | NI-DAQ hardware and the input stream are enabled | Its timing plan must be valid for aligned recording |
 | Laser | The laser backend is enabled | Feedback inputs may share the NI-DAQ acquisition task |
 | Session logs | Always | The session output location must be writable |
@@ -119,7 +120,13 @@ unrelated cameras and hardware continue.
 The refresh icon is at the far right of the **Hardware Status** title bar. While
 idle it performs discovery and refreshes bindings. While System Mode is Running
 and the session state is Ready, it retries failed domains without restarting
-healthy domains. It is disabled during recording, stopping, abort cleanup, and
+healthy domains, with one exception: the synchronized reach cameras and live
+inference restart together when any of them has failed, so their previews stop
+for several seconds. A camera's frame IDs start again at 0 when it restarts, and
+poses, videos and timing pair the cameras by frame ID; live inference needs a
+new queue, which a camera takes only when it starts. The independent stimCam is
+not part of this. If live inference cannot start (no GPU, no usable model), the
+cameras are not interrupted for it. The refresh is disabled during recording, stopping, abort cleanup, and
 analysis. Stale callbacks from an older worker generation cannot overwrite the
 state of a newer retry.
 
@@ -279,6 +286,8 @@ sessionNNN/
 ├── streams/
 │   ├── nidaq.h5
 │   ├── device.csv
+│   ├── io_digital.csv
+│   ├── io_analog.h5
 │   ├── events.csv
 │   ├── laser.csv
 │   ├── tracking/
@@ -357,12 +366,28 @@ recorded before 2026-09-24 can have
 rows out of order, and fail `events.alignment` and `events.frames` with
 `nonmonotonic performance timestamp`.
 
+`event_perf_time` is the row's best event time, and `event_timestamp_method` with
+`event_timing_confidence` says which it is: `board_clock_chain` with `nidaq_chain`
+where the clock chain covers the row, `board_clock_affine` with `board_timestamp`
+for a board-aligned row, else `host_receive_perf_time` with `host_timestamp` (see
+Event-time tiers, under Board clock chain). Only a session with IO modules uses the
+chain's tier or has the `board_ni_seconds` column, which comes last: the row's NI
+time on the chain, blank otherwise. `perf_time` stays as it was
+captured, so the file's order does not depend on the chain, and a moved
+`event_perf_time` can be out of order by the difference between the tiers.
+
 Every row also records the first actual written primary-camera frame beginning
 at or after the event, its zero-based video index, frame-start performance/wall/
 relative times, event-to-frame delay, relation, alignment method, and confidence.
-Device/CAN association uses its preserved source or host performance timestamp
-and is labeled `host_timestamp`; it is not hardware timing unless a separately
-wired NI confirmation exists.
+Device/CAN association uses `event_perf_time` and carries its confidence. A row
+labeled `host_timestamp` or `board_timestamp` is not hardware timing unless a
+separately wired NI confirmation exists; one labeled `nidaq_chain` is on the NI
+timeline, through the clock chain. That label stays in `event_timing_confidence`,
+but the association's `alignment_confidence` on such a row is the frame side's, as
+for tone confirmations: `writer_timestamp` while the frames it is looked up in are
+the writer's ledger, and the camera alignment's confidence (`hardware_edge`) when
+that timeline is NI-verified. An event on the NI timeline placed in a timeline
+that is not is only as sure of its frame as that timeline.
 
 Pellet-board tone events are stored here. Electrical tone confirmations wired to
 NI-DAQ are separate signals in `nidaq.h5`; `alignment.json` correlates the two.
@@ -371,6 +396,168 @@ outbound `PLAY_TONE` row with the parent operation context. The pellet board's
 immediate `TONE_STATUS` report is retained separately from the older, periodic
 `STIMULUS_INPUTS` GPIO report. Their raw receipt times are preserved; post-hoc
 alignment never overwrites transport timing.
+
+### `io_digital.csv`
+
+Written by a session with IO modules only: one whose hardware model has an IO
+channel map, which needs a SocketCAN connection with the IO module enabled. A
+pellet-only session has no such file. It holds the modules' `GPIO_READ`
+messages: the periodic read every 100 ms and one read for each digital input
+change, up to the board's cap of 2,000 a second. At that cap they would fill the
+200,000-row device ring in under two minutes, so they have a numeric ring of
+their own, 3,000,000 rows, and are not rows of `device.csv`. Commands, results, pulse status and
+`IO_ANALOG_STOPPED` stay in `device.csv`. An IO session always has the file; with
+nothing read it is the header alone, so an empty stream is told from a missing
+one. Rows are in `perf_time` order and are cut to the canonical boundary.
+
+`state` is the module's pins as a bitmask: bit n is GPIO index n.
+`board_timestamp_kind` is `observed` for the read an input change caused and
+`sampled` for the periodic one; `coalesced` is 1 where the board merged several
+changes into that read under its rate cap. `changed` is the read's `state` xor
+the previous read of the same module in the same boot, worked out over every
+read the recorder kept before the boundary cut, so the first read inside the
+session is compared with the last one before it. It is blank for the first read
+of a boot, or a read with no boot id. `board_boot_id`, `board_sequence` and
+`board_time_us` are the board's envelope; `board_aligned_perf_time` is the
+board's time on the host clock when the board's clock timed the read, and
+`event_perf_time` with `event_timestamp_method` (`board_clock_chain`, else
+`board_clock_affine`, else `host_receive_perf_time`) says which time is the read's
+best. `board_ni_seconds` is the read's NI time on the clock chain, and is blank
+where the chain does not cover it. `perf_time` stays as it was captured. The frame
+columns are those of `device.csv`, go by `event_perf_time`, and are filled for
+`observed` reads only, since a periodic read restates a level and is not an event.
+
+If the ring rolls, the newest reads are kept and the loss is reported under
+`retentionLimited` (`io_digital`), not as an incomplete session. A module reads its pins
+every 100 ms, so a span of more than 1 s with no read from a module, from the start,
+between reads or to the end, is data lost: it joins the source's `failure` as
+`board 8 sent no digital reads from +2.000 s to +4.500 s`, and the session is
+incomplete. A module with no read at all is `sources.contract`'s. The source is
+`io_module.digital` (kind `io_digital_events`); a session that read nothing is an
+error in `sources.contract`.
+
+A module that is failed during the session makes it incomplete. The recorder reads
+each `IO_MODULE_STATE` from arm on: one whose `detail` is not empty or whose `silent`
+is set says a fault, and a later one without it clears that. Each fault standing at
+the start or seen inside the session joins the `failure` of `io_module.digital`, once
+per board and detail, at the first time it was seen in the session, `+0.000 s` for one
+standing at the start: `board 8 failed at +1.000 s: module silent`.
+`persistenceStatus` is then `failed`, `incompleteReasons` names it, `sources.contract`
+reports it, and the reads recorded
+stay in the file. With no `io_module.digital` in the manifest (the module was enabled
+after the manifest was made), the text goes in `incompleteReasons` directly. The states
+keep their rows in `device.csv` either way.
+
+- A silence that recovers counts: data was lost while it lasted.
+- A reset with outputs off has no `detail`, and an ESTOP is the operator's: neither
+  counts. A board fault, outputs that may be off, a reset with outputs on and a reset
+  storm all do.
+- What stands at the start is what the board's last state before the start said. It
+  counts with no state posted inside the session, since a state is posted only on a
+  change, and it counts if it then recovers. A fault cleared before the start does not
+  count, and one whose detail changed before the start is named by the detail it had
+  at the start.
+- Record needs the IO module Ready, which a fault standing at that moment blocks. A
+  state posted between that check and arm reaches the recorder before it can note it,
+  so at arm it also reads what the hardware model holds of each module. A fault there
+  goes in at arm's time, so it stands at the start, unless a state of that module has
+  been read since arm. A model that has gone or cannot answer adds nothing.
+- A state past the end is not this session's.
+
+`io_module.streams` warns on a `sampled` read whose `changed` has a digital input's
+bit set (the inputs of `alignment.json` `ioModule.channelMap.di`). The module's
+input differs from the last state recorded for that boot, so the change message
+that said so was lost: an edge restated by the periodic read. The bits of the TTL
+outputs do not count: a host TTL pulse is followed by two `sampled` reads, after
+the output is asserted and after it returns low, and a `GPIO_WRITE` is restated by
+the next periodic read, so the state of each carries the output's new level. With
+no channel map the check is skipped, and says so in `observed`. Past the
+firmware's 2000 a second cap on change messages, a periodic read (to which the
+cap does not apply) can show a change whose `coalesced` read has not been sent
+yet; the check reads that as a lost edge too.
+
+### `io_analog.h5`
+
+Written by a session with IO modules only, as `io_digital.csv` is. Each module
+scans its eight analog inputs 1000 times a second from boot and sends two scans
+in each `ANALOG_BLOCK`, 500 blocks a second, 1000 us apart within a block. The
+file holds the blocks as the board sent them, in arrival order: nothing is
+padded or interpolated, and a pair of scans the board skipped is a missing row
+and a 4,000 us step in `board_time_us`, not a repeated value.
+
+There is one group per board and instance, `board_{address}/instance_{instance}`.
+Its datasets, one row per block, are:
+
+- `samples`, blocks by scans times channels, `uint16`: the raw 12-bit counts,
+  scan-major (scan 0 of channels 0 to n-1, then scan 1);
+- `board_time_us`, the board time of the block's first scan;
+- `board_boot_id` and `board_sequence`, the board's envelope. All three board
+  values are -1 where the board gave none;
+- `host_perf_time`, when the host received the block, and `event_perf_time`, the
+  clock chain's time of its first scan where the chain covers it, else the
+  board-aligned time when the board's clock timed it, else the receive time;
+- `captured_event_perf_time`: the board-aligned time of the block's first scan when
+  the board's clock timed it, else the receive time, as captured before the chain
+  moves `event_perf_time`. A block is kept by it, the source's first and last
+  offsets are its, and where the chain moved a block it is the only copy of the
+  board-aligned (TIME_SYNC) time;
+- `board_ni_seconds`: the NI time of the block's first scan on the clock chain, and
+  NaN where the chain does not cover it.
+
+The group's attributes are `channel_count`, `scan_count`, `scan_period_us`,
+`channel_names` (by position, from `alignment.json` `ioModule`), `divider_ratio`,
+`modes` and `volts_formula = "count / 4095 * 3.3 / divider_ratio"`. The ratio and
+the modes (`volts` or `fsr`, per input) come from the hardware configuration; the
+NUCLEO board has no divider, so its ratio is 1. A block is kept when its
+`captured_event_perf_time` is inside the canonical boundary, both ends included.
+
+The message handler's thread (not the CAN decode thread) only queues each
+block. A writer thread of its own writes the queue to a capture file under the
+session's `.staging` directory every half second, never under the recorder's
+lock; at Stop the capture is cut to the boundary, published as `io_analog.h5`
+and deleted. If the disk stalls, up to
+30,000 blocks (60 s) wait in memory. Beyond that the oldest are dropped and
+counted as `overrunBlocks`.
+
+The source is `io_module.analog` (kind `io_analog`); `sampleCount` is the blocks
+in the file, and `diagnostics` holds `blocks`, `gapBlocks`, `rejectedBlocks`,
+`overrunBlocks`, `lateBlocks` and `stops` (`boardAddress`, `bootId`, `boardTimeUs`,
+`reason`, `detectedBy`, `offsetSeconds`). `lateBlocks` counts the blocks that
+reached the spool after Stop closed it. They are past the end of the session and
+no warning follows: the module streams every 2 ms while Stop closes the spool, so
+a healthy session has some. What the rest do to the session:
+
+- A **stop** the stream did not come back from fails the source, naming the
+  board, the time, the reason and whether the board's flag or the host's silence
+  found it. `persistenceStatus` is `failed`, the session is incomplete, and the
+  blocks recorded stay in the file. The board restarts a stopped stream only
+  when it resets.
+- A stop found by silence that blocks of the same boot then followed was a gap,
+  not a stop. The module's analog monitor says so, and the recorder asks it at Stop
+  (a stop whose module is gone from the connection by then is reported as a stop).
+  It is a warning, and it keeps its `IO_ANALOG_STOPPED` row in `device.csv`. The
+  blocks it lost are judged as any gap's.
+- A **gap**, a step in `board_time_us` of a whole number of blocks over one, is
+  counted in `gapBlocks` and the source's `gapCount`. A run of 50 blocks (0.1 s) or
+  more missing, such as a CAN loss and its recovery, is data lost mid-session: it
+  fails the source and the session is incomplete. A shorter one is the board skipping
+  a pair of scans under a late interrupt, and warns.
+- Blocks the spool dropped because the disk fell behind (`overrunBlocks`) are lost
+  data too, and fail the source. Blocks that did not fit their group's shape
+  (`rejectedBlocks`) warn.
+- A spool that fails (a disk error) leaves no `io_analog.h5`. The source fails
+  with the error, and the rest of the session is finalized. So does an
+  `io_analog.h5` or `io_digital.csv` that cannot be written: that fails its own
+  source, never the finalization of the session. The capture is open for the whole
+  recording and is not inherited by the processes NI-DAQmx starts.
+
+`io_module.streams` reads the file: its datasets must agree in length; board time
+must advance in steps of 2000 us within a boot (a step that is not a multiple of
+2000 us, or does not advance, fails); a gap or a recorded stop warns; and a stream
+whose last block is more than a second before the session ended, with no stop
+recorded for its board at or after that block, fails. A stop is recorded when
+`diagnostics.stops` or `device.csv` holds it. Both files are listed in
+`stream_manifest.json` with their sizes and hashes.
 
 ### `events.csv`
 
@@ -506,8 +693,14 @@ CAN warnings and errors remain in both logs.
   command/immediate status/periodic GPIO observations, unmatched valid events
   and pulses, and separately classified short-pulse artifacts;
 - `boardClockChain`: pellet board time linked to NI-DAQ time through the IO
-  module's clap and barcode, or why that is unavailable (see Board clock chain,
-  below);
+  module's clap and barcode, or why that is unavailable, and under `applied` what
+  that did to the session's event times (see Board clock chain, below);
+- `ioModule`, for a session with IO modules only: `channelMap`, the names the
+  hardware configuration gave the modules' channels (`name`, and under `di`,
+  `ttl`, `power` and `analog` each channel name with its GPIO index, PWM channel
+  or sample position). The
+  `streams.io_digital` entry gives `io_digital.csv`'s extent; the extent of
+  `io_analog.h5` is in its source under `enabledSources`;
 - `enabledSources`, including source role/binding, runtime state, actual paths,
   sample/frame count, first/last offsets, gap and overrun counts, failure, and
   `persistenceStatus`;
@@ -1163,13 +1356,62 @@ whether there were 100, so a handful of tones that all land is not a pass of the
 acceptance. `p95AbsResidualSeconds` is `null` when the 95th percentile is itself
 a failure. The mean, median and maximum residuals are over the tones that matched.
 
-Device event times are never rewritten. No `device.csv` row's `perf_time`,
-`event_perf_time`, `event_timestamp_method` or `event_timing_confidence` changes,
-and `device.csv` gets no NI-time column. A pellet event's NI time is its
-`board_time_us` through the board-to-NI link whose `bootId` equals the row's
-`board_boot_id`. The result lives only in `alignment.json`, whose `schemaVersion`
-stays 4: `boardClockChain` was added within it, and earlier schema-4 files lack
-it.
+**Event-time tiers.** In a session with IO modules, where a board's link is valid and
+covers a row, the row's event time moves to the chain. In any other session no event
+time is rewritten: `boardClockChain` is still recorded when a timekeeper is on the bus,
+without `applied`, and `device.csv` and `pressure.csv` have none of the columns below.
+The tiers, best first:
+
+1. An NI physical edge, for a tone wired to the NI-DAQ: `toneConfirmation`, as it
+   always was, read before anything moves.
+2. `board_clock_chain`, with confidence `nidaq_chain`: the row's `board_time_us`
+   through the link whose `bootId` equals its `board_boot_id` gives
+   `board_ni_seconds`, and `cameraNidaqAlignment.niToHost` of that gives
+   `event_perf_time`. `frame_id` and the other frame columns go by that time.
+3. `board_clock_affine`, with confidence `board_timestamp`: the board's TIME_SYNC
+   model.
+4. `host_receive_perf_time`, with confidence `host_timestamp`.
+
+`perf_time`, `offset_seconds`, `host_receive_*`, `board_time_us` and `board_aligned_*`
+are never overwritten, so the raw evidence stays beside the moved time. Which rows
+a session holds, and their order, go by the captured `perf_time`, so a row moved to
+just outside the boundary stays. `device.csv`, `io_digital.csv`, `pressure.csv` and
+`io_analog.h5` all work this way. `pressure.csv` has `event_perf_time` and
+`board_ni_seconds` and no method column: a filled `board_ni_seconds` says the sample
+is on the chain. Its last column, `board_boot_id` (blank where the board gave none),
+names the boot the sample's `board_time_us` is of, so the chain time can be worked
+out again from the file and `alignment.json`. Its `nidaq_sample_index` still names the NI sample of `perf_time`.
+
+The chain never extrapolates. A row keeps its tier unless all of these hold:
+
+- It has a board time. A pellet on firmware v2.3.0 sends no timing trailers, so
+  its rows and pressure samples have none, are left as they were, and are not
+  counted.
+- Its boot has a link: the timekeeper boot in use, or a board with a valid `toNi`.
+  One timekeeper boot is used, so after a mid-session timekeeper reset the rows of
+  the other boot keep their tier. A boot id two boards report has no link, since a
+  row names only its boot.
+- It is inside the evidence. For the timekeeper that is `timekeeper.toNi`'s span.
+  For a board it is the `toTimekeeper` span, the claps, cut to the board times the
+  timekeeper's span covers: a clap after the last barcode is evidence for the
+  board's link and none for the timekeeper's. `toNi`'s own table runs past both.
+
+Nothing moves when `status` is not `fitted`, when the session has no valid NI-to-host
+fit, or when any board's `toneCrossCheck.meetsTarget` is false. A `meetsTarget` of
+`null`, no tone judged, does not stop it, and `crossChecked` says so.
+
+`boardClockChain.applied` is `{applied, reason, rows, skippedNoLink,
+skippedOutsideSpan, crossChecked}`. `reason` says why nothing moved, and is empty
+when `applied` is true. `rows` is the `device.csv` rows moved; `skippedNoLink` and
+`skippedOutsideSpan` are its rows with a board time that stayed, for those two
+reasons. All three are 0 when nothing was applied, and none counts the IO or pressure
+streams, whose own `board_ni_seconds` columns show row by row what happened.
+`crossChecked` is true when at least one board's tones were judged and met the
+target; `enoughTonesForAcceptance` on that board says whether there were enough. 
+
+`alignment.json` has `schemaVersion` 5 in a session with IO modules and 4 in any other.
+Schema 5 is schema 4 with `applied`, `ioModule` and `streams.io_digital`, and it tells a
+reader that `event_perf_time` can be the chain's.
 
 `status` is `fitted` when the timekeeper-to-NI link was made, and `unavailable`
 with a `reason` when it was not. It says nothing about a board: a board is usable
@@ -1203,8 +1445,27 @@ Finalization never fails because of the chain. If the chain raises, or its recor
 cannot be written as JSON (the writer rejects NaN and infinity and sorts keys),
 the single `boardClockChain` record is replaced by an `unavailable` record whose
 reason is `board clock chain failed: <exception>`; the exception is logged and
-the session is written as usual. Only synthetic captures have exercised the chain
-so far; end-to-end validation needs an IO module on the bus.
+the session is written as usual. If the chain's record cannot be turned into event
+times, or the mapper fails while the rows are moved, no row moves and
+`applied.reason` is `board clock chain not applied: <exception>`; a failure on
+the `io_analog.h5` blocks alone leaves those blocks at their tier, with a blank
+`board_ni_seconds`, and is logged. Only synthetic captures have exercised the chain so far; end-to-end
+validation needs an IO module on the bus.
+
+`events.board_time` fails a row on the chain's tier unless `board_ni_seconds` is
+finite, its confidence is `nidaq_chain`, it has a board time, and `event_perf_time`
+is within 1 us of `cameraNidaqAlignment.niToHost(board_ni_seconds)`. The rule fails
+those rows if `alignment.json` has no usable `niToHost`. It also fails a chain row
+whose `event_perf_time` is more than 1 ms after its `host_receive_perf_time`: a
+frame is not received before the event it reports, as the affine tier's transport
+delay check says of that tier, and this needs no tone to be present. The 1 ms is the
+NI-to-host fit's lateness and a board's link error; a wrong tick or boot is a second
+out. On a chain row `estimated_transport_delay_seconds` is `host_receive_perf_time`
+minus its `event_perf_time`, with or without a TIME_SYNC model, so a negative one is
+this check's to judge and not the affine tier's, whose bound is the TIME_SYNC model's
+uncertainty. `io_module.streams` makes the first two of these checks (finite NI seconds, and
+the `niToHost` agreement) on the chain rows of `io_digital.csv`, which has no receive
+time or confidence column of its own.
 
 `events.board_time` judges each board boot's rows in that boot's sequence order,
 not in `device.csv` order. Rows are in `perf_time` order, where an aligned
@@ -1354,6 +1615,84 @@ Event saturation retains exact-once session/trial lifecycle events in a bounded
 publisher outbox. If shutdown times out inside a plugin, the existing manager remains
 the singleton until its worker actually exits; reachAQ never creates a second manager
 that could reorder delivery against the live worker.
+
+### IO module outputs: what stops the heartbeat
+
+An IO module's firmware switches every power output off 2 s after the last
+`HEARTBEAT` it saw. reachAQ never sends those from a Python thread: the
+transport holds a lease on a SocketCAN BCM task, and the kernel sends one
+`HEARTBEAT` every 0.5 s (`HEARTBEAT_PERIOD_S`) for 3.0 s (`HEARTBEAT_LEASE_S`)
+after each renewal. The supervisor thread renews the lease every 1.0 s
+(`HEARTBEAT_RENEW_S`), and only while the module and both CAN threads are alive,
+so anything that stops it stops the frames, and the board then turns the outputs
+off by itself.
+
+"Off within" counts from the event and excludes the firmware's up-to-6.5 ms wait for TIM1's next update. Any row can take up to 1.09 s longer if the board itself hangs at that moment (README, Fault safety).
+
+| Event | Noticed by | Host action | Off within |
+|---|---|---|---|
+| Per-call deadline passes (protocol hung, UI wedged) | Supervisor | Send duty 0, up to 3 tries at 0.25 s; if none is acked, stop the lease, go FAILED, and refuse non-zero (`no_echo`, no lease started) until an off is acked or the boot changes | At the ack; else 0.75 s of tries, then the lease stops, then 2 s: 2.75 s |
+| Caller turns everything to 0 | Ack | Stop the lease after 30 s idle | At the ack |
+| `estop()` from any thread | Caller | Latch, stop the lease, send `ESTOP(1)` 3 times to the module's own address, refuse arming and read FAILED "IO module in ESTOP" until `release_estop()` | About 30 ms if a frame lands; else 2 s |
+| CAN failure, safety shutdown | `HardwareModel._on_can_failure` | `all_power_off`, stop the lease, on a thread of its own. The teardown that stops a moving stage waits at most 0.1 s for it | 2 s |
+| System Mode stops | `AppModel.capture_stop` | `all_power_off`, stop the lease. The CAN connection stays open in Idle | At the ack; else 2 s |
+| `disconnect()` or `close()` | `CanDevice` | `all_power_off`, stop the lease, read every duty as 0, then close. Commands end as `disconnected` until the next connect; duty 0 still goes | 2 s |
+| Reader or command thread stale 2 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED | About 4.2 s |
+| No frame from the module for 1 s | Supervisor, 2 on-time ticks | Stop the lease, FAILED "module silent" | Board state unknown; 2 s after its last heartbeat |
+| Board says `-ETIMEDOUT`, or heartbeat echoes more than 1.9 s apart in board time | Reader | Mark every duty 0, stop the lease, FAILED "outputs may be off". Never re-assert | At most 2 s |
+| New `boot_id` | Reader | Mark every duty 0, stop the lease, report. Never re-assert | Off at boot |
+| `-EIO` | Result | Latch `board_fault`, stop the lease, refuse non-zero until the boot changes | Already refused |
+| Python stuck (GIL, deadlock), supervisor stuck | Kernel | Renewals stop, count runs out | 3 s + 2 s = 5 s |
+| Process death | Kernel | Socket closes, cyclic op removed | 2 s |
+| Bus off | Firmware | Frames cannot arrive | 2 s |
+
+A UI stall or a slow recorder appears nowhere above: neither is in the control path. A whole-process Python stall under about 5 s changes nothing on the board. A longer one switches the outputs off, and when Python resumes, the echo gap reports it.
+
+**ESTOP on a shared bus.** Every board obeys a broadcast `ESTOP`: the pellet stops and
+latches its steppers, and an IO module switches its power outputs off and refuses new
+ones. Pellet 2.4.0's `STEPPER_STOP` reaches the pellet only. The stops work like this:
+
+- **Every pellet stop also stops the IO modules.** That covers the operator's STOP, the
+  app's own stops (a missed or refused move, a fault, a command loop that failed), the
+  stop of a disconnect during a move, and the stop written on reconnect for one the dead
+  bus did not take. Right after the pellet's frame, or its failed write, the host latches
+  every module, reads its duties as 0, stops its lease, and sends each module its own
+  `ESTOP` three times, 20 ms apart, on a thread of its own. With no module heard from yet,
+  addresses 8 to 11 each get one. None of it waits for the bus or for an ack, and none of
+  it comes before the pellet's frame. A module first heard from later, or on the new
+  connection of a CAN recovery, starts stopped. The quiet `STEPPER_STOP` of every teardown
+  with nothing moving is not a stop: the disconnect turns the outputs off anyway.
+
+- An IO module's `ESTOP` and its release go to that module's address, or to each of
+  addresses 8 to 11 when no module has been heard from. They never reach the pellet, so
+  they cannot stop its stage or release one the host has stopped.
+- The pellet's `ESTOP` and its release stay broadcasts.
+- The pellet's release, `ESTOP(0)`, is written before the operator's Home and before the
+  home of a connect or recovery, so when the pellet's stop is cleared. It takes every
+  module out of its ESTOP too. A release that is dropped because the stage was stopped
+  again is never written, and the modules stay stopped. Nothing comes back on: the firmware
+  keeps every duty at 0, and the host starts no lease and drops what was asked for
+  before. An output needs a new command.
+- A module stopped with the host's own `io_estop` stays stopped through a pellet
+  release. The host keeps its latch and sends the module its `ESTOP` again. Only
+  `io_release_estop` releases it.
+
+Four details behind the table:
+
+- The lease's last frame goes out 2.5 s after the last renewal, so the board
+  reaches its 2 s timeout 4.5 s after it. The 5 s for a whole-process stall
+  (3 s of lease and 2 s of timeout) has a margin of 0.5 s.
+- `renew` restarts the task with `CyclicSendTask.start()`. `modify_data` does not
+  extend the count in python-can 4.6.1, so a lease renewed that way would still
+  run out.
+- The rows "Reader or command thread stale 2 s" and "No frame from the module for
+  1 s" are decided on two supervisor ticks in a row, each no more than 0.5 s after
+  the one before (`ON_TIME_TICK_S`). If the supervisor's ticks stay more than 0.5 s
+  apart, the thread gates do not decide, and the bound falls back to the per-call
+  deadlines of the first row.
+- A failure stays until a caller starts a new lease or the board resets. A tick posts
+  a state carrying it before it clears it, however soon the caller went on, so the
+  operator's row and the session's record both see it.
 
 ## Operator verification
 

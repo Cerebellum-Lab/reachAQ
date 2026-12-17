@@ -80,6 +80,10 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
     IS_PREDICT_ENABLED = "is_predict_enabled"
     MODEL_LOCATION = "model_location"
     OVERLAY_PARTS = "overlay_parts"
+    POSE_FILES_FAILED = "pose_files_failed"
+    """(session short_id, error): that recording's live pose files could not be written."""
+    LIVE_RESULTS_FAILED = "live_results_failed"
+    """Why live poses give no results, once until a result arrives again."""
     LIVE_POSE_STATS = "live_pose_stats"
     """From the pose process, per reporting window:
 
@@ -89,6 +93,11 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
     The call figures are what the model costs. Sensor-to-result additionally
     includes the queue wait, and is the number the sub-5 ms target is about.
     """
+
+    # Whether live poses come back as results, by the pose process's 15 s reports.
+    _live_result_seen = False  # since the last report
+    _live_reports_without_result = 0
+    _live_results_failure_told = False
 
     def __init__(self,
         pose_algorithm: PoseAlgorithm,
@@ -400,6 +409,9 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
 
         self._pose_process_watchdog_perf_c.value = time.perf_counter()
         self._pose_process_error = None
+        self._live_result_seen = False
+        self._live_reports_without_result = 0
+        self._live_results_failure_told = False
         self._live_queue = live_queue
         proc = self._pose_process = PoseProcess(
             live_queue,
@@ -695,6 +707,8 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
         args, kwargs = ctx
         if msg is InferenceMonitorDataMsg.POSE_RESULT_READY:
             response = args[0]
+            self._live_result_seen = True
+            self._live_results_failure_told = False
             for pair_key, pair_handler in self._pair_offsets_2_handler.items():
                 part1, part2 = pair_key
                 prev = self._parts_offsets.get(pair_key, None)
@@ -717,6 +731,14 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
             self._live_recording_closed_session_id = project.short_id
             self._live_recording_closed_event.set()
 
+        elif msg is InferenceMonitorDataMsg.LIVE_POSE_FILES_FAILED:
+            # Before that recording's LIVE_RECORDING_CLOSED, which its finalization waits for.
+            project, error = args
+            self._on_property_changed(self.POSE_FILES_FAILED, (project.short_id, error), None)
+
+        elif msg is InferenceMonitorDataMsg.LIVE_POSE_RESULTS_FAILED:
+            self._tell_live_results_failed(args[0])
+
         elif msg is InferenceMonitorDataMsg.INTERSESSION_SEGMENTATION_FINISHED:
             self._cb_on_intersession_segmentation_finished(*args, **kwargs)
 
@@ -725,6 +747,26 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
 
         else:
             logger.warning("unknown monitor proc data: %s - ctx=%s", msg, ctx)
+
+    def _tell_live_results_failed(self, error: str) -> None:
+        if not self._live_results_failure_told:
+            self._live_results_failure_told = True
+            logger.error("live poses give no results: %s", error)
+            self._on_property_changed(self.LIVE_RESULTS_FAILED, error, None)
+
+    def _check_live_results_arrive(self, posed: bool) -> None:
+        """At each report of the pose process: did any pose it made come back as a result?
+
+        Two reports in a row without one, so that workers being started or replaced
+        within one are not taken for a failure.
+        """
+        if self._live_result_seen or not posed or self._status is not InferenceStatus.live:
+            self._live_reports_without_result = 0
+        else:
+            self._live_reports_without_result += 1
+            if self._live_reports_without_result >= 2:
+                self._tell_live_results_failed("the pose model runs, but no result has arrived")
+        self._live_result_seen = False
 
     def _monitor_msg_queue(self):
         while not self._msg_thread_exit.is_set():
@@ -790,6 +832,8 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
                             self.LIVE_POSE_STATS,
                             (pose_count, mean_ms, max_ms, e2e_mean, e2e_max),
                             None)
+                        # A window without a live pose has no mean.
+                        self._check_live_results_arrive(posed=math.isfinite(mean_ms))
                     else:
                         cps = context
                     logger.info(f"{cps :.1f} predict calls/s")

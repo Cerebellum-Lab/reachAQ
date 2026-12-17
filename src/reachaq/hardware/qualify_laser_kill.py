@@ -44,8 +44,11 @@ text. What decides the exit status is the end state (check_end_state): every run
 that reaches its last row, the tracking check included, ends with a settle, one
 more time-bounded reopen and device reset, with no victim alive, and a fresh
 reading of the output. Status 0, with a plain line naming the three results, if
-what ran succeeded and every sample of the reading is at the minimum; otherwise
-the same banner and status 1. --skip-reopen and --skip-reset skip those parts of
+what ran succeeded, every sample of the reading is at the minimum, and the run
+proved its reader: a reader on the wrong or an unplugged input reads 0 V too, so
+it must have shown the commanded level at least once, and at least one row must
+have a verdict other than unknown or refused_by_design. Otherwise the same banner
+and status 1. --skip-reopen and --skip-reset skip those parts of
 the check too. A skipped reset is no failure. After a skipped reopen nothing closed
 the shutter line, so that run is status 1 whatever it reads, and says why.
 
@@ -88,8 +91,9 @@ from reachaq.device import NidaqLaserController
 from reachaq.device.nidaq_laser import LaserControllerStillClosing
 from reachaq.device.nidaq_signal_stream import resolve_analog_terminal_config
 from reachaq.app.model.laser_kill_matrix import (
-    EXPECTED_VICTIM_EXIT, LEVEL_TOLERANCE_V, KillCase, KillObservation, LevelReading,
-    LevelSample, format_table, judge, kill_cases, level_at, level_between, to_record,
+    EXPECTED_VICTIM_EXIT, LEVEL_TOLERANCE_V, REFUSED_BY_DESIGN, UNKNOWN, KillCase,
+    KillObservation, LevelReading, LevelSample, format_table, judge, kill_cases, level_at,
+    level_between, to_record,
 )
 
 READER_RATE_HZ = 10_000.0
@@ -1316,6 +1320,32 @@ def _why_not_confirmed(result: dict, minimum_volts: float) -> Optional[str]:
     return "; ".join(problems) or None
 
 
+def _tracking_unproven(rows, minimum_volts: float) -> Optional[str]:
+    """What keeps the tracking check from proving its reader, or None.
+
+    The level at the minimum proves nothing: an input connected to nothing reads that.
+    """
+    if any(reading is not None and level - minimum_volts > 2 * LEVEL_TOLERANCE_V
+           and abs(reading.mean - level) <= LEVEL_TOLERANCE_V
+           for level, reading, _ in rows):
+        return None
+    return "the reader never showed a commanded level"
+
+
+def _rows_unproven(
+        observations: Sequence[KillObservation], plan: Plan) -> Optional[str]:
+    """What keeps the rows from proving anything about the output, or None."""
+    problems = []
+    if not any(o.before is not None
+               and o.before.maximum >= plan.level_volts - LEVEL_TOLERANCE_V
+               for o in observations):
+        problems.append(f"the reader never showed the commanded {plan.level_volts:g} V")
+    if all(judge(o, minimum_volts=plan.minimum_volts, level_volts=plan.level_volts)
+           in (UNKNOWN, REFUSED_BY_DESIGN) for o in observations):
+        problems.append("no row gave a verdict")
+    return "; ".join(problems) or None
+
+
 def check_end_state(
     *,
     args,
@@ -1323,6 +1353,7 @@ def check_end_state(
     plan: Plan,
     nidaqmx,
     log: LevelLog,
+    unproven: Optional[str] = None,
     now: Callable[[], float] = time.perf_counter,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
@@ -1338,8 +1369,11 @@ def check_end_state(
     not confirmed whatever the reading says, though a reading at the minimum is
     still reported plainly: the warning at the end of the run says what is left.
 
-    Prints one plain line if every call that ran succeeded and every sample of
-    the reading is at the minimum, and the banner otherwise. A wedged call prints
+    `unproven` is what keeps the run from having proved its reader; a reading at
+    the minimum by a reader that never showed anything else confirms nothing.
+
+    Prints one plain line if every call that ran succeeded, every sample of the
+    reading is at the minimum and the reader is proved, and the banner otherwise. A wedged call prints
     neither: the caller stops the run on it, and the recovery's banner reports it.
     Returns what it found, with "confirmed" and the "reason" it is not.
     """
@@ -1349,7 +1383,8 @@ def check_end_state(
     result = _reopen_reset_and_read(
         args=args, configuration=configuration, plan=plan, nidaqmx=nidaqmx, log=log,
         now=now, sleep=sleep, skip_reopen=args.skip_reopen, skip_reset=args.skip_reset)
-    why = _why_not_confirmed(result, plan.minimum_volts)
+    why = "; ".join(filter(None, (
+        _why_not_confirmed(result, plan.minimum_volts), unproven))) or None
     result["minimum_volts"] = plan.minimum_volts
     result["confirmed"] = why is None and not args.skip_reopen
     result["reason"] = why or (
@@ -1464,7 +1499,9 @@ def execute(
     Returns the exit status, the one machine-readable verdict, and prints it as
     the last line. A run that reached its last row ends with check_end_state, and
     that decides it: 0 only if the end state is confirmed, 1 otherwise. A refusal
-    in a row, the last included, is data and does not decide it. A run that stopped
+    in a row, the last included, is data and does not decide it. A run whose reader
+    never showed the commanded level, or in which no row gave a verdict (rows that
+    are all refused by design included), is not confirmed. A run that stopped
     early (an error, a signal, a reopen or reset still outstanding in the driver in
     a row or in the check, a victim alive) gets the recovery and its banner instead,
     and 1. A record that could not be written is 1 too.
@@ -1559,8 +1596,10 @@ def execute(
         with gate.interruptible():
             if args.tracking_check:
                 dmm = functools.partial(prompt, "tracking") if args.pause_for_dmm else None
-                tracking_check(args, configuration, log, spawn, dmm, now=now, sleep=sleep,
-                               kill=kill, interrupts=gate)
+                rows = tracking_check(
+                    args, configuration, log, spawn, dmm, now=now, sleep=sleep,
+                    kill=kill, interrupts=gate)
+                unproven = _tracking_unproven(rows, plan.minimum_volts)
             else:
                 run_matrix(
                     plan.cases, observations, args=args, configuration=configuration,
@@ -1568,12 +1607,13 @@ def execute(
                     level_volts=plan.level_volts, minimum_volts=plan.minimum_volts,
                     now=now, sleep=sleep, kill=kill, prompt=prompt, on_row=on_row,
                     interrupts=gate)
+                unproven = _rows_unproven(observations, plan)
         # Only a run whose rows all ran gets here, so no victim is alive (a
         # survivor stopped it). Signals are held from here on: the check is
         # time-bounded and always finishes.
         end_state = check_end_state(
             args=args, configuration=configuration, plan=plan, nidaqmx=nidaqmx, log=log,
-            now=now, sleep=sleep)
+            now=now, sleep=sleep, unproven=unproven)
         if gate.pending:
             end_state["signals_held"] = _signal_counts(gate.pending)
         keep("end_state", end_state)

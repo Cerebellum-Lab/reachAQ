@@ -16,7 +16,7 @@ a pulse it never produced, or produces one it never reports, fails either way.
     holding each output high, rather than trusted from configuration: one
     PFI, watched, plus any digital readback lines, recorded;
   * tones: each mapped frequency raises only its confirmation line, and an
-    unmapped one raises none;
+    unmapped one raises none; the board must acknowledge all of them;
   * pulses: a 500 ms finite pulse on STIM2 and STIM3 rises, returns low
     unaided, and lasts as long as asked;
   * refusals: a pulse aimed at a tone confirmation line is refused by the
@@ -27,7 +27,12 @@ a pulse it never produced, or produces one it never reports, fails either way.
   * timing labels: no event claims board time unless the board reports the
     capability that supplies it;
   * reconnect and reboot: the board is found again each time, and a reboot
-    changes the boot id and nothing else.
+    changes the boot id and nothing else;
+  * CAN health: no bus-off during the run. Health that could not be measured
+    fails.
+
+A check that was skipped is in the record as failed, so a run with
+--skip-reboot never qualifies a firmware.
 
 It drives STIM0-STIM3 and plays tones. STIM2 and STIM3 feed the laser trigger
 path, so run it only with lasers off or shutters closed. Nothing here moves a
@@ -91,6 +96,10 @@ DROP_SPACING_S = 0.02
 #: M-series counter input offers; see check_drops for why it is needed.
 EDGE_FILTER_S = 125e-9
 TONE_MS = 400
+#: After a tone should have ended, how long the board has to acknowledge it.
+TONE_ACK_SECONDS = 1.0
+#: The longest the unread traffic is read for before a tone is sent.
+DRAIN_SECONDS = 2.0
 #: Neither 5 kHz nor 6 kHz, so the board must raise no confirmation for it.
 UNMAPPED_TONE_HZ = 8_000
 RECONNECTS = 3
@@ -106,11 +115,19 @@ def parse_args():
     parser.add_argument("--record", type=Path, default=None,
                         help="where to write the JSON evidence record (default: "
                              f"{DEFAULT_RECORD_DIR}/pellet-<version>-<time>.json)")
-    parser.add_argument("--pulses", type=int, default=DROP_PULSES,
-                        help=f"short pulses in the drop check (default {DROP_PULSES})")
+    parser.add_argument("--pulses", type=pulse_count, default=DROP_PULSES,
+                        help=f"short pulses in the drop check, at least 1 (default {DROP_PULSES})")
     parser.add_argument("--skip-reboot", action="store_true",
-                        help="do not reboot the board")
+                        help="do not reboot the board; the record then shows the reboot "
+                             "check as skipped and the run as failed")
     return parser.parse_args()
+
+
+def pulse_count(text):
+    count = int(text)
+    if count < 1:
+        raise argparse.ArgumentTypeError("at least one pulse is needed to check for drops")
+    return count
 
 
 class Evidence:
@@ -229,6 +246,17 @@ def collect(interface, seconds, done=None):
             if done is not None and done(messages):
                 break
     return messages
+
+
+def drain(interface):
+    """Read what is already waiting.
+
+    A check that runs for seconds without reading leaves the socket's queue
+    full, and the answer to the next command is then lost, or read last.
+    """
+    deadline = time.perf_counter() + DRAIN_SECONDS
+    while time.perf_counter() < deadline and interface.read(50, collect_ms=5):
+        pass
 
 
 def acks_for(messages, uuid):
@@ -369,17 +397,21 @@ def check_tones(evidence, interface, watcher, configuration):
     ports = configuration.nidaq_ports
     lines = {"tone1": ports.tone1, "tone2": ports.tone2}
     for frequency, expected in ((5_000, "tone1"), (6_000, "tone2"), (UNMAPPED_TONE_HZ, None)):
+        drain(interface)
         before = watcher.snapshot()
         uuid, rc = send_raw(interface, "ToneWrite", 0, frequency, TONE_MS)
         seen = watch(watcher, TONE_MS / 1000.0 + 0.3, before)
-        acks = acks_for(collect(interface, 0.2), uuid)
+        acks = acks_for(collect(interface, TONE_ACK_SECONDS,
+                                done=lambda batch: acks_for(batch, uuid)), uuid)
+        ack_errors = [int(a.error) for a in acks]
         raised = sorted(name for name, channel in lines.items()
                         if channel and any(matches(channel, t) for t in seen))
         want = [expected] if expected else []
         evidence.add(
-            f"tone {frequency} Hz", rc == 0 and raised == want,
-            f"raised {', '.join(raised) or 'no tone line'}, expected {expected or 'none'}",
-            send_rc=rc, lines_seen=seen, ack_errors=[int(a.error) for a in acks])
+            f"tone {frequency} Hz", rc == 0 and raised == want and ack_errors == [0],
+            f"raised {', '.join(raised) or 'no tone line'}, expected {expected or 'none'}; "
+            + (f"acknowledged with {ack_errors}" if acks else "the board did not acknowledge it"),
+            send_rc=rc, lines_seen=seen, ack_errors=ack_errors)
 
 
 def time_pulse(interface, watcher, terminal, gpio_index, duration_us):
@@ -590,6 +622,21 @@ def check_reboot(evidence, first):
                  seconds_to_answer=back, previous_boot_id=first["boot_id"], **identity)
 
 
+def check_can_health(evidence, before, after):
+    unmeasured = [f"{key} {when} the run" for when, health in (("before", before), ("after", after))
+                  for key in ("state", "bus_off") if key not in health]
+    if unmeasured:
+        errors = sorted({h["error"] for h in (before, after) if "error" in h})
+        evidence.add("CAN health", False, "; ".join(
+            [f"not measured: {', '.join(unmeasured)}", *errors]))
+        return
+    bus_off = after["bus_off"] - before["bus_off"]
+    evidence.add("CAN health", bus_off == 0 and after["state"] != "BUS-OFF",
+                 f"state {before['state']} -> {after['state']}, "
+                 f"tx errors {before.get('tx_errors')} -> {after.get('tx_errors')}, "
+                 f"bus-off events during run: {bus_off}")
+
+
 # --- run ---------------------------------------------------------------------
 
 def repository_revision():
@@ -679,18 +726,15 @@ def main() -> int:
     print("--- reconnect ---")
     evidence.run("reconnect", check_reconnects, evidence, identity)
     if args.skip_reboot:
-        print("--- reboot skipped ---")
+        print("--- reboot ---")
+        evidence.add("reboot", False, "skipped (--skip-reboot)", skipped=True)
     else:
         print("--- reboot ---")
         evidence.run("reboot", check_reboot, evidence, identity)
 
     can_after = can_health()
     print(f"CAN after: {can_after}")
-    bus_off = can_after.get("bus_off", 0) - can_before.get("bus_off", 0)
-    evidence.add("CAN health", bus_off == 0 and can_after.get("state") != "BUS-OFF",
-                 f"state {can_before.get('state')} -> {can_after.get('state')}, "
-                 f"tx errors {can_before.get('tx_errors')} -> {can_after.get('tx_errors')}, "
-                 f"bus-off events during run: {bus_off}")
+    check_can_health(evidence, can_before, can_after)
 
     path = write_record(args, evidence, identity, started, can_before, can_after)
     failed = [check["name"] for check in evidence.checks if not check["passed"]]

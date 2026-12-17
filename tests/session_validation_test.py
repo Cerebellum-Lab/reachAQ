@@ -1431,3 +1431,668 @@ def test_no_or_unreadable_session_gap_total_adds_no_warning(tmp_path, gaps):
         tmp_path, rows, columns=_STATUS_COLUMNS, alignment={"boardSequenceGaps": gaps},
     )
     assert result.status.value == "pass", result.message
+
+
+# --------------------------------------- rows on the clock chain tier (events.board_time)
+
+_CHAIN_COLUMNS = (*_BOARD_COLUMNS, "board_ni_seconds")
+#: Host seconds read NI seconds plus 1000.
+_CHAIN_ALIGNMENT = {"cameraNidaqAlignment": {"niToHost": {
+    "valid": True, "method": "piecewise_envelope", "residual_rms": 0.0, "points": 1000, "knotCount": 2,
+    "knots": [0.0, 1e6], "knotHost": [1000.0, 1000.0 + 1e6],
+}}}
+
+
+def _chain_row(ni_seconds=20.0, *, event_perf=None, aligned=1020.003, confidence="nidaq_chain", envelope=(7, 1, 1000)):
+    """A row the chain moved: its event time is niToHost(ni_seconds), and TIME_SYNC read 3 ms later."""
+    event_perf = 1000.0 + float(ni_seconds) if event_perf is None else event_perf
+    timed = aligned != ""
+    return (
+        1020.003, 1020.005, *envelope, "physical_start", aligned, "m1" if timed else "", 0.001 if timed else "",
+        0.002 if timed else "", event_perf, "board_clock_chain", confidence, ni_seconds,
+    )
+
+
+def test_validator_checks_chain_rows_against_ni_to_host(tmp_path):
+    result = _board_time_result(tmp_path, (_chain_row(),), columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "pass", result.message
+    assert result.observed["chain_rows"] == 1
+
+
+def test_a_chain_row_within_a_microsecond_of_ni_to_host_passes(tmp_path):
+    rows = (_chain_row(event_perf=1020.0000009),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "pass", result.message
+
+
+def test_a_chain_row_off_ni_to_host_fails_and_names_the_row(tmp_path):
+    rows = (_chain_row(), _chain_row(event_perf=1020.000002, envelope=(7, 2, 2000)))
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail"
+    assert "row 3: chain event time" in result.message
+    assert "row 2" not in result.message
+
+
+def test_a_chain_row_after_the_host_received_the_frame_fails(tmp_path):
+    # Received at 1020.005: an event cannot be after that, which no tone has to be present to show.
+    rows = (_chain_row(20.0), _chain_row(20.007, envelope=(7, 2, 2000)))
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail"
+    assert "row 3: chain event time is 2.000 ms after the host received the frame" in result.message
+    assert "row 2" not in result.message
+
+
+def test_a_chain_row_a_little_after_the_host_received_the_frame_is_within_the_links_error(tmp_path):
+    # The NI-to-host fit reads up to a few tenths of a millisecond late, and the board's link has its own error.
+    rows = (_chain_row(20.0055),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "pass", result.message
+
+
+def test_a_chain_rows_transport_delay_is_not_held_to_the_time_sync_models_uncertainty(tmp_path):
+    # It is from the chain's time, 0.5 ms past the receive here, with a model that claims 1 us: the chain's own check judges it.
+    row = list(_chain_row(20.0055))
+    row[_CHAIN_COLUMNS.index("board_clock_uncertainty_seconds")] = 1e-6
+    row[_CHAIN_COLUMNS.index("estimated_transport_delay_seconds")] = -0.0005
+
+    result = _board_time_result(tmp_path, (tuple(row),), columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "pass", result.message
+
+
+def test_a_chain_row_after_the_receive_is_found_with_no_time_sync_model_and_no_ni_to_host_record(tmp_path):
+    rows = (_chain_row(20.007, aligned=""),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment={})
+
+    assert result.status.value == "fail"
+    assert "row 2: chain event time is 2.000 ms after the host received the frame" in result.message
+
+
+def test_a_chain_row_with_no_time_sync_model_is_still_checked(tmp_path):
+    # With no aligned time the rest of the row's clock checks are skipped; this one is not.
+    good = _board_time_result(
+        tmp_path / "good", (_chain_row(aligned=""),), columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+    bad = _board_time_result(
+        tmp_path / "bad", (_chain_row(aligned="", event_perf=1021.0),), columns=_CHAIN_COLUMNS,
+        alignment=_CHAIN_ALIGNMENT)
+
+    assert good.status.value == "pass", good.message
+    assert bad.status.value == "fail" and "row 2: chain event time" in bad.message
+
+
+@pytest.mark.parametrize("ni_seconds", ("", "nan", "inf"), ids=("blank", "nan", "inf"))
+def test_a_chain_row_needs_finite_ni_seconds(tmp_path, ni_seconds):
+    rows = (_chain_row(ni_seconds, event_perf=1020.0),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail"
+    assert "row 2" in result.message and "board_ni_seconds" in result.message
+
+
+def test_a_chain_row_needs_the_ni_seconds_column(tmp_path):
+    result = _board_time_result(
+        tmp_path, (_chain_row()[:-1],), columns=_BOARD_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail" and "board_ni_seconds" in result.message
+
+
+def test_a_chain_row_needs_its_confidence(tmp_path):
+    rows = (_chain_row(confidence="board_timestamp"),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail" and "row 2: chain event has incorrect confidence" in result.message
+
+
+def test_a_chain_row_needs_a_board_time(tmp_path):
+    rows = (_chain_row(aligned="", envelope=("", "", "")),)
+
+    result = _board_time_result(tmp_path, rows, columns=_CHAIN_COLUMNS, alignment=_CHAIN_ALIGNMENT)
+
+    assert result.status.value == "fail" and "row 2: chain event has no board time" in result.message
+
+
+@pytest.mark.parametrize("alignment", (
+    {},
+    {"cameraNidaqAlignment": {}},
+    {"cameraNidaqAlignment": {"niToHost": None}},
+    {"cameraNidaqAlignment": {"niToHost": {"valid": False, "reason": "no fit"}}},
+), ids=("no-anchor", "no-record", "null-record", "invalid-record"))
+def test_chain_rows_fail_without_a_usable_ni_to_host_record(tmp_path, alignment):
+    result = _board_time_result(tmp_path, (_chain_row(),), columns=_CHAIN_COLUMNS, alignment=alignment)
+
+    assert result.status.value == "fail" and "niToHost" in result.message
+
+
+def test_rows_of_the_other_tiers_do_not_need_the_ni_to_host_record(tmp_path):
+    rows = (_host_row(10.0, 7, 1, 1000, "tx_queue"),)
+
+    assert _board_time_result(tmp_path, rows, alignment={}).status.value == "pass"
+
+
+# ------------------------------------------------ the IO module's streams (io_module.streams)
+
+_IO_START = 10.0
+#: 100 blocks 2 ms apart, 10.000 to 10.198 s, and the session ends at 10.2 s.
+_IO_CLEAN_BLOCKS = tuple((1_000 + 2_000 * n, 7, _IO_START + 0.002 * n) for n in range(100))
+#: (board_timestamp_kind, changed): a sampled read that agrees with the last state, an edge, and so on.
+_IO_CLEAN_READS = (("sampled", ""), ("observed", "2"), ("sampled", "0"), ("sampled", "0"))
+#: The NUCLEO channel map as alignment.json records it: DI1-DI12 are GPIO indexes 2-13, TTL1-TTL8 14-21.
+_IO_CHANNEL_MAP = {
+    "name": "nucleo-h1",
+    "di": {f"DI{n}": n + 1 for n in range(1, 13)},
+    "ttl": {f"TTL{n}": n + 13 for n in range(1, 9)},
+}
+#: The state bit of TTL1, which a host pulse drives.
+_TTL1 = 1 << 14
+
+
+def _io_session(tmp_path, *, blocks=_IO_CLEAN_BLOCKS, reads=_IO_CLEAN_READS, end=10.2,
+                stops=(), device_stops=(), digital=True, analog=True, sample_counts=None,
+                boundary=True, channel_map=_IO_CHANNEL_MAP, chain_reads=None, ni_to_host=True):
+    """A session with IO files as the recorder writes them.
+
+    `stops` are in the analog source's diagnostics; `device_stops` are (offset, board address) rows of
+    device.csv. `sample_counts` overrides what the manifest says each source holds. `chain_reads` makes
+    io_digital.csv carry the chain's columns, as the recorder writes them: {read index: (board_ni_seconds,
+    event_perf_time)} are the reads on the chain; the others are on the board's affine tier.
+    """
+    import csv
+    import h5py
+    import numpy as np
+
+    root = _session(tmp_path)
+    sources = []
+    if digital:
+        with (root / "streams/io_digital.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            chain_columns = (
+                ("event_perf_time", "event_timestamp_method", "board_ni_seconds") if chain_reads is not None else ())
+            writer.writerow(("perf_time", "board_address", "state", "changed", "board_timestamp_kind", *chain_columns))
+            for n, (kind, changed) in enumerate(reads):
+                extra = ()
+                if chain_reads is not None:
+                    ni_seconds, event_perf = chain_reads.get(n, ("", _IO_START + 0.01 * n))
+                    extra = (event_perf, "board_clock_chain" if n in chain_reads else "board_clock_affine", ni_seconds)
+                writer.writerow((_IO_START + 0.01 * n, 8, n, changed, kind, *extra))
+        sources.append({
+            "id": "io_module.digital", "kind": "io_digital_events", "path": "streams/io_digital.csv",
+            "sampleCount": len(reads), "persistenceStatus": "written",
+        })
+    if analog:
+        with h5py.File(root / "streams/io_analog.h5", "w") as store:
+            group = store.require_group("board_8/instance_0")
+            columns = {
+                "board_time_us": np.array([b[0] for b in blocks], dtype=np.int64),
+                "board_boot_id": np.array([b[1] for b in blocks], dtype=np.int64),
+                "board_sequence": np.arange(len(blocks), dtype=np.int64),
+                "host_perf_time": np.array([b[2] for b in blocks], dtype=np.float64),
+                "event_perf_time": np.array([b[2] for b in blocks], dtype=np.float64),
+                "captured_event_perf_time": np.array([b[2] for b in blocks], dtype=np.float64),
+                "board_ni_seconds": np.full(len(blocks), np.nan),
+            }
+            group.create_dataset("samples", data=np.zeros((len(blocks), 16), dtype=np.uint16))
+            for name, values in columns.items():
+                group.create_dataset(name, data=values)
+        sources.append({
+            "id": "io_module.analog", "kind": "io_analog", "path": "streams/io_analog.h5",
+            "sampleCount": len(blocks), "persistenceStatus": "written",
+            "diagnostics": {"blocks": len(blocks), "stops": list(stops)},
+        })
+    for source in sources:
+        if sample_counts and source["id"] in sample_counts:
+            source["sampleCount"] = sample_counts[source["id"]]
+    if device_stops:
+        with (root / "streams/device.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("perf_time", "offset_seconds", "kind", "payload_json"))
+            for offset, address in device_stops:
+                writer.writerow((
+                    _IO_START + offset, offset, "IO_ANALOG_STOPPED",
+                    json.dumps({"board_address": address, "reason": "adc_overrun", "detected_by": "flag"}),
+                ))
+    _write(root / "streams/alignment.json", json.dumps({
+        "schemaVersion": 3,
+        **({"canonicalBoundary": {"startPerfTime": _IO_START, "endPerfTime": end}} if boundary else {}),
+        **({"ioModule": {"channelMap": channel_map}} if channel_map is not None else {}),
+        **(_CHAIN_ALIGNMENT if ni_to_host else {}),
+    }))
+    _publish_stream_manifest(
+        root, enabledSources=sources, files=[_manifest_entry(root, "streams/alignment.json")])
+    return root
+
+
+def _io_stop(offset, *, address=8):
+    return {"boardAddress": address, "bootId": 7, "boardTimeUs": 1_000, "reason": "adc_overrun",
+            "detectedBy": "flag", "offsetSeconds": offset}
+
+
+def test_validator_passes_a_clean_session(tmp_path):
+    result = _rule(_io_session(tmp_path), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+    assert result.observed["analog_blocks"] == 100
+    assert result.observed["digital_reads"] == 4
+    assert result.observed["gap_blocks"] == 0
+
+
+def test_validator_not_applicable_without_io_files(tmp_path):
+    result = _rule(_session(tmp_path), "io_module.streams")
+
+    assert result.status.value == "not_applicable"
+
+
+def test_validator_looks_at_whichever_io_file_there_is(tmp_path):
+    only_digital = _rule(_io_session(tmp_path / "digital", analog=False), "io_module.streams")
+    only_analog = _rule(_io_session(tmp_path / "analog", digital=False), "io_module.streams")
+
+    assert only_digital.status.value == "pass", only_digital.message
+    assert only_analog.status.value == "pass", only_analog.message
+
+
+def test_validator_fails_analog_that_ends_early_with_no_stop_recorded(tmp_path):
+    # The last block is 10 s before the end of the session and nothing says why.
+    result = _rule(_io_session(tmp_path, end=20.2), "io_module.streams")
+
+    assert result.status.value == "fail"
+    assert "board_8/instance_0" in result.message
+    assert "ended 10.0" in result.message and "no stop" in result.message
+
+
+def test_validator_does_not_call_a_stream_that_ends_within_a_second_early(tmp_path):
+    result = _rule(_io_session(tmp_path, end=11.0), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_without_a_recorded_boundary_an_early_end_cannot_be_judged(tmp_path):
+    result = _rule(_io_session(tmp_path, end=20.2, boundary=False), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+@pytest.mark.parametrize("where", ("manifest", "device_csv"))
+def test_validator_warns_on_a_recorded_stop(tmp_path, where):
+    # The stream ended early, but the stop that ended it is recorded: a warning, since the
+    # source's own failure is what fails the session.
+    root = _io_session(
+        tmp_path, end=20.2,
+        stops=[_io_stop(0.2)] if where == "manifest" else (),
+        device_stops=[(0.2, 8)] if where == "device_csv" else ())
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "stop" in result.message
+    assert result.observed["stops"] == 1
+
+
+def test_a_stop_recorded_in_both_places_is_one_stop(tmp_path):
+    root = _io_session(tmp_path, end=20.2, stops=[_io_stop(0.2)], device_stops=[(0.2, 8)])
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert result.observed["stops"] == 1
+
+
+def test_validator_warns_on_a_stop_even_when_the_stream_reached_the_end(tmp_path):
+    result = _rule(_io_session(tmp_path, stops=[_io_stop(0.2)]), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+
+
+def test_a_stop_of_another_board_or_before_the_last_block_does_not_explain_an_early_end(tmp_path):
+    other_board = _rule(_io_session(tmp_path / "a", end=20.2, stops=[_io_stop(0.2, address=9)]),
+                        "io_module.streams")
+    long_before = _rule(_io_session(tmp_path / "b", end=20.2, device_stops=[(0.05, 8)]),
+                        "io_module.streams")
+
+    assert other_board.status.value == "fail", other_board.message
+    # A stop at +0.05 s is a stop of the first moments, and the blocks went on for 0.15 s after it.
+    assert long_before.status.value == "fail", long_before.message
+
+
+def test_validator_warns_on_a_restated_edge(tmp_path):
+    # A sampled read that differs from the last state of its boot: the message that said so was lost.
+    reads = (("sampled", ""), ("observed", "2"), ("sampled", "4"), ("sampled", "0"))
+
+    result = _rule(_io_session(tmp_path, reads=reads), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "1 sampled read(s)" in result.message and "row 4" in result.message
+    assert result.observed["restated_edges"] == 1
+
+
+def test_chain_reads_of_the_digital_file_are_checked_against_ni_to_host(tmp_path):
+    # Host seconds read NI seconds plus 1000: a read on the chain at NI second 9.0 is at 1009.0.
+    chain_reads = {1: (9.0, 1009.0), 3: (9.5, 1009.5)}
+
+    result = _rule(_io_session(tmp_path, chain_reads=chain_reads), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+    assert result.observed["digital_chain_rows"] == 2
+
+
+def test_a_chain_read_off_ni_to_host_fails_and_names_the_file_and_row(tmp_path):
+    chain_reads = {1: (9.0, 1009.0), 3: (9.5, 1009.6)}
+
+    result = _rule(_io_session(tmp_path, chain_reads=chain_reads), "io_module.streams")
+
+    assert result.status.value == "fail"
+    assert "io_digital.csv row 5: chain event time is" in result.message and "io_digital.csv row 3" not in result.message
+
+
+@pytest.mark.parametrize("ni_seconds", ("", "nan"), ids=("blank", "nan"))
+def test_a_chain_read_needs_finite_ni_seconds(tmp_path, ni_seconds):
+    result = _rule(_io_session(tmp_path, chain_reads={1: (ni_seconds, 1009.0)}), "io_module.streams")
+
+    assert result.status.value == "fail"
+    assert "io_digital.csv row 3" in result.message and "board_ni_seconds" in result.message
+
+
+def test_a_chain_read_with_no_usable_ni_to_host_record_fails(tmp_path):
+    result = _rule(_io_session(tmp_path, chain_reads={1: (9.0, 1009.0)}, ni_to_host=False), "io_module.streams")
+
+    assert result.status.value == "fail" and "niToHost" in result.message
+
+
+def test_a_digital_file_without_the_chain_columns_is_not_checked_for_the_chain(tmp_path):
+    # As every session recorded before the chain tier is.
+    result = _rule(_io_session(tmp_path, ni_to_host=False), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+    assert "digital_chain_rows" not in result.observed or result.observed["digital_chain_rows"] == 0
+
+
+def test_a_host_pulse_is_not_a_lost_edge(tmp_path):
+    # The firmware reads the pins after the host asserts a TTL output and again after it returns low,
+    # and both reads are SAMPLED: the only bit that changes is the output's own.
+    reads = (("sampled", ""), ("sampled", str(_TTL1)), ("sampled", str(_TTL1)), ("sampled", "0"))
+
+    result = _rule(_io_session(tmp_path, reads=reads), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+    assert result.observed["restated_edges"] == 0
+
+
+def test_a_ttl_write_restated_by_the_next_periodic_read_is_not_a_lost_edge(tmp_path):
+    reads = (("sampled", ""), ("sampled", str(_TTL1 | (1 << 15))), ("sampled", "0"))
+
+    result = _rule(_io_session(tmp_path, reads=reads), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_an_input_that_changed_with_a_ttl_output_is_still_a_lost_edge(tmp_path):
+    reads = (("sampled", ""), ("sampled", str(_TTL1 | 4)), ("sampled", str(_TTL1)))
+
+    result = _rule(_io_session(tmp_path, reads=reads), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "1 sampled read(s)" in result.message and "row 3" in result.message
+    assert result.observed["restated_edges"] == 1
+
+
+def test_a_lost_edge_on_every_input_is_found_and_none_on_a_bit_that_is_not_one(tmp_path):
+    inputs = [1 << index for index in _IO_CHANNEL_MAP["di"].values()]
+    others = [1 << index for index in (0, 1, 14, 21, 22)]
+
+    lost = _rule(_io_session(tmp_path / "a", reads=(("sampled", ""), *[("sampled", str(bit)) for bit in inputs])),
+                 "io_module.streams")
+    not_lost = _rule(_io_session(tmp_path / "b", reads=(("sampled", ""), *[("sampled", str(bit)) for bit in others])),
+                     "io_module.streams")
+
+    assert lost.status.value == "warning" and lost.observed["restated_edges"] == len(inputs)
+    assert not_lost.status.value == "pass" and not_lost.observed["restated_edges"] == 0
+
+
+def test_without_a_channel_map_the_restated_edge_check_is_skipped(tmp_path):
+    # Which bits are inputs is the map's to say: with none, a changed bit may be a TTL output's.
+    reads = (("sampled", ""), ("sampled", "4"), ("sampled", str(_TTL1)))
+
+    result = _rule(_io_session(tmp_path, reads=reads, channel_map=None), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+    assert "restated_edges" not in result.observed
+    assert "channel map" in result.observed["restated_edge_check"]
+    assert result.observed["digital_reads"] == 3
+
+
+def test_a_channel_map_that_does_not_say_which_bits_are_inputs_is_no_map(tmp_path):
+    root = _io_session(tmp_path, reads=(("sampled", ""), ("sampled", "4")), channel_map={"di": "not a mapping"})
+
+    result = _rule(root, "io_module.streams")
+
+    assert "restated_edges" not in result.observed and "restated_edge_check" in result.observed
+
+
+@pytest.mark.parametrize("damage", ("missing", "not_json", "not_an_object"))
+def test_a_stream_manifest_that_cannot_be_read_costs_the_rule_its_stops_and_not_its_result(tmp_path, damage):
+    # The stops the analog source holds are read from the manifest; the rest of the rule is not.
+    root = _io_session(tmp_path)
+    manifest = root / "streams/stream_manifest.json"
+    if damage == "missing":
+        manifest.unlink()
+    else:
+        _write(manifest, "{ this is not json" if damage == "not_json" else "[1, 2]")
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "stream_manifest.json" in result.message and "stops" in result.message
+    assert result.observed["analog_blocks"] == 100
+
+
+def _with_analog_source(root, change):
+    """The stream manifest of `root` with its io_analog source (or the whole list, when `change` gives one) changed."""
+    path = root / "streams/stream_manifest.json"
+    sources = json.loads(path.read_text(encoding="utf-8"))["enabledSources"]
+    replaced = change(sources)
+    _publish_stream_manifest(root, enabledSources=replaced)
+
+
+def _in_the_analog_source(**fields):
+    def change(sources):
+        return [{**source, **fields} if source["kind"] == "io_analog" else source for source in sources]
+    return change
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda sources: None, id="enabledSources_null"),
+    pytest.param(lambda sources: 3, id="enabledSources_a_number"),
+    pytest.param(lambda sources: "io_analog", id="enabledSources_a_string"),
+    pytest.param(lambda sources: {"io_analog": {}}, id="enabledSources_an_object"),
+    pytest.param(_in_the_analog_source(diagnostics=["not", "an", "object"]), id="diagnostics_a_list"),
+    pytest.param(_in_the_analog_source(diagnostics="stops"), id="diagnostics_a_string"),
+    pytest.param(_in_the_analog_source(diagnostics={"stops": 3}), id="stops_a_number"),
+    pytest.param(_in_the_analog_source(diagnostics={"stops": "adc_overrun"}), id="stops_a_string"),
+    pytest.param(_in_the_analog_source(diagnostics={"stops": {"boardAddress": 8}}), id="stops_an_object"),
+])
+def test_a_stream_manifest_of_the_wrong_shape_costs_the_rule_its_stops_and_not_its_result(tmp_path, change):
+    # Readable JSON that is not what the recorder writes: the rule says so, and is still a result.
+    root = _io_session(tmp_path)
+    _with_analog_source(root, change)
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "stream_manifest.json" in result.message and "stops" in result.message
+    assert result.observed["analog_blocks"] == 100
+
+
+def test_stops_that_are_not_objects_are_skipped_and_the_others_are_kept(tmp_path):
+    stops = [3, "x", None, ["boardAddress"], _io_stop(0.2)]
+    root = _io_session(tmp_path)
+    _with_analog_source(root, _in_the_analog_source(diagnostics={"blocks": 100, "stops": stops}))
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert result.observed["stops"] == 1
+
+
+def test_a_manifest_with_no_stops_or_no_diagnostics_says_nothing(tmp_path):
+    # Absent, or null, is "none recorded": it is what the recorder writes for a session without stops.
+    for name, diagnostics in (("none", None), ("empty", {}), ("null_stops", {"stops": None})):
+        root = _io_session(tmp_path / name)
+        _with_analog_source(root, _in_the_analog_source(diagnostics=diagnostics))
+
+        result = _rule(root, "io_module.streams")
+
+        assert result.status.value == "pass", (name, result.message)
+
+
+def test_a_stream_manifest_that_cannot_be_read_still_has_the_stops_of_the_device_ledger(tmp_path):
+    root = _io_session(tmp_path, end=20.2, device_stops=[(0.2, 8)])
+    _write(root / "streams/stream_manifest.json", "{ this is not json")
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert result.observed["stops"] == 1
+
+
+def test_an_observed_edge_is_not_a_restated_one(tmp_path):
+    reads = (("sampled", ""), ("observed", "2"), ("observed", "1"))
+
+    result = _rule(_io_session(tmp_path, reads=reads), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+@pytest.mark.parametrize("step", (1_000, 3_000, 2_500), ids=("half", "one_and_a_half", "two_and_a_half"))
+def test_validator_rejects_board_time_not_on_the_2000_us_grid(tmp_path, step):
+    blocks = _IO_CLEAN_BLOCKS[:50] + tuple(
+        (time + step - 2_000, boot, perf) for time, boot, perf in _IO_CLEAN_BLOCKS[50:])
+
+    result = _rule(_io_session(tmp_path, blocks=blocks), "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "2000 us grid" in result.message and "board_8/instance_0" in result.message
+
+
+@pytest.mark.parametrize("step", (0, -2_000), ids=("repeated", "backward"))
+def test_validator_rejects_board_time_that_does_not_advance(tmp_path, step):
+    blocks = _IO_CLEAN_BLOCKS[:50] + tuple(
+        (time + step - 2_000, boot, perf) for time, boot, perf in _IO_CLEAN_BLOCKS[50:])
+
+    result = _rule(_io_session(tmp_path, blocks=blocks), "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "advance" in result.message
+
+
+def test_validator_warns_on_a_gap_that_is_a_whole_number_of_blocks(tmp_path):
+    blocks = _IO_CLEAN_BLOCKS[:50] + tuple(
+        (time + 4_000, boot, perf + 0.004) for time, boot, perf in _IO_CLEAN_BLOCKS[50:])
+
+    result = _rule(_io_session(tmp_path, blocks=blocks, end=10.204), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert "2 missing block(s)" in result.message
+    assert result.observed["gap_blocks"] == 2
+
+
+def test_board_time_may_start_again_in_a_new_boot(tmp_path):
+    blocks = _IO_CLEAN_BLOCKS[:50] + tuple(
+        (time - 99_000, 8, perf) for time, _, perf in _IO_CLEAN_BLOCKS[50:])
+
+    result = _rule(_io_session(tmp_path, blocks=blocks), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_blocks_without_a_board_time_are_not_compared(tmp_path):
+    blocks = _IO_CLEAN_BLOCKS[:50] + ((-1, -1, 10.1),) + _IO_CLEAN_BLOCKS[50:]
+
+    result = _rule(_io_session(tmp_path, blocks=blocks), "io_module.streams")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_a_long_stream_is_checked_across_its_slabs(tmp_path):
+    # 200,000 blocks are read 65,536 at a time; a step on a slab edge is still found.
+    edge = 65_536
+    blocks = tuple((1_000 + 2_000 * n + (6_000 if n >= edge else 0), 7, _IO_START + 0.002 * n)
+                   for n in range(200_000))
+
+    result = _rule(_io_session(tmp_path, blocks=blocks, end=410.0), "io_module.streams")
+
+    assert result.status.value == "warning", result.message
+    assert result.observed["gap_blocks"] == 3
+    assert result.observed["analog_blocks"] == 200_000
+
+
+def test_validator_fails_an_analog_file_whose_datasets_disagree(tmp_path):
+    import h5py
+    root = _io_session(tmp_path)
+    with h5py.File(root / "streams/io_analog.h5", "a") as store:
+        group = store["board_8/instance_0"]
+        del group["board_boot_id"]
+        group.create_dataset("board_boot_id", data=[7] * 99)
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "board_boot_id" in result.message
+
+
+def test_validator_fails_an_analog_file_without_the_captured_event_time(tmp_path):
+    # Without it the moved time is the only one the file has, and the raw evidence is gone.
+    import h5py
+    root = _io_session(tmp_path)
+    with h5py.File(root / "streams/io_analog.h5", "a") as store:
+        del store["board_8/instance_0/captured_event_perf_time"]
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "captured_event_perf_time" in result.message
+
+
+def test_validator_fails_a_digital_file_without_the_columns_it_reads(tmp_path):
+    root = _io_session(tmp_path)
+    _write(root / "streams/io_digital.csv", "perf_time,state\n10.0,1\n")
+
+    result = _rule(root, "io_module.streams")
+
+    assert result.status.value == "fail", result.message
+    assert "board_timestamp_kind" in result.message and "changed" in result.message
+
+
+def test_source_contract_treats_empty_io_sources_as_errors(tmp_path):
+    root = _io_session(tmp_path, sample_counts={"io_module.digital": 0, "io_module.analog": 0})
+
+    result = _rule(root, "sources.contract")
+
+    assert result.status.value == "fail"
+    assert "io_module.analog: empty" in result.message
+    assert "io_module.digital: empty" in result.message
+
+
+def test_source_contract_passes_io_sources_that_have_samples(tmp_path):
+    result = _rule(_io_session(tmp_path), "sources.contract")
+
+    assert result.status.value == "pass", result.message
+
+
+def test_session_manifest_fails_an_io_file_that_is_not_listed(tmp_path):
+    root = _io_session(tmp_path)
+
+    result = _manifest_result(root)
+
+    assert result.status.value == "fail"
+    assert "unlisted streams/io_analog.h5 (io_analog source io_module.analog)" in result.message
+    assert "unlisted streams/io_digital.csv (io_digital_events source io_module.digital)" in result.message

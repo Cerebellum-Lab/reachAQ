@@ -937,3 +937,33 @@ def test_a_backend_without_stop_still_opens_a_2_3_1_board(monkeypatch):
     interface._refuse_backend_without_stop(0x04)  # no raise
     interface._jc = types.SimpleNamespace(StepperStop=lambda *a: 0)
     interface._refuse_backend_without_stop(0x217)  # SocketCAN: no raise
+def _backend_on_a_fake_bus(monkeypatch):
+    monkeypatch.setitem(sys.modules, "can", types.SimpleNamespace(
+        Message=lambda **kwargs: types.SimpleNamespace(**kwargs),
+    ))
+    backend = SocketCanJerryCAN(CanTransportConfiguration(kind="socketcan", fd=True))
+    backend._bus = FakeBus()
+    return backend
+
+
+def test_encode_heartbeat_unicast(monkeypatch):
+    backend = _backend_on_a_fake_bus(monkeypatch)
+
+    assert backend.Heartbeat(8) == 0
+    assert backend.Heartbeat() == 0
+
+    unicast, broadcast = backend._bus.sent
+    assert unicast.arbitration_id == (0x3F << 5) | 8
+    assert unicast.data == b"\xff\x00"  # rsvd 0xFF, then the uuid byte
+    assert broadcast.arbitration_id == (0x3F << 5) | 0x1F
+    assert broadcast.data == unicast.data
+
+
+def test_encode_pwm_set_with_uuid(monkeypatch):
+    backend = _backend_on_a_fake_bus(monkeypatch)
+
+    assert backend.PwmSet(8, 2, 2500, 0, 7) == 0
+
+    (frame,) = backend._bus.sent
+    assert frame.arbitration_id == (JerryCANCmdType.PWM_SET << 5) | 8
+    assert frame.data == struct.pack("<BHI", 2, 2500, 0) + b"\x07"
