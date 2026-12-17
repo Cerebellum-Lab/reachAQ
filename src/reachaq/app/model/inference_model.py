@@ -80,6 +80,8 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
     IS_PREDICT_ENABLED = "is_predict_enabled"
     MODEL_LOCATION = "model_location"
     OVERLAY_PARTS = "overlay_parts"
+    POSE_FILES_FAILED = "pose_files_failed"
+    """(session short_id, error): that recording's live pose files could not be written."""
     LIVE_POSE_STATS = "live_pose_stats"
     """From the pose process, per reporting window:
 
@@ -716,6 +718,11 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
             project = args[0]
             self._live_recording_closed_session_id = project.short_id
             self._live_recording_closed_event.set()
+
+        elif msg is InferenceMonitorDataMsg.LIVE_POSE_FILES_FAILED:
+            # Before that recording's LIVE_RECORDING_CLOSED, which its finalization waits for.
+            project, error = args
+            self._on_property_changed(self.POSE_FILES_FAILED, (project.short_id, error), None)
 
         elif msg is InferenceMonitorDataMsg.INTERSESSION_SEGMENTATION_FINISHED:
             self._cb_on_intersession_segmentation_finished(*args, **kwargs)

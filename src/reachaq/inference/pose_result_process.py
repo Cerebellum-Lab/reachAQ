@@ -218,6 +218,8 @@ class InferenceMonitorDataProc(multiprocessing.Process):
         self._is_running = True
         self._feed_intersession_project: Optional[ProjectInfo] = None
         self._feed_intersession_error: Optional[str] = None
+        # Why each session's live pose files could not be written, by short_id.
+        self._live_pose_files_errors: Dict[str, str] = {}
         self._tot_live_workers = 4  # nbr live workers to use
         self._live_input_q = mp_ctx.Queue(maxsize=32)  # for live 3d processing
         self._live_new_workers: List[LivePoseResultProcessWorker] = []
@@ -315,6 +317,11 @@ class InferenceMonitorDataProc(multiprocessing.Process):
             feed_error = self._feed_intersession_error
             if feed_error is not None:
                 raise RuntimeError(f"feed analysis failed with {feed_error}")
+            files_error = self._live_pose_files_errors.get(project_info.short_id)
+            if files_error is not None:
+                # The frame index files name frames whose poses were never written,
+                # and the replay skips those: the merge would misplace every pose after.
+                raise RuntimeError(f"live pose files are incomplete: {files_error}")
             logger.notice(
                 "Processing intersession offline post-process on %s", project_info
             )
@@ -510,22 +517,92 @@ class InferenceMonitorDataProc(multiprocessing.Process):
             if closer is not None:
                 pose_latency_closers.append(closer)
 
+        def live_pose_files_failed(err):
+            # This recording's live files stop here. Live pose, and the files of
+            # the next recording, carry on.
+            nonlocal cams_frame_idx_fhs, pose_paths, cur_h5_live_batch, cur_cams_indices
+            error = f"{type(err).__name__}: {err}"
+            logger.error("Could not write the live pose files of %s; none of its later poses"
+                         " are saved: %s", cur_local_prj, error, exc_info=err)
+            self._live_pose_files_errors[cur_local_prj.short_id] = error
+            for fh in cams_frame_idx_fhs or ():
+                try:
+                    if fh is not None:
+                        fh.close()
+                except Exception as close_err:
+                    logger.warning("closing %s failed: %s", fh.name, close_err)
+            cams_frame_idx_fhs = [None] * n_cams
+            pose_paths = [None] * n_cams
+            cur_h5_live_batch = [[] for _ in range_cams]
+            cur_cams_indices = [[] for _ in range_cams]
+            self._send_msg(InferenceMonitorDataMsg.LIVE_POSE_FILES_FAILED, cur_local_prj, error)
+
+        def open_live_pose_files(columns):
+            nonlocal cams_frame_idx_fhs
+            cams_frame_idx_fhs = []
+            recording_cams = set(_get_project_camera_names(cur_local_prj))
+            for cam in cams:
+                if cam not in recording_cams:
+                    cams_frame_idx_fhs.append(None)
+                    pose_paths.append(None)
+                    continue
+                _, _, p_indices = cur_local_prj.get_video_path(cam, allow_overwrite=True)
+                cams_frame_idx_fhs.append(Path(p_indices).open("w"))
+                pose_path = Path(
+                    cur_local_prj.get_intersession_pose_path(cam, suffix="_live"))
+                # ensure live data files are not reused from eventual previous trial,
+                # although that would be an issue of project/session reuse then.
+                write_h5_batch(pose_path, [], [], columns=columns, mode="w")
+                pose_paths.append(pose_path)
+
+        def write_live_poses(columns):
+            for fh, cam_fr_indices in zip(cams_frame_idx_fhs, frames_indices):
+                cam_fr_indices = list(filter(lambda i: i >= 0, cam_fr_indices))
+                if fh is not None and len(cam_fr_indices) > 0:
+                    fh.write("\n".join(map(str, chain(cam_fr_indices, [""]))))
+                    fh.flush()
+
+            for cdx, cam_fr_indices, cam_pose_path, cam_h5_live, cam_indices in zip(
+                range_cams, frames_indices, pose_paths, cur_h5_live_batch, cur_cams_indices
+            ):
+                if cam_pose_path is None:
+                    continue  # posed, not recorded
+                # reminder: pose_data has 1 frame cam1, 1 frame cam2, 1 frame cam1, etc..
+                cur = pose_data[cdx::n_cams]
+                cur = {
+                    fx: f.flatten()
+                    for fx, f in zip(cam_fr_indices, cur)
+                    if fx >= 0
+                }
+                cur = [cur[ix] for ix in sorted(cur)]  # should not be needed
+                if len(cur) == 0:
+                    continue
+                cam_h5_live.append(cur)
+                cam_indices.extend(filter(lambda ix: ix >= 0, cam_fr_indices))
+                if len(cam_h5_live) * frames_per_batch >= self._recording_live_batch:
+                    write_duration = write_h5_batch(cam_pose_path, cam_h5_live, cam_indices,
+                                                    columns=columns)
+                    writes_h5_live_durations.append(write_duration)
+
         def close_live_recording(columns):
             # Normally on the end-of-recording marker. Also when the loop ends
             # mid-recording - live inference stopped, so no marker will come -
             # or the poses since the last batch write, up to 5 s, are lost.
             nonlocal recording_in_progress, cams_frame_idx_fhs
             recording_in_progress = False
-            _close_fhs(cams_frame_idx_fhs)
-            cams_frame_idx_fhs = None
             close_pose_latency_in_background()
-            for cam_pose_path, cam_indices, cam_h5_live in zip(pose_paths, cur_cams_indices, cur_h5_live_batch):
-                if cam_pose_path is None or len(cam_h5_live) == 0:
-                    continue
-                write_duration = write_h5_batch(cam_pose_path, cam_h5_live, cam_indices,
-                                                columns=columns)
-                writes_h5_live_durations.append(write_duration)
-            #
+            try:
+                _close_fhs(cams_frame_idx_fhs)
+                for cam_pose_path, cam_indices, cam_h5_live in zip(pose_paths, cur_cams_indices, cur_h5_live_batch):
+                    if cam_pose_path is None or len(cam_h5_live) == 0:
+                        continue
+                    write_duration = write_h5_batch(cam_pose_path, cam_h5_live, cam_indices,
+                                                    columns=columns)
+                    writes_h5_live_durations.append(write_duration)
+            except Exception as err:
+                live_pose_files_failed(err)
+            cams_frame_idx_fhs = None
+            # Also after a failure: the finalization waits for these.
             logger.debug("setting stop_recorded event")
             self._stop_recorded.set()  # this is for the feeder thread to know when it can open the data files
             self._send_msg(
@@ -793,7 +870,9 @@ class InferenceMonitorDataProc(multiprocessing.Process):
                         )
                     except Exception:
                         logger.exception("pose latency stream could not start")
-                cams_frame_idx_fhs = []
+                self._live_pose_files_errors.pop(cur_local_prj.short_id, None)
+                # Opened below, once this first pose is with the live workers.
+                cams_frame_idx_fhs = None
                 pose_paths = []
                 cur_h5_live_batch = [[] for _ in range_cams]  # safer
                 cur_cams_indices = [[] for _ in range_cams]  # safer
@@ -801,21 +880,6 @@ class InferenceMonitorDataProc(multiprocessing.Process):
                 ib_pose_data_dict = []
                 if __debug__:
                     ib_pose_data_dict = [{} for _ in range_cams]
-                recording_cams = set(_get_project_camera_names(cur_local_prj))
-                for cam in cams:
-                    if cam not in recording_cams:
-                        cams_frame_idx_fhs.append(None)
-                        pose_paths.append(None)
-                        continue
-                    _, _, p_indices = cur_local_prj.get_video_path(cam, allow_overwrite=True)
-                    cams_frame_idx_fhs.append(Path(p_indices).open("w"))
-                    pose_path = Path(
-                        cur_local_prj.get_intersession_pose_path(cam, suffix="_live"))
-                    # ensure live data files are not reused from eventual previous trial,
-                    # although that would be an issue of project/session reuse then.
-                    write_h5_batch(pose_path, [], [],
-                                   columns=pose_algo.pose_result_columns, mode="w")
-                    pose_paths.append(pose_path)
 
             elif recording_in_progress and frames_indices is not None:
                 # thx to camera capture which send a full EOF_RECORDING batch frames indices,
@@ -846,50 +910,16 @@ class InferenceMonitorDataProc(multiprocessing.Process):
 
                 if mode == InferenceMode.Live:
 
-                    if recording_in_progress:
-                        tot_written_to_live += 1
-                        for fh, cam_fr_indices in zip(cams_frame_idx_fhs, frames_indices):
-                            cam_fr_indices = list(filter(lambda i: i >= 0, cam_fr_indices))
-                            if fh is not None and len(cam_fr_indices) > 0:
-                                fh.write("\n".join(map(str, chain(cam_fr_indices, [""]))))
-                                fh.flush()
-
-                        for cdx, cam_fr_indices, cam_pose_path, cam_h5_live, cam_indices in zip(
-                            range_cams, frames_indices, pose_paths, cur_h5_live_batch, cur_cams_indices
-                        ):
-                            if cam_pose_path is None:
-                                continue  # posed, not recorded
-                            # reminder: pose_data has 1 frame cam1, 1 frame cam2, 1 frame cam1, etc..
-                            cur = pose_data[cdx::n_cams]
-                            cur = {
-                                fx: f.flatten()
-                                for fx, f in zip(cam_fr_indices, cur)
-                                if fx >= 0
-                            }
-                            cur = [cur[ix] for ix in sorted(cur)]  # should not be needed
-                            if len(cur) == 0:
-                                continue
-                            cam_h5_live.append(cur)
-                            cam_indices.extend(filter(lambda ix: ix >= 0, cam_fr_indices))
-                            if len(cam_h5_live) * frames_per_batch >= self._recording_live_batch:
-                                write_duration = write_h5_batch(cam_pose_path, cam_h5_live, cam_indices,
-                                                                columns=pose_algo.pose_result_columns)
-                                writes_h5_live_durations.append(write_duration)
-
+                    # The live workers first: a slow or failing disk must not hold a pose back.
                     if skip_update:
-                        continue
-
-                    if skip_next_pose_data > 0 and cnt_data_received % 2 == 0:
+                        pass
+                    elif skip_next_pose_data > 0 and cnt_data_received % 2 == 0:
                         skip_next_pose_data -= 1
-                        continue
-
-                    if (frames_indices < FrameIndexCategory.ONLINE_NO_RECORDING).any():
+                    elif (frames_indices < FrameIndexCategory.ONLINE_NO_RECORDING).any():
                         # this is normal for stop recording
                         if not (frames_indices < FrameIndexCategory.ONLINE_NO_RECORDING).all():
                             logger.verbose("Skipping incomplete frame index pose_data: %s",frames_indices.tolist())
-                        continue
-
-                    if len(live_pose_workers) > 0:
+                    elif len(live_pose_workers) > 0:
                         try:
                             source_frame_ids, source_frame_perf_times = live_source_frames(
                                 frames_indices, frames_perf)
@@ -903,10 +933,24 @@ class InferenceMonitorDataProc(multiprocessing.Process):
                             pass
                         else:
                             if pose_latency is not None and pose_latency_item is not None:
-                                pose_latency.append("forwards", (
-                                    pose_latency_item[0], live_pose_sequence, live_put_perf))
+                                try:
+                                    pose_latency.append("forwards", (
+                                        pose_latency_item[0], live_pose_sequence, live_put_perf))
+                                except Exception:
+                                    # As for "batches" above: keep the poses below being written.
+                                    logger.exception("pose latency row rejected; the pose stream stops here")
+                                    close_pose_latency_in_background()
                         live_pose_sequence += 1
                         # always increase, even on queue full, so that consumers can infer there was drop, in case of.
+
+                    if recording_in_progress:
+                        tot_written_to_live += 1
+                        try:
+                            if cams_frame_idx_fhs is None:
+                                open_live_pose_files(pose_algo.pose_result_columns)
+                            write_live_poses(pose_algo.pose_result_columns)
+                        except Exception as err:
+                            live_pose_files_failed(err)
 
                 elif mode == InferenceMode.Offline:
 

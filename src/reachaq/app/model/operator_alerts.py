@@ -161,6 +161,10 @@ ERROR_RULES: Mapping[str, _ErrorRule] = {
     "Automatic recording stop timeout": _ErrorRule(AlertSeverity.CRITICAL, _DATA_AT_RISK, True),
     # The "Recording stopped early" alert that follows carries the dialog.
     "Storage critical — recording will stop": _ErrorRule(AlertSeverity.CRITICAL, STORAGE_REMEDY),
+    # The "Session data incomplete" alert at the end of the recording carries the dialog.
+    "Live pose files failed": _ErrorRule(
+        AlertSeverity.CRITICAL,
+        "Check the data drive is connected, writable and has free space before the next recording."),
     # Data are still being written, but something needs attention.
     "Abort cleanup waiting for writer": _ErrorRule(
         AlertSeverity.ERROR, "Wait for the writer to finish before closing the app."),

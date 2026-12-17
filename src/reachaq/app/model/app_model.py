@@ -13311,6 +13311,16 @@ class AppModel(ObservableObject):
                 sensor_to_result_mean_ms=e2e_mean_ms,
                 sensor_to_result_max_ms=e2e_max_ms)
             return
+        if name == InferenceModel.POSE_FILES_FAILED:
+            session_id, error = value
+            message = (
+                f"Live poses of {session_id} could not be written and stop part-way: {error}. "
+                "Live pose and the recording continue."
+            )
+            if session_id == self._recording_session.session_id:
+                self._session_data_recorder.set_source_result("pose", failure=message)
+            self.on_error("Live pose files failed", message)
+            return
         if name == InferenceModel.STATUS:
             new_is_live = value == InferenceStatus.live
             if new_is_live:

@@ -17,6 +17,7 @@ class InferenceMonitorDataMsg(str, Enum):
     SET_POSE_ALGO = "set_pose_algo"
     POSE_RESULT_READY = "pose_result_ready"
     LIVE_RECORDING_CLOSED = "live_recording_closed"
+    LIVE_POSE_FILES_FAILED = "live_pose_files_failed"
     INTERSESSION_SEGMENTATION_FINISHED = "intersession_segmentation_finished"
     SET_FEED_INTERSESSION_RESULT = "set_feed_intersession_result"
 
