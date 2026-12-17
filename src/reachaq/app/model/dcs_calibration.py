@@ -9,6 +9,11 @@ location for ``duration`` seconds (the timeout ends it early when too few offset
 averages them, refuses noisy data, and saves the averaged configuration beside the active 3D
 calibration, which is then reloaded so the DCS applies at once.
 
+First it commands the spoon arm to its delivery angle and opens the cap (set_delivery_arms): the
+Triangle rides the spoon, and the servos are detached after the connect home, so a hand can push
+them. On christielab10 (2026-12-17) a pushed spoon arm moved the saved Z offset by about 4 mm,
+with every check below passing.
+
 Where live 3D has per-camera projections (a format-3 calibration), the markers are measured in
 the camera frames by the classical marker locator (inference.marker_triangulation), not by
 the pose model: on christielab10 the live pose model put both markers in empty background
@@ -87,6 +92,13 @@ DCS_MARKERS = ("Diamond", "Triangle")
 #: Frame sets examined per second when the markers are measured in the camera frames. The
 #: cameras hand the model a frame for display at a reduced rate; this only bounds the polling.
 DCS_MARKER_POLL_HZ = 30.0
+#: How long each arm move may take to be acknowledged (s), and the pause after the last one, for
+#: the spoon to stop swinging (s). The christielab10 redo of 2026-12-17 used these.
+DCS_ARM_ACK_TIMEOUT = 10.0
+DCS_ARM_SETTLE = 1.5
+#: DcsFailure.reason when the spoon arm and the cap could not be set.
+ARMS_NOT_SET = "ArmsNotSet"
+
 #: Where the samples come from (DcsSamples.source).
 SOURCE_MARKERS = "markers"
 SOURCE_POSE = "pose"
@@ -125,8 +137,11 @@ class DcsSamples:
     #: Whether the pellet was presented by a Send (pellet machine monitoring) when the capture
     #: started and when it stopped; None when not recorded (samples made outside DcsCapture).
     presented: Optional[bool] = None
+    #: The angles the arms were set to before measuring (degrees), as the result reports them.
+    arms: Optional[Dict[str, float]] = None
     #: (reason, message) when the capture itself could not measure: a live camera disabled or
-    #: handing over no frames (CameraUnavailable), or the measuring failed (CaptureFailed).
+    #: handing over no frames (CameraUnavailable), the measuring failed (CaptureFailed), or the
+    #: arms were not set, so nothing was measured (set_delivery_arms' reasons).
     failure: Optional[Tuple[str, str]] = None
 
 
@@ -191,6 +206,67 @@ def pellet_presented(app_model) -> bool:
     return machine is not None and machine.state == PelletState.monitoring
 
 
+_NOT_PRESENTED = ("the pellet was not presented by a Send for the whole capture. Run Send (pellet "
+                  "send) first and keep the stage there, so the coordinate system is measured where "
+                  "deliveries put the stage.")
+
+
+def _require_stage(hardware) -> None:
+    """DcsFailure when the stage is stopped, or the board is not connected and ready."""
+    if hardware.pellet_stop_outstanding:
+        reason = (hardware.pellet_estop or {}).get("reason", "a stop")
+        raise DcsFailure(f"the pellet stage is stopped ({reason}), so the spoon arm and the cap cannot be "
+                         "set. Home it, Send, then retry", ARMS_NOT_SET)
+    if not hardware.pellet_ready:
+        raise DcsFailure("the pellet board is not connected and ready, so the spoon arm and the cap cannot "
+                         "be set", ARMS_NOT_SET)
+
+
+def set_delivery_arms(app_model, cancelled: threading.Event) -> Dict[str, float]:
+    """Command the spoon arm to its delivery angle, then open the cap, waiting for each
+    acknowledgement and a short settle. The angles are the loaded move configuration's
+    (HardwareModel.delivery_arm_targets). Returns them, in degrees.
+
+    Raises DcsFailure, sending no further move, when the pellet is not presented, the stage is
+    stopped or not ready, an angle cannot be determined, or a move is refused or not
+    acknowledged. When `cancelled` is set (the run ended meanwhile) it returns early."""
+    hardware = app_model.hardware
+    _require_stage(hardware)
+    if not pellet_presented(app_model):
+        raise DcsFailure(_NOT_PRESENTED, "NotPresented")
+    try:
+        load, cover = hardware.delivery_arm_targets()
+    except ValueError as err:
+        raise DcsFailure(f"the spoon arm and the cap cannot be set: {err}", ARMS_NOT_SET) from err
+    angles = {"loadArm": _arm_angle(load), "coverArm": _arm_angle(cover)}
+    logger.notice("coordinate-system capture: setting the spoon arm to %s deg and the cap to %s deg",
+                  angles["loadArm"], angles["coverArm"])
+    pellet = app_model.behavior.system_machine.pellet
+    for name, target, move in (("spoon arm", load, hardware.move_load_arm), ("cap", cover, hardware.move_cover_arm)):
+        if cancelled.is_set():
+            return angles
+        if name == "cap":
+            pellet.cap_moved_externally(None)
+        token = move(target)
+        if token is None:
+            _require_stage(hardware)
+            raise DcsFailure(f"the {name} move to {_arm_angle(target):g} deg was refused; see the app log", ARMS_NOT_SET)
+        try:
+            hardware.wait_pending_command_acked(token, timeout=DCS_ARM_ACK_TIMEOUT)
+        except RuntimeError as err:
+            _require_stage(hardware)
+            raise DcsFailure(f"the {name} move to {_arm_angle(target):g} deg failed: {err}", ARMS_NOT_SET) from err
+        if name == "cap":
+            pellet.cap_moved_externally(False)
+    cancelled.wait(DCS_ARM_SETTLE)
+    _require_stage(hardware)
+    return angles
+
+
+def _arm_angle(target) -> float:
+    return float(target[0] if isinstance(target, tuple) else target)
+
+
 @dataclass(frozen=True)
 class MarkerSource:
     """What the marker measurement needs: each live camera's frame source (`name`,
@@ -238,7 +314,9 @@ class DcsCapture:
     timeout fires (`on_done` from the timer thread). The markers are measured in the camera
     frames when dcs_marker_source has a source (and `use_markers`), else from live pose.
 
-    start() sets the app to CALIBRATION_DCS and holds pellet delivery off; stop() gives
+    start() sets the app to CALIBRATION_DCS, holds pellet delivery off and returns; a thread then
+    sets the arms (set_delivery_arms) and only then starts the measuring, the duration and the
+    timeout. If the arms cannot be set it ends the capture with that failure. stop() gives
     delivery back and returns the samples; restore_status() gives the app its status back,
     which the caller does after evaluating and saving, as the GUI always did."""
 
@@ -250,6 +328,9 @@ class DcsCapture:
         self._markers: Optional[MarkerSource] = None
         self._poller: Optional[threading.Thread] = None
         self._stop_polling = threading.Event()
+        self._arms_thread: Optional[threading.Thread] = None
+        self._start_lock = threading.Lock()  # the measuring starts, or stop() came first
+        self._reading_pose = False
         self._duration = duration
         self._timeout = timeout
         self._on_done = on_done
@@ -265,11 +346,40 @@ class DcsCapture:
     def start(self) -> None:
         app_model = self._app_model
         logger.notice("Starting diamond-triangle calibration .. duration=%.1f second(s)", self._duration)
-        self.samples.presented = pellet_presented(app_model)
         self._prev_status, app_model.status = app_model.status, AppModelStatus.CALIBRATION_DCS
         algo = app_model.behavior.algorithm
         self._prev_delivery = algo.pellet_delivery_enabled
         algo.pellet_delivery_enabled = False
+        self._arms_thread = threading.Thread(target=self._set_arms_then_measure, name="DcsArms", daemon=True)
+        self._arms_thread.start()
+
+    def _set_arms_then_measure(self) -> None:
+        """Whatever happens, the capture starts or ends: a failure is recorded and on_done runs."""
+        failure = None
+        try:
+            self.samples.arms = set_delivery_arms(self._app_model, self._stop_polling)
+        except DcsFailure as err:
+            failure = (err.reason, str(err))
+        except Exception as err:  # noqa: BLE001 - reported as the capture's failure
+            logger.exception("coordinate-system capture: setting the arms failed")
+            failure = (ARMS_NOT_SET, f"setting the spoon arm and the cap failed: {err!r}")
+        with self._start_lock:
+            if self._stop_polling.is_set():
+                return
+            if failure is None:
+                try:
+                    self._measure()
+                except Exception as err:  # noqa: BLE001 - as above
+                    logger.exception("coordinate-system capture: the measuring did not start")
+                    failure = ("CaptureFailed", f"the measuring did not start: {err!r}")
+        if failure is not None:
+            self._recording = False
+            self.samples.failure = failure
+            self._finish()
+
+    def _measure(self) -> None:
+        app_model = self._app_model
+        self.samples.presented = pellet_presented(app_model)
         self._recording = True
         self._start_perf_c = time.perf_counter()
         self._markers = dcs_marker_source(app_model) if self._use_markers else None
@@ -277,13 +387,13 @@ class DcsCapture:
             self.samples.source = SOURCE_MARKERS
             logger.info("coordinate-system capture: markers measured in the frames of %s",
                         ", ".join(camera.name for camera in self._markers.cameras))
-            self._stop_polling.clear()
             if self._markers.problem is not None:
                 self.samples.failure = ("CameraUnavailable", self._markers.problem)
             self._poller = threading.Thread(target=self._poll_markers, name="DcsMarkers", daemon=True)
             self._poller.start()
         else:
             app_model.inference.pose_response_ready += self._record
+            self._reading_pose = True
         self._timer = make_daemon_timer(self._timeout, self._finish)
         self._timer.start()
 
@@ -398,10 +508,11 @@ class DcsCapture:
 
     def stop(self) -> DcsSamples:
         logger.notice("finished diamond-triangle calibration")
+        with self._start_lock:
+            self._stop_polling.set()
         if self.samples.presented:
             self.samples.presented = pellet_presented(self._app_model)
         self._recording = False
-        self._stop_polling.set()
         if self._timer is not None:
             self._timer.cancel()
         app_model = self._app_model
@@ -409,7 +520,8 @@ class DcsCapture:
             if self._poller is not threading.current_thread():
                 self._poller.join(5)
             self._poller = None
-        else:
+        elif self._reading_pose:
+            self._reading_pose = False
             app_model.inference.pose_response_ready -= self._record
         app_model.behavior.algorithm.pellet_delivery_enabled = self._prev_delivery
         return self.samples
@@ -673,10 +785,7 @@ def evaluate_dcs(app_model, samples: DcsSamples, *, post_event: Optional[PostEve
              f"in {samples.frames} pose frames). Send the pellet so the triangle is visible in both cameras, "
              "then retry calibration.")
     if samples.presented is False:
-        fail("NotPresented",
-             "Coordinate-system calibration failed: the pellet was not presented by a Send for the "
-             "whole capture. Run Send (pellet send) first and keep the stage there, so the "
-             "coordinate system is measured where deliveries put the stage.")
+        fail("NotPresented", f"Coordinate-system calibration failed: {_NOT_PRESENTED}")
     stats = dcs_statistics(samples, live_dcs_cameras(app_model) if cameras is None else cameras)
     logger.info("coordinate-system capture: %s", stats)
     # Unrounded: the report's figures are rounded for reading.
@@ -777,12 +886,13 @@ def save_dcs(app_model, measurement: DcsMeasurement, save_path: Path) -> DcsSave
 def run_dcs(app_model, *, duration: float = DEFAULT_DCS_DURATION, timeout: float = DEFAULT_DCS_TIMEOUT,
             save_path: Optional[Path] = None, overwrite: bool = False, dry_run: bool = False,
             post_event: Optional[PostEvent] = None) -> Dict[str, Any]:
-    """The whole DCS run, blocking, for the local API: refuse, capture, evaluate, save.
+    """The whole DCS run, blocking, for the local API: refuse, set the arms, capture,
+    evaluate, save.
 
     `save_path` defaults to the configured DCS file. An existing file is replaced only with
     `overwrite` (the GUI asks). Returns what was saved; raises DcsFailure with the reason.
 
-    With `dry_run` it captures and evaluates only: nothing is written, nothing reloads, no
+    With `dry_run` it sets the arms, captures and evaluates only: nothing is written, nothing reloads, no
     calibrationDcs event is posted, and the result is the measurement and its numbers."""
     refusal = dcs_run_refusal(app_model)
     if refusal is not None:
@@ -796,8 +906,9 @@ def run_dcs(app_model, *, duration: float = DEFAULT_DCS_DURATION, timeout: float
     capture = DcsCapture(app_model, duration=duration, timeout=timeout, on_done=done.set)
     capture.start()
     try:
-        # The capture ends itself (duration, or the timeout); the margin covers a stalled timer.
-        done.wait(timeout + duration + 5)
+        # The capture ends itself (the arms, the duration, or the timeout); the margin covers a
+        # stalled timer.
+        done.wait(2 * DCS_ARM_ACK_TIMEOUT + DCS_ARM_SETTLE + timeout + duration + 5)
         samples = capture.stop()
         measurement = evaluate_dcs(app_model, samples, post_event=post_event)
         saved = None if dry_run else save_dcs(app_model, measurement, path)
@@ -811,6 +922,7 @@ def run_dcs(app_model, *, duration: float = DEFAULT_DCS_DURATION, timeout: float
             "measuredOffset": list(measurement.measured_offset),
             "rawDiamondCoord": list(measurement.raw_diamond_coord),
             "stageScale": list(measurement.stage_scale),
+            "arms": samples.arms,
             "samples": {"offsets": len(samples.offsets), "diamondLocations": len(samples.diamond_locs3d)},
             "stats": measurement.stats,
             "dcsState": app_model.dcs_state.value,
@@ -828,6 +940,7 @@ def run_dcs(app_model, *, duration: float = DEFAULT_DCS_DURATION, timeout: float
         "measuredOffset": list(cfg.measured_offset),
         "rawDiamondCoord": list(cfg.raw_diamond_coord),
         "stageScale": list(cfg.stage_scale),
+        "arms": samples.arms,
         "samples": {"offsets": len(samples.offsets), "diamondLocations": len(samples.diamond_locs3d)},
         "stats": measurement.stats,
         "dcsState": app_model.dcs_state.value,

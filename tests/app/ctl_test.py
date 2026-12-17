@@ -108,10 +108,10 @@ def test_stage_set_sends_its_values(service, capsys, lock_path):
 
 def test_a_long_job_waits_for_its_final_result(service, capsys, lock_path):
     service.fake("calib.dcs", {"path": "/cfg/diamond.yaml"}, long_running=True)
-    code, (out,) = _ctl(capsys, "calib", "dcs", "--overwrite", "--duration", "4",
+    code, (out,) = _ctl(capsys, "calib", "dcs", "--confirm-motion", "--overwrite", "--duration", "4",
                         "--port", str(service.port), "--rig-lock", lock_path)
     assert code == ctl.EXIT_OK and out["data"] == {"path": "/cfg/diamond.yaml"}
-    assert service.calls == [("calib.dcs", {"duration": 4.0, "overwrite": True, "dryRun": False, "confirm": []})]
+    assert service.calls == [("calib.dcs", {"duration": 4.0, "overwrite": True, "dryRun": False, "confirm": ["motion"]})]
 
 
 def test_a_long_job_that_does_not_finish_times_out(service, capsys, lock_path, monkeypatch):
@@ -123,7 +123,7 @@ def test_a_long_job_that_does_not_finish_times_out(service, capsys, lock_path, m
 
     monkeypatch.setitem(remote_commands.COMMANDS, "calib.dcs", RemoteCommand("calib.dcs", slow, frozenset(), True))
     try:
-        code, (out,) = _ctl(capsys, "calib", "dcs", "--timeout", "0.3",
+        code, (out,) = _ctl(capsys, "calib", "dcs", "--confirm-motion", "--timeout", "0.3",
                             "--port", str(service.port), "--rig-lock", lock_path)
     finally:
         release.set()
@@ -255,7 +255,7 @@ def test_a_long_job_is_waited_for_past_the_default_timeout(service, capsys, lock
         return {"done": True}
 
     monkeypatch.setitem(remote_commands.COMMANDS, "calib.dcs", RemoteCommand("calib.dcs", slow, frozenset(), True))
-    code, (out,) = _ctl(capsys, "calib", "dcs", "--port", str(service.port), "--rig-lock", lock_path)
+    code, (out,) = _ctl(capsys, "calib", "dcs", "--confirm-motion", "--port", str(service.port), "--rig-lock", lock_path)
     assert code == ctl.EXIT_OK and out["data"] == {"done": True}
 
 
@@ -267,7 +267,7 @@ def test_a_long_job_whose_app_goes_away_exits_3(service, capsys, lock_path, monk
 
     monkeypatch.setitem(remote_commands.COMMANDS, "calib.dcs",
                         RemoteCommand("calib.dcs", stop_the_app, frozenset(), True))
-    code, (out,) = _ctl(capsys, "calib", "dcs", "--port", str(service.port), "--rig-lock", lock_path)
+    code, (out,) = _ctl(capsys, "calib", "dcs", "--confirm-motion", "--port", str(service.port), "--rig-lock", lock_path)
     assert code == ctl.EXIT_NO_INSTANCE and "closed the connection" in out["error"]
 
 

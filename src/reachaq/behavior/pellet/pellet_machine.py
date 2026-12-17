@@ -178,6 +178,13 @@ class PelletMachine(StateMachine):
         """False == released, True == covered, None == unknown"""
         return self._covered_state
 
+    @BehaviorAlgorithm.relay_func(wait=False)
+    def cap_moved_externally(self, covered: Optional[bool]) -> None:
+        """The cap was moved by a servo command that is not this machine's (Calibrate Coordinate
+        System opens it). `covered` is as covered_state, None while it is unknown. Without this a
+        later cover would find the pellet already covered and send nothing."""
+        self._covered_state = covered
+
     # transitions
 
     def _before_move_home(self, *, force: bool=False):

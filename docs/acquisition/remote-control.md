@@ -97,7 +97,7 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
   flock -n /tmp/reachaq-rig-exclusive.lock sh -c '
     reachaq-ctl capture start --confirm-motion --lock-held &&
     reachaq-ctl pellet send --confirm-motion --lock-held &&
-    reachaq-ctl calib dcs --overwrite --lock-held'
+    reachaq-ctl calib dcs --overwrite --confirm-motion --lock-held'
   ```
 
 - **The flags say the caller confirmed.** They do not replace a person at the rig checking
@@ -116,7 +116,7 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
 | `live3d on` / `live3d off` | - | As Preferences. |
 | `calib list` | - | The calibration library's entries. |
 | `calib activate ID` | - | Sets a library entry active (recorded as by `reachaq-ctl:<user>`). |
-| `calib dcs [--duration S] [--output PATH] [--overwrite] [--dry-run]` | - | Calibrate Coordinate System, then save and apply it. See below. `--dry-run` captures and checks only: it saves and posts nothing and prints the numbers. |
+| `calib dcs [--duration S] [--output PATH] [--overwrite] [--dry-run]` | motion | Sets the spoon arm and the cap, runs Calibrate Coordinate System, then saves and applies it. See below. `--dry-run` sets the arms, captures and checks only: it saves and posts nothing and prints the numbers. |
 | `calib make3d [--cameras a,b,c] [--move-list handwritten\|scout] [--rescout] [--accept-scout-advice] [--activate never\|if-pass\|always]` | motion | Make 3D calibration. See below. |
 | `stage stop` | none | ESTOP every axis now. |
 | `stage home` | motion | Hardware Control ▸ Home. After a STOP it releases the latch. |
@@ -130,14 +130,15 @@ and a long job (capture, refresh, `calib dcs`, `calib make3d`) waits until it en
 
 `calib dcs` does what Tools → Calibrate Coordinate System does:
 
-1. Captures the diamond-to-triangle offset for `--duration` seconds (3 by default, at most
+1. Sets the spoon arm and the cap (see "The arms" below).
+2. Captures the diamond-to-triangle offset for `--duration` seconds (3 by default, at most
    60). The 30 s timeout ends it early when too few offsets come. With a format-3 calibration
    the markers are measured in the camera frames, not by the pose model (see "How DCS finds
    the markers" below); older calibrations use live pose.
-2. Checks the capture (see "The DCS checks" below). A refusal names the check that failed,
+3. Checks the capture (see "The DCS checks" below). A refusal names the check that failed,
    and the JSON's `data.stats` gives the capture's numbers. A result has them too.
-3. Saves the configuration beside the active 3D calibration.
-4. Reloads that calibration, so the DCS applies at once.
+4. Saves the configuration beside the active 3D calibration.
+5. Reloads that calibration, so the DCS applies at once.
 
 It needs:
 
@@ -148,12 +149,40 @@ It needs:
 - a valid DCS configuration loaded (a stale one is fine; this is how one is redone);
 - the pellet presented, so the triangle is visible: run `pellet send` first.
 
-The GUI asks before replacing the DCS file and lets the operator pick another path. Here,
+The GUI first says that the arms will move and asks to go on; here `--confirm-motion` does that.
+It also asks before replacing the DCS file and lets the operator pick another path. Here,
 `--overwrite` replaces it and `--output` saves elsewhere. Without either, an existing file
 is a refusal.
 
-DCS itself moves nothing. The code is `src/reachaq/app/model/dcs_calibration.py`, which the
-GUI calls too.
+DCS moves the two arm servos and no stage axis. The code is
+`src/reachaq/app/model/dcs_calibration.py`, which the GUI calls too.
+
+#### The arms
+
+The Triangle rides the spoon, so the offset is only right with the spoon arm where a delivery
+has it. The servos are detached after the connect home, and a hand can push them: on
+christielab10 (2026-12-17) a pushed spoon arm saved a Z offset of -5.64 mm instead of -1.71 mm,
+and every check below passed. So each run, a dry run too, first:
+
+1. moves the spoon arm to the last `load_arm` step of `load_pellet`;
+2. opens the cap to the last `barrier_arm` step of `release_pellet`;
+3. waits for each acknowledgement (10 s at most), then 1.5 s for the spoon to settle.
+
+The angles come from the `move_config.yaml` loaded when the board connected (104 and 105 degrees
+on christielab10), and the result gives them in `arms`. Automatic delivery is off meanwhile.
+The cap stays open afterwards, until a Cover or a Load moves it or automatic delivery covers it.
+
+The run is refused and nothing is saved, with the reason `ArmsNotSet`, when:
+
+- the stage is stopped, also by a STOP pressed while the arms move or settle;
+- the board is not connected and ready;
+- `move_config.yaml` gives no usable angle, for example because the sequence ends with a
+  `predefined` step for that arm, or there is no file;
+- a move is refused or not acknowledged.
+
+When the pellet is not presented by a Send the run is refused before the arms move. An
+acknowledgement is the board's word, as for every servo move: the servos report no measured
+angle, so an arm that is blocked is not detected.
 
 #### How DCS finds the markers
 

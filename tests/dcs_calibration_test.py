@@ -56,6 +56,20 @@ def _good_samples(raw=Offset3DTuple(3.0, -19.0, 0.5)) -> DcsSamples:
     )
 
 
+@pytest.fixture(autouse=True)
+def arms_set(monkeypatch):
+    """The servo step before a capture is dcs_arms_test's; here the arms are set at once."""
+    arms = {"loadArm": 104.0, "coverArm": 105.0}
+    monkeypatch.setattr(dcs_calibration, "set_delivery_arms", lambda *_args: dict(arms))
+    return arms
+
+
+def _start(capture):
+    """Start, and wait until it measures (the arms are set on the capture's own thread)."""
+    capture.start()
+    capture._arms_thread.join(5)
+
+
 @pytest.fixture
 def running(app_model, monkeypatch):
     """Acquisition running, the only status DCS starts from (without starting any hardware)."""
@@ -68,7 +82,7 @@ def test_the_capture_holds_delivery_and_status_and_gives_them_back(app_model, ru
     before = app_model.status
     done = []
     capture = DcsCapture(app_model, duration=0.0, timeout=60, on_done=lambda: done.append(1))
-    capture.start()
+    _start(capture)
     try:
         assert app_model.status is AppModelStatus.CALIBRATION_DCS
         assert algo.pellet_delivery_enabled is False
@@ -86,7 +100,7 @@ def test_the_capture_holds_delivery_and_status_and_gives_them_back(app_model, ru
 def test_the_capture_ends_once_whether_by_timeout_or_duration(app_model, running):
     done = []
     capture = DcsCapture(app_model, duration=60, timeout=60, on_done=lambda: done.append(1))
-    capture.start()
+    _start(capture)
     try:
         capture._finish()  # the timeout (the test fixtures disable the real timer)
         capture._finish()
@@ -249,7 +263,7 @@ def test_a_refusal_carries_the_numbers(app_model):
 def test_the_capture_counts_every_pose_frame(app_model, monkeypatch):
     monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
     capture = DcsCapture(app_model, duration=60, timeout=60)
-    capture.start()
+    _start(capture)
     try:
         capture._record(_pose())
         capture._record(SimpleNamespace(get_parts_3d_offset=lambda a, b: None, locations_3d={}, raw_loc_3d={}))
@@ -395,7 +409,7 @@ def test_the_capture_records_each_cameras_marker_points(app_model, monkeypatch):
         locations=[{"Diamond": PoseLocation(3, 10.0, 20.0), "Triangle": PoseLocation(4, 30.0, 40.0)},
                    {"Diamond": PoseLocation(3, -1, -1)}],
     )
-    capture.start()
+    _start(capture)
     try:
         capture._record(response)
     finally:
@@ -491,7 +505,7 @@ def test_the_capture_records_whether_the_pellet_was_presented(app_model, monkeyp
     for state, presented in ((PelletState.monitoring, True), (PelletState.home, False)):
         monkeypatch.setattr(machine, "_state", state)
         capture = DcsCapture(app_model, duration=60, timeout=60)
-        capture.start()
+        _start(capture)
         samples = capture.stop()
         capture.restore_status()
         assert samples.presented is presented
@@ -529,7 +543,7 @@ def _capture_markers(app_model, monkeypatch, source, *, duration=0.3):
     monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: source)
     done = threading.Event()
     capture = DcsCapture(app_model, duration=duration, timeout=60, on_done=done.set)
-    capture.start()
+    _start(capture)
     try:
         assert done.wait(10), "the marker capture never finished"
     finally:
@@ -625,7 +639,7 @@ def test_a_camera_without_a_frame_measures_nothing(app_model, monkeypatch):
     monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
     monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: _marker_source(frames))
     capture = DcsCapture(app_model, duration=60, timeout=60)
-    capture.start()
+    _start(capture)
     try:
         time.sleep(0.2)
     finally:
@@ -638,7 +652,7 @@ def test_without_per_camera_live_3d_the_capture_reads_live_pose(app_model, monke
     monkeypatch.setattr(app_model, "_status", AppModelStatus.RUNNING)
     monkeypatch.setattr(dcs_calibration, "dcs_marker_source", lambda _app_model: None)
     capture = DcsCapture(app_model, duration=60, timeout=60)
-    capture.start()
+    _start(capture)
     try:
         capture._record(_pose())
     finally:

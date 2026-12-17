@@ -6,7 +6,7 @@ item, under the same guards (ESTOP, travel limits, needs-home, presentation bloc
 Ready session, the app's status). What the GUI decides in a dialog the caller gives in
 ``data``.
 
-Commands that move the stage name ``"motion"`` in ``data["confirm"]``, and commands that can
+Commands that move the stage or its arms name ``"motion"`` in ``data["confirm"]``, and commands that can
 fire the laser or a stimulus name ``"laser"``; without them they are refused here, so a
 client cannot skip the confirmation the CLI asks for. ``stage.stop`` (ESTOP) never needs one.
 
@@ -276,8 +276,9 @@ def _calib_activate(app_model, data):
     return {"activeId": None if index is None else index.id, "dcsState": app_model.dcs_state.value}
 
 
-@_command("calib.dcs", long_running=True,
-          help="Calibrate Coordinate System (data: duration, path, overwrite); the pellet must be presented")
+@_command("calib.dcs", confirm=(MOTION,), long_running=True,
+          help="Calibrate Coordinate System (data: duration, path, overwrite, dryRun); the pellet must be "
+               "presented, and the spoon arm and the cap move first")
 def _calib_dcs(app_model, data):
     from reachaq.app.model.dcs_calibration import DEFAULT_DCS_DURATION, DcsFailure, run_dcs
 

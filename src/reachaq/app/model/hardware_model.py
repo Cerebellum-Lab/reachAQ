@@ -31,7 +31,7 @@ from reachaq.device.device_interface import (BOARD_STIM_LINE_OUTPUTS, CAPABILITY
                                              PelletBootChain, stepper_travel_refusal)
 from reachaq.device.can_device import (DISCONNECT_STOP_REASON, default_cover_pellet, default_load_pellet,
                                        default_move_retract, default_release_pellet, default_send_pellet,
-                                       sequence_stepper_targets, sequence_wait_s)
+                                       sequence_stepper_targets, sequence_wait_s, _to_tuple)
 from reachaq.device.compound_movement_file import CompoundMovements
 from reachaq.device.motor_configuration_file import MotorConfigurationFile
 from reachaq.device.motor_steps import MotorSteps
@@ -62,6 +62,34 @@ def _pellet_sequences(movements=None) -> Dict[str, MotorSteps]:
             if not steps.is_empty:
                 sequences[name] = steps
     return sequences
+
+
+#: The predefined steps that move each arm to an angle of the motor configuration, not of the step.
+_PREDEFINED_ARM_STEPS = {"load_arm": ("retrieve", "scoop"), "barrier_arm": ("cover", "release")}
+
+
+def _last_arm_target(sequence: MotorSteps, arm: str):
+    """Where `sequence` leaves `arm` ("load_arm" or "barrier_arm"): its last step's angle in
+    degrees, or (angle, speed in %). ValueError when it has none, or it is not a usable one."""
+    target = None
+    for step in sequence.steps or ():
+        if arm in step:
+            target = step[arm]
+        elif step.get("predefined") in _PREDEFINED_ARM_STEPS[arm]:
+            target = None
+    where = f"{sequence.name} in move_config.yaml"
+    if target is None:
+        raise ValueError(f"{where} does not end with a {arm} angle")
+    try:
+        parsed = _to_tuple(target)
+        angle, speed = parsed if isinstance(parsed, tuple) else (parsed, 100.0)
+        usable = 0 <= angle <= 180 and 0 < speed <= 100
+    except (TypeError, ValueError):
+        usable = False
+    if not usable:
+        raise ValueError(f"{where} has an unusable {arm} step: {target!r}")
+    return parsed
+
 
 _nans_offset3dTuple = Offset3DTuple.get_nan()
 
@@ -1247,6 +1275,21 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         if self._refuse_sequence_outside_travel("cover_pellet"):
             return None
         return self._send_with_token(self._device_conn, SystemCommandKind.COVER_PELLET)
+
+    def delivery_arm_targets(self) -> Tuple:
+        """Where a delivery has the spoon arm and the open cap, for move_load_arm and
+        move_cover_arm: the last load_arm step of load_pellet and the last barrier_arm step of
+        release_pellet, in the move configuration loaded at connect. ValueError when it has none."""
+        return (_last_arm_target(self._pellet_sequences["load_pellet"], "load_arm"),
+                _last_arm_target(self._pellet_sequences["release_pellet"], "barrier_arm"))
+
+    def move_load_arm(self, target) -> Optional[UUID]:
+        """Move the spoon arm: an angle in degrees, or (angle, speed in %)."""
+        return self._send_with_token(self._device_conn, SystemCommandKind.MOVE_LOAD_SERVO, target)
+
+    def move_cover_arm(self, target) -> Optional[UUID]:
+        """Move the cap: an angle in degrees, or (angle, speed in %)."""
+        return self._send_with_token(self._device_conn, SystemCommandKind.MOVE_COVER_SERVO, target)
 
     def attach_servo(self, servo: Motor) -> Optional[UUID]:
         return self._send_with_token(self._device_conn, SystemCommandKind.SERVO_ATTACH, servo)

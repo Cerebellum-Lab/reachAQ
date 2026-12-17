@@ -73,7 +73,7 @@ with an unhomed axis is refused whole. Travel caps are x 35, y 35, z 30 mm.
    shape (`docs/acquisition/remote-control.md`, "How DCS finds the markers", which also gives
    the rollout order: drift actions off, live 3D on, a Send, then the DCS). It is done as a step
    of its own: switch live 3D on, Send, and run Tools → Calibrate Coordinate System or
-   `reachaq-ctl calib dcs`. (A "z homing fault" reported on 2026-12-02 was a misreading: the
+   `reachaq-ctl calib dcs --confirm-motion`. (A "z homing fault" reported on 2026-12-02 was a misreading: the
    Triangle it was measured by rides the spoon and moves with the servo angle, so it is no
    gauge of stage z. Four Load Z-limit trips between 2026-12-02 and 12-03 remain unexplained;
    none in 43 Loads since.) A redo on v4.3.0 (2026-12-03) refused with `MissingData`, because
