@@ -28,6 +28,10 @@ if [ ! -f "$REACHAQ_CONFIG" ]; then
 fi
 ```
 
+reachAQ saves the configuration by writing a temporary file beside it and then
+replacing it, so a failed save leaves the previous file. Each start keeps a copy
+of the file it loaded as `system_configuration.yaml.bak`.
+
 ## Configuration checklist
 
 | Section | Required decision |
@@ -786,6 +790,8 @@ record until reachAQ exits.
 | Hardware Status warns `NI-DAQ wiring is unverified` | The named channels have not been confirmed against the cables; run the wiring test from **Tools → DAQ Monitor** ([NI-DAQ guide](ni-daq-pxi.md#check-the-wiring)) |
 | TensorFlow or PyTorch reports no GPU | [NVIDIA guide troubleshooting](nvidia-inference.md#troubleshooting) or `--no-live-inference` |
 | Output permission error | Configured data directory ownership and write permission |
+| Start shows *Failed load configuration* and runs unconfigured | `system_configuration.yaml` does not load. `system_configuration.yaml.bak` beside it is the last file that did: compare the two, then copy the backup over the file with the app closed |
+| Log: `camera N late to the end-of-recording hand-off` | That live-inference camera reached Stop more than 5 s after the others; the recording still ended for live inference. Check that camera's recorder backlog warnings and the data disk |
 
 ## Current workstation reference
 
