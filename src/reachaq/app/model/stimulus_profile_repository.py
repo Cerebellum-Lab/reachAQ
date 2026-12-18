@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Mapping, Tuple
 
@@ -189,13 +191,47 @@ class StimulusProfileRepository:
                     library = StimulusProfileLibrary.from_record(json.load(stream))
             except Exception as error:
                 self._error = f"{type(error).__name__}: {error}"
+                self._keep_unreadable_copy()
                 return self._library
             self._library = library
             self._error = ""
             return library
 
+    def _keep_unreadable_copy(self):
+        """Copy a file that did not load beside it, once per distinct content.
+
+        The file itself stays where it is, so the version that wrote it can
+        still read it after a roll-forward.
+        """
+
+        try:
+            content = self.path.read_bytes()
+            for existing in self.path.parent.glob(
+                f"{self.path.stem}.unreadable-*{self.path.suffix}"
+            ):
+                if existing.read_bytes() == content:
+                    return
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = self.path.with_name(
+                f"{self.path.stem}.unreadable-{stamp}{self.path.suffix}"
+            )
+            shutil.copy2(self.path, backup)
+        except OSError:
+            # Saving is refused while the load error stands, so the
+            # original is safe even without the copy.
+            pass
+
     def save(self, library: StimulusProfileLibrary, *, expected_revision: int):
         with self._lock:
+            if self._error:
+                # The in-memory library is the safe default, not the file:
+                # saving it would replace every stored profile (B5-01).
+                raise RuntimeError(
+                    f"Stimulus profile library {self.path} could not be read "
+                    f"({self._error}). Profile edits are refused until the "
+                    "file is fixed or moved aside and the configuration is "
+                    "loaded again."
+                )
             if self._library.revision != int(expected_revision):
                 raise RuntimeError(
                     "Stimulus-profile library changed: expected revision "

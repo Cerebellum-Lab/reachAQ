@@ -434,6 +434,18 @@ def test_stimulus_profiles_are_saved_and_reloaded(app_model):
     assert tone.profile_id not in app_model._tone_profiles
 
 
+def test_an_unreadable_profile_library_is_shown_and_never_overwritten(app_model):
+    assert app_model.load_configuration() is True
+    path = app_model._stimulus_profile_repository.path
+    path.write_text('{"schema_version": 99, "revision": 12}', encoding="utf-8")
+    assert app_model.load_configuration() is True
+
+    assert app_model.trial_protocol_state["stimulus_profile_error"]
+    with pytest.raises(RuntimeError, match="could not be read"):
+        app_model.save_tone_profile("trial-cue", 7000, 125)
+    assert path.read_text(encoding="utf-8") == '{"schema_version": 99, "revision": 12}'
+
+
 def _save_cue_and_trigger_profiles(config_dir, name):
     repository = StimulusProfileRepository(config_dir / "stimulus_profiles.json")
     library = repository.load()

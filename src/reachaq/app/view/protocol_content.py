@@ -586,6 +586,12 @@ class ProtocolContent(ContentWidget):
                     f"{len(errors)} protocol file(s) could not be loaded; other "
                     "valid protocols remain available."
                 )
+            profile_error = state.get("stimulus_profile_error")
+            if profile_error:
+                self._edit_status.setText(
+                    "Stimulus profiles could not be loaded and cannot be "
+                    f"edited until the file is fixed: {profile_error}"
+                )
         finally:
             self._updating = False
 

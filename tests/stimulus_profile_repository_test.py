@@ -147,3 +147,54 @@ def test_a_profile_summarises_its_train():
     profile = LaserPulseProfile("burst", 1, 1.0, 1.0, pulse_count=500, frequency_hz=100.0)
 
     assert profile.summary() == "1 V · 500 × 1 ms at 100 Hz · 4.99 s"
+
+
+@pytest.mark.parametrize("content", [
+    json.dumps({"schema_version": PROFILE_SCHEMA_VERSION + 1, "revision": 12}),
+    json.dumps({
+        "schema_version": PROFILE_SCHEMA_VERSION,
+        "revision": 12,
+        "tone_profiles": [{"profile_id": "x", "revision": 1,
+                           "frequency_hz": 1, "duration_ms": 1, "new": 1}],
+    }),
+    "{broken",
+])
+def test_an_unreadable_library_is_kept_and_edits_are_refused(tmp_path, content):
+    # B5-01: an unreadable file was overwritten with the defaults by the
+    # next edit, because save() never looked at the load error.
+    path = tmp_path / "stimulus_profiles.json"
+    path.write_text(content, encoding="utf-8")
+    repository = StimulusProfileRepository(path)
+    library = repository.load()
+    assert repository.error
+
+    with pytest.raises(RuntimeError, match="could not be read"):
+        repository.save(
+            StimulusProfileLibrary(
+                revision=library.revision,
+                tone_profiles=(ToneProfile("cue", 1, 4000, 50),),
+            ),
+            expected_revision=library.revision,
+        )
+
+    assert path.read_text(encoding="utf-8") == content
+    backups = list(tmp_path.glob("stimulus_profiles.unreadable-*.json"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == content
+
+    # Loading again does not pile up copies of the same file.
+    StimulusProfileRepository(path).load()
+    assert len(list(tmp_path.glob("stimulus_profiles.unreadable-*.json"))) == 1
+
+
+def test_a_library_fixed_on_disk_can_be_edited_after_reload(tmp_path):
+    path = tmp_path / "stimulus_profiles.json"
+    path.write_text("{broken", encoding="utf-8")
+    repository = StimulusProfileRepository(path)
+    repository.load()
+    path.unlink()
+
+    library = repository.load()
+    assert repository.error == ""
+    saved = repository.save(library, expected_revision=library.revision)
+    assert saved.revision == library.revision + 1

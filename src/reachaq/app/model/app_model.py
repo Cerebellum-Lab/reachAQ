@@ -7005,6 +7005,8 @@ class AppModel(ObservableObject):
                 for document in self.ordered_protocols
             ),
             "repository_errors": dict(self._trial_protocol_repository.errors),
+            # Set while stimulus_profiles.json is unreadable; edits are refused.
+            "stimulus_profile_error": self._stimulus_profile_repository.error,
             "tone_profiles": tuple(
                 {
                     "profile_id": profile.profile_id,
