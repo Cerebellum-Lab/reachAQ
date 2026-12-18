@@ -608,3 +608,23 @@ def test_an_unposed_stim_camera_is_not_the_acquired_count(telemetry):
     assert telemetry.inferenced_percent == pytest.approx(100.0)
     # Its drops are still holes in its recording.
     assert telemetry.dropped_frames == 4
+
+
+def test_one_unreadable_posed_frames_file_loses_only_that_cameras_count(tmp_path):
+    # A bad line in one camera's file used to drop every camera's counts (B5-16).
+    from reachaq.app.model.session_telemetry import exact_session_capture
+
+    left = tmp_path / "left_processed_frames.txt"
+    right = tmp_path / "right_processed_frames.txt"
+    left.write_text("0\n1\n2\n", encoding="utf-8")
+    right.write_text("0\n1\ngarbage\n", encoding="utf-8")
+
+    exact = exact_session_capture(
+        _alignment(4, {"left": 4, "right": 4}),
+        {"left": left, "right": right},
+    )
+
+    assert exact["cameras"]["left"]["framesPosed"] == 3
+    assert exact["cameras"]["right"] == {
+        "framesDropped": 0, "framesPosed": None, "posedPercent": None,
+    }

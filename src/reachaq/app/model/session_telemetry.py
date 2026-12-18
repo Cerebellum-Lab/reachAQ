@@ -1,4 +1,5 @@
 import functools
+import logging
 import math
 import threading
 import time
@@ -6,6 +7,8 @@ import typing
 from pathlib import Path
 
 from reachaq.core.observable_object import ObservableObject
+
+logger = logging.getLogger(__name__)
 
 
 def _telemetry_locked(method):
@@ -466,8 +469,14 @@ def exact_session_capture(alignment: dict,
         present = camera.get("presentFrames")
         delivered = frames_recorded if present is None else int(present)
         path = posed_frame_paths.get(name)
-        posed = (None if path is None or not path.is_file()
-                 else _count_posed_frames(path, frames_recorded))
+        posed = None
+        if path is not None and path.is_file():
+            # One damaged file costs only its own camera's count (B5-16).
+            try:
+                posed = _count_posed_frames(path, frames_recorded)
+            except (OSError, ValueError) as error:
+                logger.warning("%s: posed frames file %s is unreadable: %s",
+                               name, path, error)
         cameras[name] = {
             "framesDropped": (None if present is None
                               else frames_recorded - delivered),
