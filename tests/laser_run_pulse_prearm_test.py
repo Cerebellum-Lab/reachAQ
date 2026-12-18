@@ -678,3 +678,58 @@ def test_an_arm_that_returns_no_operation_takes_its_amplitude_back(rig, monkeypa
             pulse_train, manual_context=manual_context, start_wait_seconds=2.0)
 
     assert rig.laser.last_command_volts == before
+
+
+# --- audit B7-06: Stop laser cancels the running pulse ----------------------------------
+
+
+def test_stop_laser_shows_only_while_an_operation_runs(rig, qapp):
+    stop = rig.panel._stop_laser_button
+    assert stop.isHidden()
+    rig.daq.block_wait = rig.daq.hold_waits = True
+    _press(rig.button)
+    _wait_for_the_arm(rig, qapp)
+    _release(rig.button)
+
+    assert not stop.isHidden()
+
+    stop.click()
+    _wait_for_the_operation(rig, qapp)
+    assert stop.isHidden()
+
+
+def test_stop_laser_cancels_a_fired_pulse_and_keeps_the_laser_connected(rig, qapp):
+    rig.daq.block_wait = rig.daq.hold_waits = True
+    _press(rig.button)
+    operation = _wait_for_the_arm(rig, qapp)
+    _release(rig.button)
+    assert operation.state is LaserOperationState.TRIGGERED
+
+    QTest.mouseClick(rig.panel._stop_laser_button, Qt.MouseButton.LeftButton)
+    _wait_for_the_operation(rig, qapp)
+
+    assert operation.state is LaserOperationState.CANCELLED
+    assert rig.daq.writes_to(SHUTTER_LINE)[-1] is False
+    assert [write.data for write in rig.daq.writes
+            if write.channels == (AO_LINE,) and write.task != AO][-1] == 0.0
+    assert rig.laser.is_connected
+    requested, cancelled = _manual_events(rig.told)
+    assert (requested.event, cancelled.event) == ("requested", "cancelled")
+
+
+def test_stop_laser_with_no_pulse_of_its_own_closes_the_laser_as_stop_does(rig, qapp, monkeypatch):
+    # An external-mode Run Pulse, a stim test or a ramp: nothing the panel holds can cancel
+    # it alone, so the laser is put out as STOP puts it out.
+    called = threading.Event()
+    monkeypatch.setattr(type(rig.app_model), "stop_laser_for_operator_stop",
+                        lambda _self: called.set())
+    release = threading.Event()
+    rig.panel._start_operation("Running a stim test", lambda: release.wait(5.0))
+    try:
+        QTest.mouseClick(rig.panel._stop_laser_button, Qt.MouseButton.LeftButton)
+
+        assert called.wait(5.0)
+        assert "Refresh Hardware reopens it" in _footer(rig).text()
+    finally:
+        release.set()
+        _wait_for_the_operation(rig, qapp)
