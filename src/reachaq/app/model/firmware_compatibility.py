@@ -103,8 +103,24 @@ class FirmwareCompatibilityPolicy:
         emulation: bool = False,
     ) -> FirmwareCompatibility:
         reported_version = str(version or "").strip()
-        match = re.search(r"(?<!\d)(\d+\.\d+\.\d+)(?!\d)", reported_version)
+        # Boards send three integers (MCUboot), which the host formats as
+        # "Pellet: X.Y.Z"; the emulator says "Pellet Emulator vX.Y.Z". Only a
+        # plain release after an optional name matches: a build suffix
+        # (-dirty, -rc1, -3-gabc) is not the listed release (B5-06).
+        match = re.fullmatch(
+            r"(?:[A-Za-z][A-Za-z ]*:?\s*)?[vV]?(\d+\.\d+\.\d+)",
+            reported_version,
+        )
         version = match.group(1) if match else reported_version
+        if reported_version and match is None:
+            return FirmwareCompatibility(
+                version=version,
+                supported=False,
+                reason=(
+                    f"Firmware version {reported_version!r} is not a release "
+                    "version (X.Y.Z)"
+                ),
+            )
         entry = self._entries.get(version)
         if entry is None:
             return FirmwareCompatibility(

@@ -447,3 +447,35 @@ def test_the_policy_and_the_device_layer_name_the_same_io_module_addresses():
     from reachaq.device import io_module_protocol
 
     assert firmware_compatibility.IO_MODULE_ADDRESSES == io_module_protocol.IO_MODULE_ADDRESSES
+
+
+@pytest.mark.parametrize("reported", [
+    "2.4.0-dirty", "2.4.0-rc1", "v2.4.0-3-gabc123", "Pellet: 2.3.1 (debug build)",
+    "2.4.0.1",
+])
+def test_a_build_suffix_is_not_the_listed_release(reported):
+    # B5-06: the first X.Y.Z was taken from any string, so dirty, rc and dev
+    # builds passed as the qualified release. Boards send three integers
+    # (MCUboot), which the host formats as "Pellet: X.Y.Z".
+    result = FirmwareCompatibilityPolicy.load().evaluate(
+        reported, wire_schema_version=1, capabilities=0x257,
+    )
+    assert not result.supported
+    assert result.version == reported
+    assert "not a release version" in result.reason
+
+
+@pytest.mark.parametrize("reported", ["2.4.0", "Pellet: 2.4.0", "v2.4.0", "pellet 2.4.0"])
+def test_the_forms_boards_and_the_host_report_still_match(reported):
+    result = FirmwareCompatibilityPolicy.load().evaluate(
+        reported, wire_schema_version=1, capabilities=0x257,
+    )
+    assert result.supported
+    assert result.version == "2.4.0"
+
+
+def test_the_emulator_version_still_matches():
+    result = FirmwareCompatibilityPolicy.load().evaluate(
+        "emulator v0.1.0", emulation=True)
+    assert result.version == "0.1.0"
+    assert result.commands_allowed
