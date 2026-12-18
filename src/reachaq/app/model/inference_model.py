@@ -36,6 +36,9 @@ from reachaq.behavior import SegmentationConfiguration, DetectionConfiguration, 
 
 logger = get_verbose_logger(__name__)
 
+#: How long setting the project waits for the pose result process to take it.
+PROJECT_ACK_TIMEOUT_S = 10.0
+
 # even better is to use __debug__ and use "python -O ..."
 # see https://docs.python.org/3/using/cmdline.html#cmdoption-O
 _local_do_debug = False
@@ -98,6 +101,8 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
     _live_result_seen = False  # since the last report
     _live_reports_without_result = 0
     _live_results_failure_told = False
+    #: The sequence of the last live pose passed on; see POSE_RESULT_READY.
+    _last_live_sequence = -1
 
     def __init__(self,
         pose_algorithm: PoseAlgorithm,
@@ -214,10 +219,17 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
         else:
             # inference data monitor proc could have been killed/died unexpectedly,
             # it can be started again with start.
-            if cur_proc.is_alive():
-                logger.debug("waiting ack, proc=%s", cur_proc)
-                self._data_monitor_cmd_ack_event.wait()
-                logger.debug("ack obtained")
+            # Waited in slices, so a process that dies meanwhile does not hold the caller for good.
+            deadline = time.perf_counter() + PROJECT_ACK_TIMEOUT_S
+            logger.debug("waiting ack, proc=%s", cur_proc)
+            while cur_proc.is_alive():
+                if self._data_monitor_cmd_ack_event.wait(0.1):
+                    logger.debug("ack obtained")
+                    break
+                if time.perf_counter() > deadline:
+                    logger.warning("no acknowledgement of the project from the pose result process in %s s",
+                                   PROJECT_ACK_TIMEOUT_S)
+                    break
 
     @property
     def pose_parts(self) -> List[str]:
@@ -412,6 +424,8 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
         self._live_result_seen = False
         self._live_reports_without_result = 0
         self._live_results_failure_told = False
+        # The result process numbers its live poses from 0.
+        self._last_live_sequence = -1
         self._live_queue = live_queue
         proc = self._pose_process = PoseProcess(
             live_queue,
@@ -707,6 +721,14 @@ class InferenceModel(InferenceProtocol, ProjectDependentProtocol):
         args, kwargs = ctx
         if msg is InferenceMonitorDataMsg.POSE_RESULT_READY:
             response = args[0]
+            sequence = int(response.sequence)
+            if sequence <= self._last_live_sequence:
+                # Several workers share one queue: a pose held up in one comes after newer
+                # ones. Passed on, it would undo them for a frame (a "pellet seen" blip).
+                logger.debug("live pose %s dropped: pose %s was already passed on",
+                             sequence, self._last_live_sequence)
+                return
+            self._last_live_sequence = sequence
             self._live_result_seen = True
             self._live_results_failure_told = False
             for pair_key, pair_handler in self._pair_offsets_2_handler.items():

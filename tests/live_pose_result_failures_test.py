@@ -420,9 +420,11 @@ def test_poses_without_results_are_reported_once_until_results_return():
     app = _app()
     app._session_telemetry = mock.Mock()
     model = _inference(app)
-    result = (Msg.POSE_RESULT_READY, ((mock.Mock(),), {}))
 
-    model._handle_monitor_data_proc_msg(*result)
+    def result(sequence):
+        return Msg.POSE_RESULT_READY, ((mock.Mock(sequence=sequence),), {})
+
+    model._handle_monitor_data_proc_msg(*result(0))
     _performance(model)
     _performance(model)
     assert app.errors == [], "one window without a result is a worker being replaced"
@@ -434,7 +436,7 @@ def test_poses_without_results_are_reported_once_until_results_return():
     model._handle_monitor_data_proc_msg(Msg.LIVE_POSE_RESULTS_FAILED, (("KeyError",), {}))
     assert len(app.errors) == 1
 
-    model._handle_monitor_data_proc_msg(*result)
+    model._handle_monitor_data_proc_msg(*result(1))
     model._handle_monitor_data_proc_msg(Msg.LIVE_POSE_RESULTS_FAILED, (("KeyError: 'camera_pos'",), {}))
     assert len(app.errors) == 2
     text = operator_text(app.errors[1][1])
