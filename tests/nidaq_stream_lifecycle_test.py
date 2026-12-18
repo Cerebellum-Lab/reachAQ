@@ -1286,11 +1286,11 @@ def _hold_the_next_workers_ready(monitor):
     run = monitor._run
     gated = []
 
-    def run_with_its_ready_held(process, message_queue, *args):
+    def run_with_its_ready_held(process, message_queue, *args, **kwargs):
         if not gated:
             gated.append(process)
             message_queue = _ReadyHeldBack(message_queue, held, release, dropped)
-        return run(process, message_queue, *args)
+        return run(process, message_queue, *args, **kwargs)
 
     monitor._run = run_with_its_ready_held
     return held, release, dropped
@@ -1832,3 +1832,110 @@ def test_releasing_a_hold_keeps_saying_why_a_bad_ni_line_blocks_the_stream(
         assert _nidaq_state(app_model).state is SubsystemState.BLOCKED
     finally:
         _close_stream(app_model, monitor)
+
+
+
+def test_the_startup_timeout_counts_from_the_launch_not_the_preflight(nidaq_app):
+    # B3-06: the timeout included discovery and the preflight, so a slow but
+    # passing preflight stopped a good worker at once.
+    monitor = nidaq_app.nidaq_signal_monitor
+    monitor._startup_timeout_seconds = 2.0
+
+    def slow_preflight(_configuration, _timing_plan):
+        time.sleep(2.5)
+        return SimpleNamespace(is_valid=True)
+
+    monitor._exact_preflight = slow_preflight
+    assert nidaq_app.load_configuration() is True
+
+    monitor = _settle(nidaq_app, timeout=20.0)
+
+    assert monitor.is_running, monitor.error_message
+    assert monitor.error_message == ""
+
+
+class _StubbornProcess:
+    """A worker that survives terminate()."""
+
+    def __init__(self, pid=4545):
+        self.pid = pid
+        self.exitcode = None
+        self.alive = True
+        self.calls = []
+
+    def is_alive(self):
+        return self.alive
+
+    def terminate(self):
+        self.calls.append("terminate")
+
+    def kill(self):
+        self.calls.append("kill")
+        self.alive = False
+        self.exitcode = -9
+
+    def join(self, timeout=None):
+        pass
+
+
+def _monitor_holding(process, thread=None, *, stopping=False):
+    monitor = nidaq_signal_monitor_model.NidaqSignalMonitorModel()
+    monitor._process = process
+    monitor._thread = thread
+    monitor._process_stop_event = threading.Event()
+    if stopping:
+        monitor._process_stop_event.set()
+    monitor._is_running = True
+    return monitor
+
+
+def test_stop_kills_a_worker_that_survives_terminate():
+    # B3-13: no SIGKILL fallback; the worker could share the ring with its successor.
+    process = _StubbornProcess()
+    monitor = _monitor_holding(process)
+
+    monitor.stop()
+
+    assert process.calls[-1] == "kill"
+    assert not process.is_alive()
+    assert monitor._process is None and not monitor.is_running
+
+
+@pytest.mark.parametrize("thread", [None, threading.Thread(target=lambda: None)],
+                         ids=["no-thread-yet", "thread-not-started"])
+def test_stop_inside_a_starts_notification_does_not_join_a_thread_that_is_not_running(thread):
+    # B3-11: start() announced "starting" before it made its thread, so a subscriber
+    # that called stop() then joined None, or a thread not yet started.
+    process = _StubbornProcess()
+    monitor = _monitor_holding(process, thread)
+
+    monitor.stop()
+
+    assert monitor._process is None
+
+
+def test_a_start_while_the_worker_is_stopping_says_it_did_not_start(caplog):
+    # B3-11: start() during stop() returned True and started nothing.
+    monitor = _monitor_holding(_StubbornProcess(), stopping=True)
+    monitor._hardware_enabled = True
+
+    with caplog.at_level("WARNING"):
+        assert monitor.start() is False
+    assert "still stopping" in caplog.text
+
+
+@pytest.mark.parametrize("queued, expected", [(0, 1), (11, 12), (12, 12), (16, 16)])
+def test_a_worker_log_line_never_waits_and_leaves_room_for_errors(queued, expected):
+    # B3-12: each log line could hold the read loop 0.5 s on a full queue, and log lines
+    # could take the places the worker's error and stop messages need.
+    messages = queue.Queue(maxsize=nidaq_signal_monitor_model._WORKER_QUEUE_SIZE)
+    for _ in range(queued):
+        messages.put(("log", None))
+    handler = nidaq_signal_monitor_model._NidaqWorkerLogHandler(messages)
+    record = logging.LogRecord("x", logging.INFO, __file__, 1, "a line", None, None)
+
+    started = time.perf_counter()
+    handler.emit(record)
+
+    assert time.perf_counter() - started < 0.1
+    assert messages.qsize() == expected
