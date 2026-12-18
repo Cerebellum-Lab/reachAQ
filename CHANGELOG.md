@@ -59,6 +59,12 @@ All notable changes to reachAQ are recorded here. The format follows
   reach search no longer starts at frame -20, which read the session's last frames. On 31
   recorded sessions this added reaches in 2 sessions and changed 1 consumed pellet. Earlier
   sessions can be re-segmented to get the corrected frames. (Audit B9-01.)
+- **Session validation no longer fails a session with a retried trial.** `trials.lifecycle`
+  counted one pellet presented per acknowledged attempt, while the recorded trial summary counts
+  each trial once and leaves out attempts that ended in a hardware error. A session with a
+  pellet-missing retry, or a hardware error after a pellet was presented, failed FAST and FULL
+  validation although it was recorded correctly. The rule now counts as the summary does, and a
+  summary that disagrees still fails. Re-validating such a session clears it. (Audit B10-01.)
 - **One camera late to a Stop no longer ends live inference's view of later recordings.** A
   live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
   left the hand-off broken for the rest of the System Mode run: no later recording told live

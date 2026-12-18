@@ -1790,9 +1790,15 @@ def _trial_rule(context):
             "pending_analysis_attempts": sum(
                 item.get("outcome") == "pending_analysis" for item in records
             ),
-            "pellets_presented": sum(
-                item.get("send_ack_perf_time") is not None for item in records
-            ),
+            # PelletTrialLedger.count(PRESENTED): logical trials with an
+            # acknowledged attempt that did not end in a hardware error, so a
+            # retried trial counts once.
+            "pellets_presented": len({
+                item.get("trial_id") for item in records
+                if item.get("trial_id") is not None
+                and item.get("send_ack_perf_time") is not None
+                and item.get("outcome") != "hardware_error"
+            }),
             "reaches": sum(int(item.get("reach_count", 0)) for item in records),
             "successful_reaches": sum(
                 int(item.get("success_count", 0)) for item in records

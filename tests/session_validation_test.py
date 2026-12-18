@@ -371,7 +371,8 @@ def _write_attempts(root, attempts, **summary_changes):
             item["outcome"] in {"incomplete", "aborted"} for item in attempts
         ),
         "pending_analysis_attempts": 0,
-        "pellets_presented": len(attempts),
+        # The ledger counts a logical trial once, whatever its attempts.
+        "pellets_presented": len({item["trial_id"] for item in attempts}),
         "reaches": 0,
         "successful_reaches": 0,
         "pellets_consumed": 0,
@@ -396,6 +397,72 @@ def test_unscored_attempts_warn_with_their_labels_and_reasons(tmp_path):
         "incomplete attempts 1.1, 1.3: intertrial analysis ended without a result; "
         "aborted attempt 1.4: recording aborted by operator"
     )
+
+
+def _write_ledger(root, build):
+    # trials.jsonl and trial_summary.json as the recorder writes them: the
+    # ledger's records one per line and its summary unchanged.
+    from reachaq.behavior.pellet_trial import PelletTrialLedger
+
+    ledger = PelletTrialLedger("session001")
+    build(ledger)
+    _write(root / "streams/trials.jsonl", "".join(
+        json.dumps(record) + "\n" for record in ledger.to_records()))
+    summary = ledger.summary()
+    _write(root / "streams/trial_summary.json", json.dumps(summary))
+    return summary
+
+
+def _retried_after_missing_pellet(ledger):
+    from reachaq.behavior.pellet_trial import TrialOutcome
+
+    ledger.begin_send(1.0, 1.0)
+    ledger.acknowledge_presentation(1.1, 1.1)
+    ledger.finalize(TrialOutcome.PELLET_MISSING, 6.0, 6.0, retry=True)
+    ledger.begin_send(7.0, 7.0)
+    ledger.acknowledge_presentation(7.1, 7.1)
+    ledger.finalize(TrialOutcome.SUCCESS, 12.0, 12.0)
+
+
+def _hardware_error_after_ack(ledger):
+    from reachaq.behavior.pellet_trial import HardwareErrorKind, TrialOutcome
+
+    ledger.begin_send(1.0, 1.0)
+    ledger.acknowledge_presentation(1.1, 1.1)
+    ledger.finalize_hardware_error(
+        list(HardwareErrorKind)[0], 3.0, 3.0, error="stage fault")
+    ledger.begin_send(4.0, 4.0)
+    ledger.acknowledge_presentation(4.1, 4.1)
+    ledger.finalize(TrialOutcome.SUCCESS, 9.0, 9.0)
+
+
+@pytest.mark.parametrize(
+    "build", [_retried_after_missing_pellet, _hardware_error_after_ack])
+def test_pellets_presented_counts_logical_trials_like_the_ledger(tmp_path, build):
+    # B10-01: the summary counts a trial once however many attempts it took,
+    # and never counts a hardware-error attempt; a retried trial is not a
+    # summary mismatch.
+    root = _session(tmp_path)
+    summary = _write_ledger(root, build)
+
+    result = _rule(root, "trials.lifecycle")
+
+    assert summary["pellets_presented"] == 1
+    assert summary["physical_attempts"] == 2
+    assert "pellets_presented" not in result.message
+    assert result.status.value != "fail"
+
+
+def test_a_pellets_presented_count_per_attempt_still_fails(tmp_path):
+    root = _session(tmp_path)
+    summary = _write_ledger(root, _retried_after_missing_pellet)
+    summary["pellets_presented"] = summary["physical_attempts"]
+    _write(root / "streams/trial_summary.json", json.dumps(summary))
+
+    result = _rule(root, "trials.lifecycle")
+
+    assert result.status.value == "fail"
+    assert "trial summary pellets_presented=2; recomputed=1" in result.message
 
 
 def test_an_incomplete_count_that_disagrees_with_the_attempts_fails(tmp_path):
