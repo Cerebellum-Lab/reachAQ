@@ -594,3 +594,17 @@ def test_no_exact_counts_when_the_timeline_could_not_be_aligned():
     }
 
     assert exact_session_capture(failed, {}) is None
+
+
+def test_an_unposed_stim_camera_is_not_the_acquired_count(telemetry):
+    # B5-09: the max took the 900 Hz stim camera, so 1,500 posed frames
+    # read as 9,000 acquired and 16.7% inferenced.
+    telemetry.record_capture(0, acquired=1500, dropped=0)
+    telemetry.record_capture(1, acquired=1500, dropped=0)
+    telemetry.record_capture(2, acquired=9000, dropped=4, posed=False)
+    telemetry.record_inference(count=1500, mean_ms=4.0, max_ms=9.0)
+
+    assert telemetry.frames_acquired == 1500
+    assert telemetry.inferenced_percent == pytest.approx(100.0)
+    # Its drops are still holes in its recording.
+    assert telemetry.dropped_frames == 4

@@ -4011,8 +4011,15 @@ class AppModel(ObservableObject):
         algo = self._behavior.algorithm
         if cmd == SystemStatusMessageKind.CAMERA_FRAME_STATS:
             cam_idx, frames_received, frames_missed = args
+            camera = next(
+                (item for item in self._cameras if item.camera_index == cam_idx),
+                None,
+            )
             self._session_telemetry.record_capture(
-                cam_idx, acquired=frames_received, dropped=frames_missed)
+                cam_idx, acquired=frames_received, dropped=frames_missed,
+                # The 900 Hz stimCam is never posed (B5-09).
+                posed=camera is None or not self._is_independent_stim_camera(camera),
+            )
             return
         if cmd == SystemStatusMessageKind.CAMERA_STATUS_CHANGE:
             cam_idx, new_status, *r_args = args

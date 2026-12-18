@@ -1636,6 +1636,20 @@ def test_the_recording_end_bounds_the_nidaq_copies(app_model):
     end.assert_called_once_with(12.5)
 
 
+def test_frame_stats_of_the_stimulation_stim_camera_are_not_posed_frames(app_model):
+    # B5-09: the 900 Hz stimCam set "frames acquired" for the session.
+    stim = app_model._cameras[0]
+    with mock.patch.object(app_model._session_telemetry, "record_capture") as record, \
+            mock.patch.object(type(app_model), "_is_independent_stim_camera",
+                              staticmethod(lambda camera: camera is stim)):
+        app_model._handle_proc_msg(
+            (SystemStatusMessageKind.CAMERA_FRAME_STATS,
+             (stim.camera_index, 9000, 0)),
+            cams_closed_finished={},
+        )
+    record.assert_called_once_with(stim.camera_index, acquired=9000, dropped=0, posed=False)
+
+
 def test_stop_finishes_auxiliary_data_after_raw_writers_close(app_model):
     _, token = app_model._recording_session.begin_record(
         app_model.project.short_id, {},

@@ -85,6 +85,9 @@ class SessionTelemetry(ObservableObject):
         # Latest absolute totals, tracked whether or not a session is running.
         # They have to be known before begin() so it has something to subtract.
         self._acquired_by_camera: typing.Dict[int, int] = {}
+        # Cameras whose frames are never posed (the stimulation-mode stimCam,
+        # 900 Hz): left out of frames acquired, which is the posed frame rate.
+        self._unposed_cameras: typing.Set[int] = set()
         self._dropped_by_camera: typing.Dict[int, int] = {}
         self._inferenced = 0
         self._baseline_acquired: typing.Dict[int, int] = {}
@@ -160,7 +163,8 @@ class SessionTelemetry(ObservableObject):
 
     # -- producers --------------------------------------------------------
 
-    def record_capture(self, camera_index: int, acquired: int, dropped: int) -> None:
+    def record_capture(self, camera_index: int, acquired: int, dropped: int,
+                       *, posed: bool = True) -> None:
         """Absolute per-camera totals from the capture process.
 
         Totals rather than deltas on purpose: the capture process emits these
@@ -175,6 +179,10 @@ class SessionTelemetry(ObservableObject):
             previous_dropped = self.dropped_frames
             self._acquired_by_camera[camera_index] = int(acquired)
             self._dropped_by_camera[camera_index] = int(dropped)
+            if posed:
+                self._unposed_cameras.discard(camera_index)
+            else:
+                self._unposed_cameras.add(camera_index)
             if not self._active:
                 return
             frames_acquired = self.frames_acquired
@@ -279,7 +287,8 @@ class SessionTelemetry(ObservableObject):
             return 0
         return max(
             (self._since_baseline(value, self._baseline_acquired.get(index, 0))
-             for index, value in self._acquired_by_camera.items()),
+             for index, value in self._acquired_by_camera.items()
+             if index not in self._unposed_cameras),
             default=0,
         )
 
