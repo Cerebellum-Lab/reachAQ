@@ -1781,3 +1781,30 @@ def test_each_arrival_wait_is_bounded_by_its_own_moves_profile(monkeypatch):
         v, a = SPEEDS[axis]
         distance = abs(plan[k][2][i] - plan[k - 1][2][i])
         assert timeouts[k] == pytest.approx(ack_deadline(profile_time(distance, v, a)))
+
+
+class _StopFailingCamera(_CaptureCamera):
+    def on_capture_stop(self):
+        super().on_capture_stop()
+        raise OSError("capture process pipe closed")
+
+
+def test_a_teardown_step_that_raises_still_restores_every_camera(monkeypatch):
+    # An error in teardown hid the capture's own error and skipped restoring
+    # the camera configurations (B5-20).
+    calls = []
+    cameras = [_StopFailingCamera("left", True, calls, stops=True),
+               _CaptureCamera("right", False, calls, stops=True)]
+    saved = tuple(camera.save_configuration() for camera in cameras)
+    monkeypatch.setattr(h3d, "wait_cams_capture_status", lambda *a, **k: None)
+    original = RuntimeError("the capture failed")
+
+    assert h3d._teardown_capture(cameras, None, saved, original) is original
+    for camera in cameras:
+        assert (camera.name, "load_configuration", camera.saved) in calls
+
+    calls.clear()
+    failed = h3d._teardown_capture(cameras, None, saved, None)
+    assert isinstance(failed, OSError)
+    for camera in cameras:
+        assert (camera.name, "load_configuration", camera.saved) in calls

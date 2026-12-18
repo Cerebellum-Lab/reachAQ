@@ -677,3 +677,27 @@ def test_preferences_shows_the_checks_beside_their_switches(app_model):
         assert app_model.reference_image_check_enabled is True
     finally:
         content.close()
+
+
+def test_a_reference_capture_that_fails_part_way_leaves_no_reference_images(tmp_path, monkeypatch):
+    # Camera 1's PNG used to stay and ship with the calibration while the log
+    # said there were none (B5-19).
+    calls = []
+    app_model, session = _recording_app_model(tmp_path, calls)
+    cameras = [app_model.left_camera, app_model.right_camera]
+    saved = tuple(camera.save_configuration() for camera in cameras)
+    real_imwrite = cv2.imwrite
+    attempts = []
+
+    def imwrite(path, frame):
+        attempts.append(path)
+        return real_imwrite(path, frame) if len(attempts) == 1 else False
+
+    monkeypatch.setattr(h3d.cv2, "imwrite", imwrite)
+
+    with pytest.raises(RuntimeError, match="could not be written"):
+        h3d.capture_reference_images(cameras, saved, app_model.make_project_info(), session,
+                                     sleep=lambda s: None)
+
+    assert len(attempts) == 2
+    assert not list((session / h3d.REFERENCE_DIR).glob("*.png"))
