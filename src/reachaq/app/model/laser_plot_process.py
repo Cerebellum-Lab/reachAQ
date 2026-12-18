@@ -57,6 +57,10 @@ class _LaserChannelPlotState:
     buffers: Dict[str, RollingStreamBuffer]
     scratch: Dict[str, Tuple[np.ndarray, np.ndarray]]
     streaming: bool = False
+    #: The ring sample index this trace has read up to. Each trace keeps its own,
+    #: so rewinding the shared cursor for a trace turned on does not add the same
+    #: samples again to the traces already on.
+    last_sample_index: Optional[int] = None
 
 
 def _new_buffers(sample_rate_hz: float, window_seconds: float) -> Dict[str, RollingStreamBuffer]:
@@ -324,6 +328,7 @@ def _laser_plot_worker(
                 for state in states.values():
                     for stream_curve in STREAM_CURVE_NAMES:
                         state.buffers[stream_curve].clear()
+                    state.last_sample_index = None
                 last_raw_sample_index = None
                 last_raw_epoch = sample_read.epoch
                 last_gap_count = sample_read.gap_count
@@ -336,6 +341,7 @@ def _laser_plot_worker(
                 for state in states.values():
                     for stream_curve in STREAM_CURVE_NAMES:
                         state.buffers[stream_curve].clear()
+                    state.last_sample_index = None
                 last_raw_sample_index = None
                 last_gap_count = gap_count
                 dirty = True
@@ -346,6 +352,7 @@ def _laser_plot_worker(
                 for state in states.values():
                     for stream_curve in STREAM_CURVE_NAMES:
                         state.buffers[stream_curve].clear()
+                    state.last_sample_index = None
             if sample_read.source_perf_time > 0:
                 source_perf_time = sample_read.source_perf_time
             if sample_read.sample_count:
@@ -357,6 +364,13 @@ def _laser_plot_worker(
                 for state in states.values():
                     if not state.streaming:
                         continue
+                    skip = 0
+                    if state.last_sample_index is not None:
+                        skip = min(sample_read.sample_count, max(
+                            0, state.last_sample_index - sample_read.start_sample_index))
+                    state.last_sample_index = sample_read.end_sample_index
+                    if skip == sample_read.sample_count:
+                        continue
                     for curve_name, stream_name in (
                         ("diode", state.diode_name),
                         ("copy", state.copy_name),
@@ -365,8 +379,8 @@ def _laser_plot_worker(
                         ring_index = ring_channel_indices.get(stream_name)
                         if ring_index is not None:
                             state.buffers[curve_name].append(
-                                x_values,
-                                raw_scratch[ring_index, :sample_read.sample_count],
+                                x_values[skip:],
+                                raw_scratch[ring_index, skip:sample_read.sample_count],
                             )
                             dirty = True
             last_raw_sample_index = sample_read.end_sample_index
