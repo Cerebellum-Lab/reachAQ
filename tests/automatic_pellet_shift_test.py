@@ -144,3 +144,19 @@ def test_a_reach_at_an_older_target_is_judged_at_that_target():
                             baseline_dcs=(0, 0, 0))
     assert second.reduced_reach_offset_dcs == (0.0, 0.0, 0.0)
     assert second.resolved_target_dcs == (1.0, 0.0, 0.0)
+
+
+def test_a_whole_float_window_size_is_stored_as_an_int():
+    # deque(maxlen=15.0) raised in sliding mode (B5-33).
+    policy = AutomaticShiftPolicy(window_method="sliding_last_x", window_size=2.0)
+
+    assert policy.window_size == 2 and type(policy.window_size) is int
+    AutomaticPelletShiftController(policy).add(_reach(1, 2.5), baseline_dcs=(0, 0, 0))
+
+
+def test_a_fractional_window_size_is_refused():
+    import pytest
+
+    for size in (2.5, True):
+        with pytest.raises(ValueError, match="window size"):
+            AutomaticShiftPolicy(window_size=size)

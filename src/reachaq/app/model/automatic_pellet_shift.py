@@ -58,8 +58,15 @@ class AutomaticShiftPolicy:
             raise ValueError("Automatic shift policy requires an ID and revision")
         if not isinstance(self.apply_automatically, bool):
             raise ValueError("apply_automatically must be true or false")
-        if not 1 <= int(self.window_size) <= 10_000:
+        # A fraction was truncated, and a whole float broke deque(maxlen=) in
+        # sliding mode; store the int (B5-33).
+        try:
+            window = math.nan if isinstance(self.window_size, bool) else float(self.window_size)
+        except (TypeError, ValueError):
+            window = math.nan
+        if not (window.is_integer() and 1 <= window <= 10_000):
             raise ValueError("Automatic shift policy requires an ID and window size 1..10000")
+        object.__setattr__(self, "window_size", int(window))
         unknown_outcomes = self.eligible_outcomes - {"success", "failure"}
         if not self.eligible_outcomes or unknown_outcomes:
             raise ValueError(
