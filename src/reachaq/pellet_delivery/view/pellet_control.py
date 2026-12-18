@@ -13,6 +13,7 @@ from reachaq.core.message import Motor
 from reachaq.device import is_servo
 from reachaq.device.coordinate_system import CoordinateSystem, COORDINATE_SYSTEMS
 from reachaq.pyside import Separator, CardWidget
+from reachaq.pyside.content_widget import invoke_method
 
 from reachaq.pellet_delivery.model.app_model import AppModel
 from reachaq.pyside import MotorConfigDialog
@@ -267,6 +268,7 @@ class PelletControl(QWidget):
             c = "XYZ"[idx]
             label.setText(f"<b>{c}</b>-{cur_coordinate_system} (mm):")
 
+    @invoke_method
     def _model_property_changed(self, name: str, value, _old_value):
         if name == "travel_limits":
             logger.debug("got & applying travel_limits: %s", value)

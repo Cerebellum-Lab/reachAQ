@@ -109,3 +109,49 @@ def test_refresh_due_and_cache_status_use_import_ledger(tmp_path):
     assert status.source_file_sha256 == result.preview.batch.source_file_sha256
     assert status.tagged_rows == 1
     assert status.age_seconds is not None
+
+
+def test_refresh_after_a_mapping_change_applies_the_new_mapping(tmp_path):
+    # Running setup again to fix the RFID column, then refreshing before the
+    # source file changes, must replace the cache, not answer "unchanged".
+    from reachaq.app.model.animal_sources.mapping import ColumnMapping
+
+    export = tmp_path / "colony.csv"
+    export.write_text(
+        "Tag,Name,Plate ID,Alt ID,State\n"
+        "T1,mouse-a,111,AAA,active\n"
+        "T2,mouse-b,222,BBB,active\n",
+        encoding="utf-8",
+    )
+    registry = AnimalRegistry(tmp_path / "registry.sqlite3")
+    credentials = CredentialStore(keyring_backend=False, fallback_path=tmp_path / "s.json")
+
+    def refresh(rfid_column):
+        mapping = ColumnMapping(
+            external_identity_column="Tag",
+            new_animal_name_column="Name",
+            rfid_column=rfid_column,
+            state_column="State",
+        )
+        configured = build_source(
+            SourceConfiguration("spreadsheet", {"path": str(export)}, mapping),
+            credentials=credentials,
+        )
+        return AnimalMetadataSyncService(
+            configured=configured,
+            local_staging_directory=tmp_path / "local",
+            registry=registry,
+            can_refresh=lambda: True,
+        ).refresh_now()
+
+    assert not refresh("Plate ID").registry_result.unchanged
+    assert registry.resolve_rfid("111").identity.subject_id == "T1"
+
+    result = refresh("Alt ID")
+
+    assert not result.registry_result.unchanged
+    assert registry.resolve_rfid("111") is None
+    assert registry.resolve_rfid("AAA").identity.subject_id == "T1"
+    assert registry.resolve_rfid("BBB").identity.subject_id == "T2"
+    # The same mapping again is still recognised as unchanged.
+    assert refresh("Alt ID").registry_result.unchanged

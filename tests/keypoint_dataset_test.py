@@ -76,6 +76,54 @@ def test_session_of_strips_the_camera_from_a_recording_name():
     assert session_of("plain") == "plain"
 
 
+def test_session_of_strips_a_numbered_camera_name():
+    # Cameras are named camera1..N since the camera-id rename. (Audit B9-02.)
+    assert session_of("20261201_christielab10_session003_camera1") == \
+        "20261201_christielab10_session003"
+    assert session_of("20261201_christielab10_session003_camera12") == \
+        "20261201_christielab10_session003"
+
+
+def test_default_split_keeps_numbered_cameras_of_a_recording_together(tmp_path):
+    data = PoseDataset.create(str(tmp_path / "sets"), "numbered", PARTS)
+    image = numpy.full((FRAME_SIZE, FRAME_SIZE), 7, "uint8")
+    for recording in range(20):
+        for camera in ("camera1", "camera2"):
+            stem = f"20261201_rig_session{recording:03d}_{camera}"
+            data.add_image(image, session_of(stem), f"{stem}_000001")
+    data.default_split()
+    assert len(data.sessions()) == 20
+    held = set(data.val_sessions)
+    by_recording = {}
+    for row in data.rows:
+        recording = row.frame.split("/")[1].rsplit("_camera", 1)[0]
+        by_recording.setdefault(recording, set()).add(row.session in held)
+    assert len(by_recording) == 20
+    assert all(len(flags) == 1 for flags in by_recording.values())
+
+
+def test_open_regroups_a_dataset_stored_with_one_session_per_camera(tmp_path):
+    # A dataset saved before the fix holds camera1 and camera2 as two sessions.
+    data = PoseDataset.create(str(tmp_path / "sets"), "old", PARTS)
+    image = numpy.full((FRAME_SIZE, FRAME_SIZE), 7, "uint8")
+    for stem in ("rec1_camera1", "rec1_camera2", "rec2_camera1", "rec2_camera2"):
+        data.add_image(image, stem, f"{stem}_000001")
+    data.set_val("rec1_camera1", True)
+    data.save()
+
+    again = PoseDataset.open(data.path)
+
+    assert again.sessions() == ["rec1", "rec2"]
+    assert again.val_sessions == ["rec1"]
+    # Frames stay where they were stored.
+    assert sorted(row.frame for row in again.rows) == sorted(row.frame for row in data.rows)
+    for row in again.rows:
+        assert os.path.isfile(again.image_path(row.frame))
+    train, _ = again.arrays("train", status="pending")
+    val, _ = again.arrays("val", status="pending")
+    assert (len(train), len(val)) == (2, 2)
+
+
 def test_points_status_and_split_survive_a_save_and_reopen(tmp_path):
     data = _dataset_with_rows(tmp_path)
     data.set_val("s2", True)

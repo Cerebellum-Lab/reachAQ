@@ -18,6 +18,7 @@ The split is by session, never by frame. Both cameras of a recording see the
 same reach, and consecutive frames of one camera are nearly identical, so a
 frame-level split would score the model on frames it has effectively trained
 on. A session is the recording: the camera suffix is stripped from the name.
+A dataset stored with one session per camera is regrouped when it is opened.
 
 Pixel centres are on integer coordinates, the convention keypoint.train
 encodes its targets in, so a resize maps a coordinate as (p + 0.5) * s - 0.5.
@@ -48,7 +49,7 @@ STATUSES = (PENDING, LABELLED)
 # Held-out share of sessions when the operator has not chosen.
 DEFAULT_VAL_FRACTION = 0.1
 
-_CAMERA_SUFFIX = re.compile(r"_(left|right|[A-Za-z]*[Cc]am(-\d+)?)$")
+_CAMERA_SUFFIX = re.compile(r"_(left|right|[Cc]amera\d+|[A-Za-z]*[Cc]am(-\d+)?)$")
 
 
 def session_of(name: str) -> str:
@@ -161,7 +162,16 @@ class PoseDataset:
                     values = [float(v) if v else numpy.nan for v in fields[3:]]
                     points = numpy.asarray(values, "float32").reshape(k, 2)
                     data.rows.append(FrameRow(fields[0], fields[1], fields[2], points))
+        data._regroup_cameras()
         return data
+
+    def _regroup_cameras(self) -> None:
+        """One session per recording, for datasets saved while camera1..N names
+        were not stripped. Frames stay where they are stored; a held-out camera
+        holds out its whole recording."""
+        for row in self.rows:
+            row.session = session_of(row.session)
+        self.val_sessions = sorted({session_of(s) for s in self.val_sessions})
 
     def _header(self) -> typing.List[str]:
         return ["frame", "session", "status"] + [
