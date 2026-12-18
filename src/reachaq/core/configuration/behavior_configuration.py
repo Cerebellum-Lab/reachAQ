@@ -1,4 +1,5 @@
 import dataclasses
+import math
 from dataclasses import dataclass, field
 from typing import ClassVar, Type, Optional
 
@@ -200,7 +201,10 @@ class SessionControlConfiguration:
             and not self.intertrial_analysis_enabled
         ):
             raise ValueError("Scored trial counting requires intertrial analysis")
-        if self.duration_limit_seconds is not None and self.duration_limit_seconds <= 0:
+        # NaN passes "<= 0" and never triggers (B5-32).
+        if self.duration_limit_seconds is not None and not (
+            math.isfinite(self.duration_limit_seconds) and self.duration_limit_seconds > 0
+        ):
             raise ValueError("Recording duration limit must be positive")
         if (
             self.duration_limit_seconds is not None
@@ -209,7 +213,10 @@ class SessionControlConfiguration:
             raise ValueError("Recording duration limit cannot exceed 5 hours")
         if self.trial_limit is not None and self.trial_limit <= 0:
             raise ValueError("Trial target must be positive")
-        if self.stop_drain_timeout_seconds <= 0:
+        if not (
+            math.isfinite(self.stop_drain_timeout_seconds)
+            and self.stop_drain_timeout_seconds > 0
+        ):
             raise ValueError("Stop drain timeout must be positive")
 
 
