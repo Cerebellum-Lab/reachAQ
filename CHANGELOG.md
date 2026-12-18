@@ -65,6 +65,12 @@ All notable changes to reachAQ are recorded here. The format follows
   pellet-missing retry, or a hardware error after a pellet was presented, failed FAST and FULL
   validation although it was recorded correctly. The rule now counts as the summary does, and a
   summary that disagrees still fails. Re-validating such a session clears it. (Audit B10-01.)
+- **Preferences applies a typed path when you finish editing it.** The data location, alternate
+  device id, animal location, inference model and log location were applied on every keystroke:
+  typing a data location made a project folder and a log file for every partial path, moved the
+  app log each time and saved the configuration each time. They now apply on Return, when the
+  field loses focus, or when a folder is picked with Select..., and only if the value changed.
+  (Audit B11-01.)
 - **One camera late to a Stop no longer ends live inference's view of later recordings.** A
   live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
   left the hand-off broken for the rest of the System Mode run: no later recording told live

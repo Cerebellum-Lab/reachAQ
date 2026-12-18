@@ -88,3 +88,77 @@ def test_data_browser_starts_from_data_location(app_model, monkeypatch, tmp_path
     finally:
         content.close()
         app_model._inference = previous_inference
+
+
+def _record_preference_applies(app_model, monkeypatch):
+    from reachaq.app.model.app_model import AppModel
+
+    applied = []
+    monkeypatch.setattr(
+        AppModel, "output_location",
+        property(
+            lambda model: model._output_location,
+            lambda _model, value: applied.append(("data", value)),
+        ),
+    )
+    monkeypatch.setattr(
+        app_model, "update_user_preference",
+        lambda name, value: applied.append((name, value)),
+    )
+    monkeypatch.setattr(
+        app_model, "set_inference_model_location",
+        lambda value: applied.append(("inference_model", value)),
+    )
+    return applied
+
+
+def test_path_and_id_fields_apply_when_editing_finishes_not_per_keystroke(
+        app_model, monkeypatch):
+    # B11-01: each keystroke in the data location made a project folder, a
+    # log file and a configuration save for every prefix of the path.
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    _qapp()
+    previous_inference = app_model._inference
+    app_model._inference = SimpleNamespace(is_enabled=True, model_location="")
+    content = PreferencesContent(app_model.preferences, app_model)
+    applied = _record_preference_applies(app_model, monkeypatch)
+    fields = (
+        (content._data_location_edit, "data"),
+        (content._device_id_edit, "serial_number"),
+        (content._animal_location_edit, "animal_location"),
+        (content._inference_model_edit, "inference_model"),
+        (content._log_location_edit, "log_location"),
+    )
+    try:
+        for edit, name in fields:
+            edit.setEnabled(True)
+            edit.clear()
+            QTest.keyClicks(edit, "newdata")
+            assert applied == [], name
+            QTest.keyClick(edit, Qt.Key.Key_Return)
+            assert applied == [(name, "newdata")], name
+            applied.clear()
+    finally:
+        content.close()
+        app_model._inference = previous_inference
+
+
+def test_a_browsed_data_location_is_applied_once(app_model, monkeypatch, tmp_path):
+    _qapp()
+    previous_inference = app_model._inference
+    app_model._inference = SimpleNamespace(is_enabled=False, model_location="")
+    content = PreferencesContent(app_model.preferences, app_model)
+    applied = _record_preference_applies(app_model, monkeypatch)
+    selected = (tmp_path / "selected").as_posix()
+    monkeypatch.setattr(
+        preferences_module.QFileDialog, "getExistingDirectory",
+        lambda *_args: selected,
+    )
+    try:
+        content._browse_for_location("data")
+        assert applied == [("data", selected)]
+    finally:
+        content.close()
+        app_model._inference = previous_inference
