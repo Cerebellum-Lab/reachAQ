@@ -12186,11 +12186,12 @@ class AppModel(ObservableObject):
             self._hardware.set_color_led(*color)
 
     def _on_watchdog_property_changed(self, name, value, old_value):
+        # Every watchdog that times out, not only the first: the is_engaged
+        # edge missed a second one while the first was still out (audit B6-02).
         wd_mon = self._analysis.watchdog_monitor
-        if name == wd_mon.IS_ENGAGED:
-            if value:
-                for watchdog_id in wd_mon.engaged_watchdogs:
-                    self._handle_watchdog_timeout(watchdog_id)
+        if name == wd_mon.TIMED_OUT_PROPERTY:
+            for watchdog_id in value:
+                self._handle_watchdog_timeout(watchdog_id)
 
     def _handle_watchdog_timeout(self, watchdog_id) -> None:
         watchdog_key = (
