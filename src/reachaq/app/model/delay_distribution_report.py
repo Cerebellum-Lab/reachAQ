@@ -181,12 +181,13 @@ def _delay_of(item: Any) -> int:
     if isinstance(item, Mapping):
         if "delay_ms" not in item:
             raise ValueError("Realized delay record is missing delay_ms")
-        return int(item["delay_ms"])
+        # A mapped value gets the same checks as a plain one (B5-36).
+        item = item["delay_ms"]
     if isinstance(item, bool):
         raise ValueError("Realized delays must be integer milliseconds")
     try:
         delay_ms = int(item)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("Realized delays must be integer milliseconds") from exc
     if delay_ms != item or not math.isfinite(float(delay_ms)):
         raise ValueError("Realized delays must be integer milliseconds")
