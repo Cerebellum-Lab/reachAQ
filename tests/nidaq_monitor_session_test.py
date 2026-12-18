@@ -21,6 +21,7 @@ class _Stream:
 
     def __init__(self, starts=True):
         self.is_running = False
+        self.is_starting = False
         self.error_message = ""
         self.sample_ring = object()
         self.loaded = None
@@ -404,3 +405,40 @@ def test_the_application_stream_waits_for_a_wiring_test_that_outlives_the_window
     finish.set()
     wiring.join(5.0)
     assert app.holds[1:] == [("resume", session)]
+
+
+
+def test_a_poll_while_the_stream_starts_opens_nothing(session, monkeypatch):
+    # B3-15: the window's timer reopened the static counters between start()'s close
+    # and the worker's claim, so the stream could fail with -50103.
+    session.refresh()
+    session._stream.is_starting = True
+    session._static_levels = {"held": 1}
+    monkeypatch.setattr(session, "_load_nidaqmx",
+                        lambda: pytest.fail("a poll while starting opened a task"))
+
+    assert session.poll_static_levels() == {"held": 1}
+
+
+def test_the_wiring_test_stops_a_stream_that_is_still_starting(session, monkeypatch):
+    # B3-16: only a running stream was stopped, so a starting one held the lines.
+    stops = []
+    session._stream.is_starting = True
+    monkeypatch.setattr(session._stream, "stop", lambda: stops.append(True))
+    monkeypatch.setattr(module.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(returncode=0, stdout="done", stderr=""))
+
+    ok, _output = session.run_wiring_test()
+
+    assert ok and stops == [True]
+
+
+def test_a_tone_that_raises_is_reported_not_raised():
+    # B3-17: the tone's error escaped to the window.
+    def play_tone(_frequency, _duration):
+        raise RuntimeError("the board refused it")
+
+    session = NidaqMonitorSession(_App(hardware=SimpleNamespace(play_tone=play_tone)))
+
+    assert not session.play_tone(8000, 0.3)
+    assert "the board refused it" in session.error_message

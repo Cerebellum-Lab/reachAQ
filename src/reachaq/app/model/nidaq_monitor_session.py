@@ -322,6 +322,10 @@ class NidaqMonitorSession(ObservableObject):
         One task per device and port, held open between polls: a PFI pin is a
         level, and reopening a task to read one is most of the cost.
         """
+        if self._stream.is_starting:
+            # The worker claims its counters while it starts; a task opened here
+            # in between fails the stream with -50103. The last levels stand.
+            return dict(self._static_levels)
         wanted = {}
         counters = []
         for line in self._survey.static():
@@ -444,7 +448,11 @@ class NidaqMonitorSession(ObservableObject):
         if play is None:
             self._set_error("the tone generator is unavailable")
             return False
-        token = play(int(frequency_hz), float(duration_s))
+        try:
+            token = play(int(frequency_hz), float(duration_s))
+        except Exception as error:
+            self._set_error(f"tone {int(frequency_hz)} Hz: {error}")
+            return False
         if token is None:
             self._set_error("the tone was not queued")
             return False
@@ -599,7 +607,7 @@ class NidaqMonitorSession(ObservableObject):
 
     def _run_wiring_test(self, *, open_shutters: bool, command_volts: float,
                          dry_run: bool, timeout: float) -> Tuple[bool, str]:
-        if self.is_running:
+        if self.is_running or self._stream.is_starting:
             self.stop()
         command = self.wiring_test_command(
             open_shutters=open_shutters, command_volts=command_volts,
