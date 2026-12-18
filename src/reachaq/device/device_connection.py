@@ -199,11 +199,11 @@ class DeviceConnection(DeviceConnectionProtocol):
         tokens_acked = []
         refusals = []
         def cb(kind, context):
-            if kind == SystemStatusMessageKind.ACKNOWLEDGE:
-                tok, *r_args = context
-                if tok in tokens:
-                    tokens_acked.append(tok)
-                    tokens.remove(tok)
+            # Only the awaited tokens' answers are taken; everything else, an ACKNOWLEDGE
+            # for another token included, goes on to the connection's own callback.
+            if kind == SystemStatusMessageKind.ACKNOWLEDGE and context[0] in tokens:
+                tokens_acked.append(context[0])
+                tokens.remove(context[0])
             elif kind == SystemStatusMessageKind.COMMAND_REFUSED and context[0] in tokens:
                 refusals.append(context[2])
                 tokens.remove(context[0])

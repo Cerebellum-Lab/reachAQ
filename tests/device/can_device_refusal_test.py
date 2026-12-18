@@ -479,3 +479,17 @@ def test_await_acknowledge_still_returns_on_an_ack():
 
     with connection.await_acknowledge({"home"}, timeout=1):
         connection.send_message(SystemCommandKind.SEND_HOME, None, "home")
+
+
+def test_await_acknowledge_forwards_the_acknowledges_it_is_not_waiting_for():
+    # B2-05: an ACKNOWLEDGE for another token goes on to the connection's own callback.
+    connection = _connection_whose_device_answers(
+        SystemStatusMessageKind.ACKNOWLEDGE, lambda tok: (tok, 0.0))
+    forwarded = []
+    connection._api.message_callback = lambda kind, context: forwarded.append((kind, context))
+
+    with connection.await_acknowledge({"home"}, timeout=1):
+        connection._api.send_message(SystemStatusMessageKind.ACKNOWLEDGE, ("other", 0.0))
+        connection.send_message(SystemCommandKind.SEND_HOME, None, "home")
+
+    assert forwarded == [(SystemStatusMessageKind.ACKNOWLEDGE, ("other", 0.0))]
