@@ -30,6 +30,9 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Fixed
 
+- **Sessions recorded since v4.2.0 pass the validator's schema check.** The app writes
+  `metadataSchemaVersion: 4`, but the session validator accepted only 2 and 3, so every new
+  session failed `session.schema` ("Unsupported pre-release session schema"). It now accepts 4.
 - **An unreadable `stimulus_profiles.json` is no longer overwritten by the next profile edit.**
   A file from a newer version (after a rollback), with an unknown field, or cut off, left the
   defaults in memory, and the first tone, laser or automatic-shift edit saved them over every

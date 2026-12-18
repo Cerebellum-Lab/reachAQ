@@ -74,9 +74,10 @@ def test_quick_validator_is_read_only(tmp_path):
     assert before == after
 
 
-@pytest.mark.parametrize("schema, status", [(2, "pass"), (3, "pass"), (4, "fail")])
-def test_metadata_schemas_2_and_3_are_both_read(tmp_path, schema, status):
-    # Schema 3 (the calibration's cameras, identity by serial) only adds fields to 2.
+@pytest.mark.parametrize("schema, status", [(2, "pass"), (3, "pass"), (4, "pass"), (5, "fail")])
+def test_metadata_schemas_2_to_4_are_read(tmp_path, schema, status):
+    # Schema 3 (the calibration's cameras, identity by serial) only adds fields to 2. Schema 4
+    # (camera1..N with nicknames, since v4.2.0) is what the app writes: the validator refused it until 2026-12-17.
     report = validate_session(_session(tmp_path, metadata_schema=schema), profile=ValidationProfile.QUICK)
     rule = next(item for item in report.results if item.rule_id == "session.schema")
     assert rule.status.value == status

@@ -932,9 +932,10 @@ host-arrival cross-check under `arrivalPairing`; each holds the `slip` above,
 left out (an empty list when none), and those latches are named in `reason`,
 which on a valid record is a note and not a failure: read `valid`.
 
-Final session JSON/YAML uses `metadataSchemaVersion: 3` (since 2026-11-20; schema 3
-only adds the calibration fields below to schema 2, and readers, the session
-validator included, accept both). It records the animal
+Final session JSON/YAML uses `metadataSchemaVersion: 4` (since v4.2.0, 2026-12-02: cameras
+are camera1..N left to right, with nicknames; see `docs/design/reachx-handoff.md`). Schema 3
+(2026-11-20) only added the calibration fields below to schema 2. Readers, the session
+validator included, accept 2, 3 and 4; v4.2.0 to v4.4.0 refused 4. It records the animal
 snapshot, `counts`, recording completion, stop policy/result, compact hardware
 state at Record, and only hardware entries that changed by finalization. The
 `artifacts` section references the authoritative `alignment.json`,
