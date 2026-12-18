@@ -762,3 +762,38 @@ def test_offscreen_render_at_the_rig_font(qapp, tmp_path):
     finally:
         content.deleteLater()
         qapp.setFont(previous_font)
+
+
+
+def test_a_gpu_query_that_cannot_start_is_an_error_entry(monkeypatch):
+    # B4-17: only FileNotFoundError and a timeout were caught.
+    from reachaq.app.model import hardware_scan
+
+    def cannot_start(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(hardware_scan.subprocess, "run", cannot_start)
+
+    result = scan_gpus()
+
+    assert result.state == "error"
+    assert "Permission denied" in result.info
+
+
+def test_a_card_header_replaces_a_right_layout_with_a_widget(qapp):
+    # B4-17: setRightContent failed when the content it replaced was a layout.
+    from PySide6.QtWidgets import QHBoxLayout, QLabel
+    from reachaq.pyside.CardHeader import CardHeader
+
+    header = CardHeader("title")
+    right = QHBoxLayout()
+    right.addWidget(QLabel("old"))
+    header.setRightContent(right)
+
+    label = QLabel("new")
+    header.setRightContent(label)
+
+    assert header._right_content is label
+    assert header._layout.indexOf(right) == -1
+    header.setRightContent(None)
+    assert header._right_content is None
