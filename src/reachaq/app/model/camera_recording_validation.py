@@ -159,8 +159,10 @@ def _opencv_frame_count(video_path: Path) -> int:
 def _timestamp_row_count(timestamp_path: Path) -> int:
     if not timestamp_path.is_file():
         return 0
+    # The writer ends every row with a newline; a last line without one was
+    # cut off mid-write and is not a row (B5-30).
     with timestamp_path.open("r", encoding="utf-8") as stream:
-        return sum(1 for line in stream if line.strip())
+        return sum(1 for line in stream if line.endswith("\n") and line.strip())
 
 
 def validate_closed_video(

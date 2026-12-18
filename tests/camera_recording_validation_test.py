@@ -209,3 +209,12 @@ def test_the_validation_deadline_grows_with_the_recording():
     assert deadline(18_000) == 30.0     # 2 minutes at 150 fps
     assert deadline(54_052) == 54.052   # 6 minutes; decoded in 7.7 s at 1024x1024 H.264
     assert deadline(270_000) == 270.0   # 30 minutes
+
+
+def test_a_cut_off_last_timestamp_line_is_not_a_row(tmp_path):
+    # The writer ends every row with a newline; a last line without one was
+    # cut off mid-write and used to count (B5-30).
+    timestamps = tmp_path / "left.txt"
+    timestamps.write_text("a\nb\n1793995561.45, 1", encoding="utf-8")
+
+    assert validation_module._timestamp_row_count(timestamps) == 2
