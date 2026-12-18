@@ -41,6 +41,15 @@ All notable changes to reachAQ are recorded here. The format follows
   Status labels were set from there, which Qt does not allow and which can crash the tool or
   overwrite a value being typed. They are now handed to the GUI thread, as the main app does.
   (Audit B8-02.)
+- **Pose training holds out whole recordings again for cameras named camera1..N.** The
+  held-out split grouped frames by recording only for cameras named left, right or `…Cam`, so
+  with `camera1`/`camera2` one camera of a recording could be held out while the other trained.
+  The held-out median and detection rate were then optimistic. Frames are now grouped by
+  recording for numbered cameras too. A dataset saved with one session per camera is regrouped
+  when it is opened, and a held-out camera holds out its whole recording. Held-out scores of
+  new runs can therefore differ from earlier runs, and a paused run on such a dataset cannot be
+  resumed. Stored frames do not move, and the dataset files stay readable by earlier versions.
+  (Audit B9-02.)
 - **One camera late to a Stop no longer ends live inference's view of later recordings.** A
   live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
   left the hand-off broken for the rest of the System Mode run: no later recording told live
