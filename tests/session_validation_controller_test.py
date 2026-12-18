@@ -179,3 +179,85 @@ def test_a_validator_that_cannot_start_leaves_the_controller_inactive(tmp_path):
     assert controller._monitor is None  # nothing to monitor
     # Notes no longer wait on it, and Record or close can cancel without raising.
     assert controller.cancel() is False
+
+
+def test_an_automatic_quick_waits_for_a_running_manual_validation(tmp_path, monkeypatch):
+    # B5-05: start() refused the automatic quick of the next session while a
+    # manual validation of the previous one ran, and the app only logged it.
+    import time
+
+    older, newer = tmp_path / "session001", tmp_path / "session002"
+    older.mkdir()
+    newer.mkdir()
+    release = tmp_path / "release"
+
+    class Report:
+        counts = {"pass": 1, "warning": 0, "fail": 0, "tool_error": 0, "not_applicable": 0}
+        exit_code = 0
+        def to_record(self):
+            return {"profile": "x"}
+
+    def slow_validate(session_path, profile):
+        while profile == "full" and not release.exists():
+            time.sleep(0.01)
+        return Report()
+
+    monkeypatch.setattr(
+        "reachaq.app.model.session_validation_controller.validate_session",
+        slow_validate,
+    )
+    states = []
+    controller = SessionValidationController(
+        states.append, mp_ctx=multiprocessing.get_context("fork"))
+    controller.start(older, "full", automatic=False, reduced_priority=False)
+
+    queued = controller.start(newer, "quick", automatic=True, reduced_priority=False)
+
+    assert queued == newer.resolve() / "validation/quick.json"
+    assert controller.state.session_path == older.resolve().as_posix()
+    assert controller.state.queued_session_path == newer.resolve().as_posix()
+    with pytest.raises(RuntimeError, match="already running"):
+        controller.start(newer, "fast", automatic=False, reduced_priority=False)
+
+    release.touch()
+    deadline = time.monotonic() + 10
+    while not queued.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert queued.exists()
+    controller.wait(5)
+    assert controller.state.session_path == newer.resolve().as_posix()
+    assert controller.state.queued_session_path == ""
+    assert [state.status for state in states if state.profile == "full"][-1] == "pass"
+
+
+def test_a_cancelled_validation_starts_the_queued_automatic_quick(tmp_path, monkeypatch):
+    import time
+
+    older, newer = tmp_path / "session001", tmp_path / "session002"
+    older.mkdir()
+    newer.mkdir()
+
+    class Report:
+        counts = {"pass": 1, "warning": 0, "fail": 0, "tool_error": 0, "not_applicable": 0}
+        exit_code = 0
+        def to_record(self):
+            return {"profile": "x"}
+
+    def slow_validate(session_path, profile):
+        while profile == "full":
+            time.sleep(0.01)
+        return Report()
+
+    monkeypatch.setattr(
+        "reachaq.app.model.session_validation_controller.validate_session",
+        slow_validate,
+    )
+    controller = SessionValidationController(mp_ctx=multiprocessing.get_context("fork"))
+    controller.start(older, "full", automatic=False, reduced_priority=False)
+    queued = controller.start(newer, "quick", automatic=True, reduced_priority=False)
+
+    assert controller.cancel()
+    deadline = time.monotonic() + 10
+    while not queued.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert queued.exists()

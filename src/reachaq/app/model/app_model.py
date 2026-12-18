@@ -11883,6 +11883,8 @@ class AppModel(ObservableObject):
         # laser back before anything below can end the process.
         self._finish_laser_calibration_for_close()
         self._storage_monitor.abort()
+        # Cancelling a validation for the notes below would start a queued one.
+        self._session_validation.drop_queued()
         try:
             self._flush_stopped_session_notes_now()
         except Exception as err:
