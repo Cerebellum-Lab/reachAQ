@@ -50,6 +50,15 @@ All notable changes to reachAQ are recorded here. The format follows
   new runs can therefore differ from earlier runs, and a paused run on such a dataset cannot be
   resumed. Stored frames do not move, and the dataset files stay readable by earlier versions.
   (Audit B9-02.)
+- **Reach segmentation reports when each pellet was really placed.** A pellet's `placed` frame
+  was 0 for the first pellet and the previous pellet's loss frame for every later one. It is now
+  the first frame of the placement. This changes `placed` in the session's `_pelletHistory.pickle`,
+  plus `init` and `delay_since_presented` of the pellet events that are not reaches (the
+  intersession `other_events`). The reach search and the drop check still use the windows they
+  used before, so counts and reach events are unchanged. The one exception: the first pellet's
+  reach search no longer starts at frame -20, which read the session's last frames. On 31
+  recorded sessions this added reaches in 2 sessions and changed 1 consumed pellet. Earlier
+  sessions can be re-segmented to get the corrected frames. (Audit B9-01.)
 - **One camera late to a Stop no longer ends live inference's view of later recordings.** A
   live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
   left the hand-off broken for the rest of the System Mode run: no later recording told live

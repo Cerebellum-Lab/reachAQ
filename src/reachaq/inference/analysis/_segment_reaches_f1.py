@@ -91,6 +91,13 @@ def segment_reaches_f11(
     min_dist_for_grab = 15 # 8
 
     frames_on_found = []
+    # Where segment_reaches_f2 starts each pellet's reach search and drop
+    # check: frame_at_count_begin when the pellet was placed (0 for the first
+    # pellet, then mostly the previous pellet's loss). These were reported as
+    # 'placed' before audit B9-01; they are kept so the reach and drop
+    # windows, and with them every count, stay as they were.
+    search_starts = []
+    streak_begin = 0
     frames_on_lost = []
     frm_counter = -1
     frame_at_count_begin = 0
@@ -123,16 +130,20 @@ def segment_reaches_f11(
                     frame_at_count_begin = frm_counter
                 continue
 
+            if count == 0:
+                # first frame of a passing streak: the placement starts here
+                streak_begin = frm_counter
             count += 1
             if count >= n_frames_2_place:
                 pellet_dict = {
-                    'placed': frame_at_count_begin,
+                    'placed': streak_begin,
                     'lost': None,
                     'method': ReachEventMethod.NONE,
                     'outcome': ReachEventOutcome.NONE,
                 }
                 pellet_events.append(pellet_dict)
-                frames_on_found.append(frame_at_count_begin)
+                frames_on_found.append(streak_begin)
+                search_starts.append(frame_at_count_begin)
                 pellet_state = 1
                 count = 0
 
@@ -183,4 +194,4 @@ def segment_reaches_f11(
     logger.verbose("segment_reaches: pellet_home=%s frames_on_found=%s pellet_events=%s",
                    pellet_home, frames_on_found, pellet_events)
     # end big for
-    return dist_p, Z_dist_p, dist_hvpp_R, pellet_events, pellet_home, frames_on_found
+    return dist_p, Z_dist_p, dist_hvpp_R, pellet_events, pellet_home, frames_on_found, search_starts

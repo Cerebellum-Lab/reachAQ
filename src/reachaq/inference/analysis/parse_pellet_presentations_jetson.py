@@ -93,7 +93,7 @@ def segment_reaches(
 
     coeffs = get_coeffs()
 
-    dist_p, Z_dist_p, dist_hvpp_R, pellet_events, pellet_home, frames_on_found = segment_reaches_f1(
+    dist_p, Z_dist_p, dist_hvpp_R, pellet_events, pellet_home, frames_on_found, search_starts = segment_reaches_f1(
         project=project_info,
         df_3d=df_3d,
         frame_rate=frame_rate,
@@ -118,6 +118,7 @@ def segment_reaches(
         Z_dist_p=Z_dist_p,
         frame_rate=frame_rate,
         frames_on_found=frames_on_found,
+        search_starts=search_starts,
         dist_hvpp_R=dist_hvpp_R,
         debug=debug,
     )
@@ -254,6 +255,7 @@ def segment_reaches_f2(
     frame_rate,
     frames_on_found,
     dist_hvpp_R,
+    search_starts=None,
     debug,
 ) -> Tuple[int, int, int, int, List[Offset3DTuple], List[Dict]]:
     frm_ct = np.shape(df_3d)[0]
@@ -288,7 +290,12 @@ def segment_reaches_f2(
     if len(pellet_events) == 0:
         logger.warning("Pellet never found for %s", vid_name_base)
 
-    for pellet_event in pellet_events:
+    # Reach and drop windows start where they did before audit B9-01 (see
+    # segment_reaches_f11's search_starts), so the counts are unchanged.
+    if search_starts is None:
+        search_starts = frames_on_found
+
+    for pellet_event, search_start in zip(pellet_events, search_starts):
         lost = pellet_event['lost']
         if lost is not None and lost >= 0:
             end_search = lost + position_window
@@ -296,7 +303,7 @@ def segment_reaches_f2(
                 end_search = frm_ct - 1
             # print(np.round((Z_dist_p[pellet_event['placed']:end_search])))
             # print(pellet_event['placed'],end_search)
-            if np.nanmin(Z_dist_p[pellet_event['placed']:end_search]) <= pellet_drop_dist:
+            if np.nanmin(Z_dist_p[search_start:end_search]) <= pellet_drop_dist:
                 if debug >= 2:
                     logger.debug('DROP: Z dist at %s', get_ln())
                 pellet_event['outcome'] = ReachEventOutcome.DROPPED
@@ -331,7 +338,7 @@ def segment_reaches_f2(
     dist_list = []
     max_frm = 0
 
-    for frmindex, start_frame in enumerate(frames_on_found):
+    for frmindex, start_frame in enumerate(search_starts):
 
         # NB: pellet_events is same size/length than frames_on_found, actually both could be merged.
         # also use directly pellet_event instead of find_last_placement(..) below.
@@ -339,10 +346,10 @@ def segment_reaches_f2(
 
         search_status = 1
         food_was_dropped = False
-        frame = start_frame - 20 # in case reach begins prior to pellet placement
+        frame = max(0, start_frame - 20) # in case reach begins prior to pellet placement
         pellet_detected = False
         while frame < frm_ct - batch_frm:             # test if we reached the next pellet placement
-            if frmindex < len(frames_on_found)-1 and frame >= frames_on_found[frmindex+1]:
+            if frmindex < len(search_starts)-1 and frame >= search_starts[frmindex+1]:
                 if search_status == 1:
                     if debug >= 2:
                         if not pellet_detected:
