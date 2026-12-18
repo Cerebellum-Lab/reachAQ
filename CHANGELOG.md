@@ -36,6 +36,11 @@ All notable changes to reachAQ are recorded here. The format follows
   mapping's RFIDs. The refresh now compares the records it read with the cached ones, so a new
   mapping replaces the cache; an unchanged file read through the same mapping is still skipped.
   The cache format is unchanged. (Audit B8-01.)
+- **The pellet delivery tool updates its position and servo readouts on the GUI thread.** Board
+  status arrives on the CAN message thread, and the Pellet Control spin boxes and the Pellet
+  Status labels were set from there, which Qt does not allow and which can crash the tool or
+  overwrite a value being typed. They are now handed to the GUI thread, as the main app does.
+  (Audit B8-02.)
 - **One camera late to a Stop no longer ends live inference's view of later recordings.** A
   live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
   left the hand-off broken for the rest of the System Mode run: no later recording told live

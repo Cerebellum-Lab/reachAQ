@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QWidget, QHBoxLayout, QLabel, QFormLayout
 from reachaq.core import Offset3DTuple, get_verbose_logger
 from reachaq.pyside import CardWidget
 from reachaq.pyside.xyz_label import XYZQLabel
+from reachaq.pyside.content_widget import invoke_method
 from reachaq.pellet_delivery.model.app_model import AppModel
 
 
@@ -90,6 +91,7 @@ class PelletStatus(QWidget):
 
         self.setLayout(layout)
 
+    @invoke_method
     def _model_property_changed(self, name: str, value, _old_value):
         app_model = self._app_model
         if name == "is_connected":
