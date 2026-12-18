@@ -121,8 +121,13 @@ def refuse_reason(
     """
     if profile is None:
         return "Select a saved laser profile to test."
-    if str(recording_status_value).lower() == "recording":
+    status = str(recording_status_value).lower()
+    if status == "recording":
         return "Stim test is refused while a session is recording."
+    if status != "ready":
+        # Arming, stopping, analyzing or aborting: a pulse then would land in
+        # the session's NI evidence as an unexplained event (B5-10).
+        return f"Stim test is refused until the session is ready (now {status})."
     if trial_operation_active:
         return "Stim test is refused while a trial operation is prepared or active."
     if str(laser_backend) != "nidaq":
