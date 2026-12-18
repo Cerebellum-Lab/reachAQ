@@ -277,3 +277,22 @@ def test_parse_min_views(value, expected, refused):
     from reachaq.inference.triangulation import parse_min_views
     views, problem = parse_min_views(value)
     assert views == expected and (problem is not None) is refused
+
+
+
+def test_a_part_the_model_lacks_is_missing_not_the_last_part(rig):
+    # B4-10: a part the model lacks has index -1, so the last part's position was used.
+    parts = [part for part in _MODEL_PARTS if part != "Star"]
+    algorithm = PoseAlgorithm(
+        live_cameras=_live_cameras(rig.truth, _THREE),
+        frame_transform=oriented_transform(motor_to_inference_signs()),
+        cam_offsets=dict(_OFFSETS),
+    )
+    algorithm.initialize(parts)
+    X = _points_in_view(rig, len(parts))
+
+    response = algorithm.process_frames(*_frames(_pixels(rig.truth, X, _THREE), _THREE),
+                                        pairs_3d_offsets=(), camera_names=_THREE)
+
+    assert SceneElement.Diamond in response.locations_3d
+    assert SceneElement.Star not in response.locations_3d
