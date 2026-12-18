@@ -3,10 +3,13 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Callable, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 def fsync_directory(path: Path) -> None:
@@ -32,7 +35,8 @@ def fsync_directory(path: Path) -> None:
 
 
 def fsync_file(path: Path) -> None:
-    with path.open("rb") as stream:
+    # Windows refuses os.fsync on a read-only handle (EBADF) (B5-28).
+    with path.open("r+b" if os.name == "nt" else "rb") as stream:
         os.fsync(stream.fileno())
 
 
@@ -114,14 +118,21 @@ def atomic_publish_file(
         if validate is not None:
             validate(staged_path)
         os.replace(staged_path, final_path)
-        fsync_directory(final_path.parent)
-    except Exception:
+    except BaseException:
         # A failed staged file is intentionally retained for post-mortem and
         # bounded finalization retry. A failed sibling temporary file has no
-        # session recovery location and is safe to remove.
+        # session recovery location and is safe to remove, an interrupted
+        # one included (B5-27).
         if session_dir is None:
             staged_path.unlink(missing_ok=True)
         raise
+    # The file is published from here on: a failing directory fsync is not a
+    # failed write (B5-27).
+    try:
+        fsync_directory(final_path.parent)
+    except OSError as error:
+        logger.warning("%s is published but its directory could not be synced: %s",
+                       final_path, error)
     return final_path
 
 
