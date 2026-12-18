@@ -111,6 +111,35 @@ def test_detach_ignores_a_geometry_that_is_off_every_screen(host):
     assert panel_host.window.geometry() != QRect(-100000, -100000, 400, 300)
 
 
+@pytest.mark.parametrize("undock", ["detach", "expand"])
+def test_closing_the_panel_window_docks_the_panel(host, undock):
+    # B11-02: the window's own close only hid it, and the buttons that bring
+    # the panel back are inside it.
+    panel_host, splitter, panel = host
+    seen = []
+    panel_host.state_changed.connect(seen.append)
+    getattr(panel_host, undock)()
+    window = panel_host.window
+
+    assert window.close()
+
+    assert panel_host.state is PanelState.DOCKED
+    assert panel_host.window is None
+    assert splitter.widget(1) is panel
+    assert seen[-1] == "docked"
+
+
+def test_replacing_the_window_does_not_dock_the_panel(host):
+    panel_host, _splitter, _panel = host
+    panel_host.expand()
+
+    panel_host.detach()
+    QApplication.processEvents()
+
+    assert panel_host.state is PanelState.DETACHED
+    assert panel_host.window is not None
+
+
 def test_state_changed_reports_each_transition(host):
     panel_host, _splitter, _panel = host
     seen = []

@@ -87,6 +87,24 @@ def test_detaching_and_reattaching_restores_the_slot(main_content):
     assert main_content._main_splitter.widget(1) is panel
 
 
+def test_closing_the_detached_window_docks_the_panel_and_remembers_it(
+        main_content, app_model, qapp):
+    # B11-02: closing the detached window with its X left the panel hidden,
+    # its Expand and Detach buttons with it, and reopened it detached.
+    host = main_content.right_panel_host
+    main_content._detach_panel_button.click()
+    assert app_model.preferences.right_panel_state == "detached"
+
+    host.window.close()
+    qapp.processEvents()
+
+    assert host.state is PanelState.DOCKED
+    assert main_content._main_splitter.widget(1) is main_content._right_side_tabs
+    assert main_content._right_side_tabs.isVisible()
+    assert main_content._detach_panel_button.isVisible()
+    assert app_model.preferences.right_panel_state == "docked"
+
+
 def test_the_placement_is_written_to_preferences(main_content, app_model):
     host = main_content.right_panel_host
 

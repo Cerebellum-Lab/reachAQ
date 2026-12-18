@@ -71,6 +71,11 @@ All notable changes to reachAQ are recorded here. The format follows
   app log each time and saved the configuration each time. They now apply on Return, when the
   field loses focus, or when a folder is picked with Select..., and only if the value changed.
   (Audit B11-01.)
+- **Closing the detached Laser Control and Protocol window docks the panel.** Its close button
+  only hid the window, and with it the Expand and Detach buttons, so the laser controls and the
+  protocol editor were out of reach until a restart, which reopened the window detached. Closing
+  the window now puts the panel back in the main window and remembers it as docked. (Audit
+  B11-02.)
 - **One camera late to a Stop no longer ends live inference's view of later recordings.** A
   live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
   left the hand-off broken for the rest of the System Mode run: no later recording told live
