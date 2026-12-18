@@ -12,6 +12,7 @@ for _path in (
 ):
     sys.path.insert(0, str(_REPO_ROOT / _path))
 
+from reachaq.app.instance_lock import acquire_instance_lock
 from reachaq.core.configuration import SystemConfiguration
 from reachaq.device import LaserCalibrationRamp, LaserChannelId, LaserPulseTrain
 from reachaq.device.laser import CALIBRATION_SETTLE_SECONDS
@@ -20,6 +21,9 @@ from reachaq.app.model.laser_model import LaserModel
 
 def main() -> int:
     args = _parse_args()
+    # Refused while reachAQ runs, and reachAQ refused while this does: both would
+    # drive the same laser command and shutter lines.
+    instance_lock = acquire_instance_lock()  # noqa: F841 - held until exit
     configuration = SystemConfiguration.load_yaml_file(args.config)
     laser_config = configuration.laser
     if laser_config.backend != "nidaq":
