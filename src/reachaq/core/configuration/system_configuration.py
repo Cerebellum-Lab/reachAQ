@@ -44,6 +44,11 @@ def _write_atomically(path: Path, content: Union[str, bytes],
             os.fsync(file.fileno())
         if validate is not None:
             validate(staged)
+        try:
+            # Keep the replaced file's permissions; a new file would take the umask's.
+            os.chmod(staged, path.stat().st_mode & 0o7777)
+        except FileNotFoundError:
+            pass
         os.replace(staged, path)
     except BaseException:
         staged.unlink(missing_ok=True)

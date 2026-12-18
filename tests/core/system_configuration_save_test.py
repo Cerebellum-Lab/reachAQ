@@ -7,6 +7,8 @@ next start ran unconfigured. load_yaml_file(save_backup=True) made no backup
 """
 
 import errno
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -121,3 +123,12 @@ def test_a_file_that_fails_to_load_does_not_replace_the_backup(tmp_path):
         SystemConfiguration.load_yaml_file(path, save_backup=True)
 
     assert backup.read_bytes() == good
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_a_save_keeps_the_permissions_of_the_file_it_replaces(tmp_path):
+    # christielab10's file is mode 777; a replace must not narrow it to the umask.
+    path = _saved(tmp_path)
+    os.chmod(path, 0o777)
+    SystemConfiguration.load_yaml_file(path).save_file(path, as_yaml=True)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o777
