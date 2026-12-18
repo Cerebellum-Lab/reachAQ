@@ -101,7 +101,7 @@ def _local_to_global(
     return {local: base + position for position, local in enumerate(order)}
 
 
-def _describe(
+def describe_compilation(
     composition: ExperimentComposition,
     instances: Tuple[CompiledInstance, ...],
 ) -> str:
@@ -215,7 +215,7 @@ def compile_experiment(
         epochs=tuple(epochs),
         bulk_overrides=tuple(bulk_overrides),
         trial_overrides=tuple(trial_overrides),
-        description=_describe(composition, frozen_instances),
+        description=describe_compilation(composition, frozen_instances),
     )
     return CompiledExperiment(
         document=document,

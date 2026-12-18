@@ -185,3 +185,16 @@ def test_recompiling_replaces_the_experiments_own_protocol(stocked, tmp_path):
     second = stocked.compile_and_save_experiment("mouse-a")
 
     assert second.revision == first.revision + 1
+
+
+def test_the_compiled_description_names_the_saved_experiment_revision(stocked):
+    # The compile saves the composition (revision N+1, the only one kept), so
+    # the protocol must name that revision, not the one it compiled from (B5-18).
+    stocked.create_experiment("day3", "Day 3")
+    stocked.save_experiment_entries(
+        "day3", (ExperimentSetEntry(set_id="baseline", set_revision=1),))
+
+    compiled = stocked.compile_and_save_experiment("day3")
+
+    saved = stocked._experiment_repository.get("day3")
+    assert "experiment day3 revision {}:".format(saved.revision) in compiled.description

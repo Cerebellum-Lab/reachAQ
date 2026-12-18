@@ -319,7 +319,7 @@ from reachaq.app.model.trial_protocol_set_repository import (
     ExperimentCompositionRepository,
     TrialProtocolSetRepository,
 )
-from reachaq.app.model.experiment_compiler import compile_experiment
+from reachaq.app.model.experiment_compiler import compile_experiment, describe_compilation
 from reachaq.app.model.trial_protocol_set import (
     ExperimentComposition,
     document_from_set,
@@ -6955,8 +6955,13 @@ class AppModel(ObservableObject):
             )
             # Persist any seed the compiler drew before publishing the protocol
             # it produced, so the compile can always be reproduced.
-            self._experiment_repository.save(compiled.composition)
-            saved = self._trial_protocol_repository.save(compiled.document)
+            saved_composition = self._experiment_repository.save(compiled.composition)
+            # The save is a new revision and the only one kept: name that one (B5-18).
+            document = dataclasses.replace(
+                compiled.document,
+                description=describe_compilation(saved_composition, compiled.instances),
+            )
+            saved = self._trial_protocol_repository.save(document)
         self._published_protocol_revision(saved)
         return saved
 
