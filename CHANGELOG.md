@@ -6,6 +6,28 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **An always-on-top STOP window.** The small **reachAQ STOP** window stays on top of every
+  reachAQ window, and its STOP takes clicks while any dialog is open, even when one dialog opens
+  another. Before, an open prompt silently dropped STOP clicks: Qt blocks every window behind an
+  application-modal dialog. The window cannot be closed while reachAQ runs. It reopens where it
+  was left, saved as `ui/stop_window_position` once it is moved. (Audit B7-02.)
+- **Stop laser in Laser Control.** It shows while a laser operation runs. A Run Pulse fired from
+  its press is cancelled on its own, and the laser stays connected. An external-mode Run Pulse,
+  a stim test or a calibration ramp is stopped as STOP stops the laser. (Audit B7-06.)
+
+### Changed
+
+- **STOP also puts the laser out.** Either STOP button now ESTOPs the pellet stage and then
+  closes the laser controller the way System Mode's Stop closes it: shutters closed, any pulse,
+  stim test or ramp cancelled, output at 0 V. LASER then reads Failed until Refresh Hardware or
+  the next Run reopens it. A recording in progress is told the laser is gone. `reachaq-ctl stage
+  stop` still stops the stage only. (Audit B7-06.)
+- **Manual pellet commands follow the app's state.** Home, Set, Load, Send, Retract, Release and
+  Cover are disabled, and refused by the local API, during 3D calibration and DCS, and while a
+  session arms, stops or aborts. They stay available during a recording. (Audit B7-04.)
+
 ### Fixed
 
 - **An unreadable `stimulus_profiles.json` is no longer overwritten by the next profile edit.**
@@ -36,6 +58,12 @@ All notable changes to reachAQ are recorded here. The format follows
   stimulation mode. Its dropped frames still count.
 - **The bench stim test is refused unless the session is Ready.** It could fire while a
   session armed, stopped, analyzed or aborted.
+- **A selected training plan hid STOP** and the hardware status. Hardware Control and Hardware
+  Status now sit beside the plan's panels. (Audit B7-01.)
+- **The expanded Laser and Protocol panel covered STOP.** It now ends above the hardware row.
+  (Audit B7-03.)
+- **A double-click on Send sent two pellets.** After a click, the manual commands stay disabled
+  until the command shows as in progress, or for 1 s if it was refused. (Audit B7-05.)
 
 ## [4.4.0] - 2026-12-17
 

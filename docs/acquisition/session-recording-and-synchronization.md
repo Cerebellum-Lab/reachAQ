@@ -179,11 +179,53 @@ operation fails.
 **System Mode Stop does not stop the pellet stage.** The pellet board stays
 connected in Idle, so a move, home or pellet sequence still running when you
 press Stop finishes under its acknowledgement deadline. To halt the stage, press
-**STOP** in Hardware Control (it is available whenever the board is connected),
-then Home before continuing. Hardware Control commands are available in Idle
-once the board has finished connecting and homing. If you edit
+**STOP** (see below), then Home before continuing. Hardware Control commands are
+available in Idle once the board has finished connecting and homing. If you edit
 `motor_config.yaml` or `move_config.yaml` in Idle, the next System Mode start
 writes them to the board and **homes the stage** before anything else moves.
+
+## STOP
+
+There are two STOP buttons, and they do the same thing: the red button in the
+small **reachAQ STOP** window, and STOP in Hardware Control.
+
+- **One press makes the stage and the laser safe.**
+  - Every pellet axis stops at once (ESTOP).
+  - The laser is put out the way System Mode's Stop puts it out. The shutters
+    close, any Run Pulse, stim test, protocol stimulus or calibration ramp is
+    cancelled, and the analog output goes to 0 V. It goes through the laser
+    process and takes up to a few seconds.
+- **Afterwards.**
+  - Home the stage before continuing (Hardware Control ▸ Home).
+  - LASER reads Failed, *laser closed by STOP; Refresh Hardware reopens it*.
+    Refresh Hardware, or the next Run, reopens the laser.
+  - A recording in progress is told the laser is gone, as for any other loss
+    of the laser.
+- **The STOP window is always there.**
+  - It stays on top of every reachAQ window, the expanded Laser and Protocol
+    panel included.
+  - It takes clicks while a dialog is open, even when one dialog opens another.
+    The STOP in Hardware Control cannot be pressed while a dialog is open.
+  - It has no close button, and Alt+F4 does nothing. It closes with reachAQ.
+  - It first opens in the bottom-right corner of the main window's screen. Drag
+    it by its title bar; it reopens where you left it. The position is saved
+    once you move it, as `ui/stop_window_position` in the preferences.
+  - It never takes the keyboard focus, so Space or Enter typed elsewhere cannot
+    press it.
+- **Hardware Control stays on screen.**
+  - With a training plan selected, Hardware Control and Hardware Status sit
+    beside the plan's panels.
+  - The expanded Laser and Protocol panel ends above the hardware row.
+- **When the manual commands are disabled.** Home, Set, Load, Send, Retract,
+  Release and Cover are disabled during 3D calibration or DCS, and while a
+  session arms, stops or aborts. Each of these moves the stage or runs the
+  pellet sequence itself, and hovering a button says which one is running.
+  - During a recording the commands stay enabled: Send runs the protocol's
+    trial.
+  - After a click, the commands stay disabled until the command shows as in
+    progress, or for 1 s if it was refused. A double-click sends once.
+- **`reachaq-ctl stage stop` stops the stage only.** It does not touch the
+  laser.
 
 ## Canonical session boundary
 

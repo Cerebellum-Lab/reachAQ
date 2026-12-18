@@ -106,6 +106,11 @@ _TRIGGER_INPUT_KINDS = (
 #: on the footer is drawn in it.
 _ERROR_STATUS_COLOR = "#b00020"
 _ERROR_STATUS_STYLE = f"color: {_ERROR_STATUS_COLOR};"
+_STOP_LASER_TOOLTIP = (
+    "Cancel the running laser operation and put the laser out.\n"
+    "A Run Pulse fired from its press is cancelled alone. An external-mode Run Pulse, a stim "
+    "test or a calibration ramp stops as STOP stops the laser: the controller closes "
+    "(shutters closed, output to 0 V), and Refresh Hardware reopens it.")
 #: How long a press of Run Pulse keeps its pulse armed, its shutter open,
 #: before it is let go unfired (Ben, 2026-10-02): the arm's own start wait,
 #: so the controller lets it go whatever happens to the window.
@@ -223,6 +228,12 @@ class _RunPulsePress:
             if self._handle is None:
                 return "armed later", None
             return "fire", self._handle
+
+    @property
+    def handle(self):
+        """The ArmedManualPulse once armed, else None."""
+        with self._lock:
+            return self._handle
 
     @property
     def clicked_at(self) -> Optional[float]:
@@ -377,6 +388,9 @@ class _LaserChannelTab(QWidget):
         self._refresh_controls = refresh_controls
         #: Run Pulse's press in internal mode, until its click or release.
         self._press: Optional[_RunPulsePress] = None
+        #: The press whose pulse is the panel's running operation, until it ends: what
+        #: Stop laser cancels (cancel_running_pulse).
+        self._operation_press: Optional[_RunPulsePress] = None
         self._controls_can_edit = True
         self._trace_streaming = False
         #: What the latest pulse, ramp or Clear did, shown after the stream state.
@@ -1227,6 +1241,8 @@ class _LaserChannelTab(QWidget):
             lambda: press.run(laser, laser_number))
         if started is False:
             press.not_armed()
+        else:
+            self._operation_press = press
 
     def _on_run_pulse_released(self) -> None:
         # Qt emits released before clicked. A press that ends with no click
@@ -1288,6 +1304,26 @@ class _LaserChannelTab(QWidget):
             handle.disarm()
         if self._refresh_controls is not None:
             self._refresh_controls()
+
+    def cancel_running_pulse(self) -> bool:
+        """Cancel this tab's running Run Pulse, if it is the panel's operation; whether it was.
+
+        Its operation's own cancel, the one a disarm or a close makes: its shutter closed,
+        then its output aborted; its thread then resets the output to its minimum. Made off
+        the Qt thread, as finish() makes a disarm's: the cancel waits on the driver.
+        """
+        press = self._operation_press
+        handle = None if press is None else press.handle
+        if handle is None:
+            return False
+        logger.warning("Laser %s: Stop laser cancels its Run Pulse", self._channel.channel_id.value)
+        threading.Thread(
+            target=handle.operation.cancel, name="laser_pulse_cancel", daemon=True).start()
+        return True
+
+    def forget_operation(self) -> None:
+        """The panel's operation ended: Stop laser has no pulse of this tab's to cancel."""
+        self._operation_press = None
 
     def _on_mode_tab_changed(self, _index: int) -> None:
         # The Pulse page, and Run Pulse with it, hidden mid-press: the
@@ -1682,7 +1718,16 @@ class LaserControlContent(ContentWidget):
         self._progress.setVisible(False)
         self._status_label = ElidedLabel("Laser controller not configured")
         self._status_label.setObjectName("LaserStatus")
+        # Shown while a laser operation runs (audit B7-06).
+        self._stop_laser_button = QPushButton("Stop laser")
+        self._stop_laser_button.setObjectName("stopLaserButton")
+        self._stop_laser_button.setToolTip(_STOP_LASER_TOOLTIP)
+        self._stop_laser_button.setStyleSheet(
+            "QPushButton { color: white; background-color: #b42318; font-weight: bold; }")
+        self._stop_laser_button.setVisible(False)
+        self._stop_laser_button.clicked.connect(self._stop_laser)
         footer_layout.addWidget(self._progress)
+        footer_layout.addWidget(self._stop_laser_button)
         footer_layout.addWidget(self._status_label, stretch=1)
         self._card_widget.footer.setContent(footer)
 
@@ -2119,8 +2164,40 @@ class LaserControlContent(ContentWidget):
     def _operation_thread_finished(self) -> None:
         self._operation_thread = None
         self._operation_worker = None
+        for tab in self._channel_tabs:
+            tab.forget_operation()
         self._progress.setVisible(False)
         self._set_running(False)
+
+    def _stop_laser(self) -> None:
+        """Stop laser: cancel the running laser operation and put the light out (B7-06).
+
+        A Run Pulse fired from its press is cancelled by its own operation's cancel, and the
+        laser stays connected. Anything else, an external-mode Run Pulse, a stim test or a
+        calibration ramp, is stopped as STOP stops the laser: its controller closed (shutters
+        closed, output to its minimum), and Refresh Hardware reopens it.
+        """
+        for tab in self._channel_tabs:
+            if tab.cancel_running_pulse():
+                self._set_status(
+                    "Stop laser: cancelling the pulse (shutter closed, output to its minimum)",
+                    is_error=False)
+                return
+        stop_laser = getattr(self._app_model, "stop_laser_for_operator_stop", None)
+        if stop_laser is None:
+            return
+        logger.warning("Stop laser pressed: closing the laser controller")
+
+        def run():
+            try:
+                stop_laser()
+            except Exception:
+                logger.exception("Stop laser failed; make the laser safe by hand")
+
+        threading.Thread(target=run, name="laser_stop", daemon=True).start()
+        self._set_status(
+            "Stop laser: closing the laser controller (shutters closed, output to 0 V); "
+            "Refresh Hardware reopens it", is_error=False)
 
     def _set_status(self, message: str, *, is_error: bool) -> None:
         if is_error:
@@ -2143,6 +2220,7 @@ class LaserControlContent(ContentWidget):
         self._status_label.setStyleSheet(_ERROR_STATUS_STYLE if is_error else "")
 
     def _set_running(self, is_running: bool) -> None:
+        self._stop_laser_button.setVisible(is_running)
         self._update_enabled_state(is_running=is_running)
 
     def _ramp_refusal(self, *, is_running: bool) -> str:

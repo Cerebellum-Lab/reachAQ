@@ -313,6 +313,9 @@ def test_home_after_a_stop_releases_the_latch_through_the_hardware_model(qapp, a
         content._refresh_enabled_state()
         QTest.mouseClick(_home_button(content), Qt.MouseButton.LeftButton)
         hardware._estop_record = {"reason": "operator STOP"}
+        # The first click holds the commands until its command shows up or the hold ends
+        # (B7-05); move_home is stubbed here, so nothing shows up.
+        content._end_click_hold()
         QTest.mouseClick(_home_button(content), Qt.MouseButton.LeftButton)
 
         assert calls == ["move_home", "home_after_estop"]
@@ -342,3 +345,139 @@ def test_manual_commands_wait_until_the_connect_has_configured_and_homed(qapp, a
         assert _home_button(content).isEnabled()
     finally:
         _released(content, hardware, qapp)
+
+
+# --- audit B7-04, B7-05: the manual commands follow the app's state, and a click holds them ---
+
+def _mock_panel(monkeypatch=None, *, status=None, session=None):
+    from unittest import mock
+
+    from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
+
+    app_model = mock.MagicMock()
+    app_model.status = status or AppModelStatus.RUNNING
+    app_model.session_recording_status = session or SessionRecordingStatus.READY
+    hardware = app_model.hardware
+    hardware.pellet_version = "2.4.0"
+    hardware.pellet_ready = True
+    hardware.pellet_commands_allowed = True
+    hardware.requires_connection = True
+    hardware.pending_tokens = []
+    hardware.last_position = None
+    hardware.motor_send_coordinates = Offset3DTuple(0.0, 0.0, 0.0)
+    hardware.pellet_status_timeout_engaged = False
+    return app_model, HardwareControlContent(app_model)
+
+
+def _button(content, text):
+    from PySide6.QtWidgets import QPushButton
+
+    return next(b for b in content.findChildren(QPushButton) if b.text() == text)
+
+
+_COMMANDS = ("Home", "Load", "Send", "Retract", "Release", "Cover")
+
+
+@pytest.mark.parametrize("prop, value, refused", [
+    ("STATUS", "calibration_3d", True),
+    ("STATUS", "calibration_dcs", True),
+    ("SESSION_RECORDING_STATUS", "arming", True),
+    ("SESSION_RECORDING_STATUS", "stopping", True),
+    ("SESSION_RECORDING_STATUS", "aborting", True),
+    ("SESSION_RECORDING_STATUS", "recording", False),
+])
+def test_manual_commands_follow_the_states_the_model_refuses_them_in(qapp, prop, value, refused):
+    from reachaq.app.model.app_model_status import AppModelStatus, SessionRecordingStatus
+
+    app_model, content = _mock_panel()
+    try:
+        assert all(_button(content, text).isEnabled() for text in _COMMANDS)
+        if prop == "STATUS":
+            app_model.status = AppModelStatus(value)
+        else:
+            app_model.session_recording_status = SessionRecordingStatus(value)
+        content._on_app_model_property_changed(getattr(app_model.Props, prop), value, None)
+
+        for text in _COMMANDS:
+            assert _button(content, text).isEnabled() is not refused, text
+        assert content._x_set_button.isEnabled() is not refused
+        # STOP never follows them.
+        assert content._stop_button.isEnabled()
+        if refused:
+            assert "wait for it to finish" in _button(content, "Send").toolTip()
+    finally:
+        content.deleteLater()
+        qapp.processEvents()
+
+
+def test_a_double_click_on_send_asks_for_one_send(qapp):
+    app_model, content = _mock_panel()
+    send = _button(content, "Send")
+    try:
+        QTest.mouseDClick(send, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(send, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
+
+        assert app_model.request_pellet_send.call_count == 1
+        assert not send.isEnabled()
+        assert content._stop_button.isEnabled()
+    finally:
+        content.deleteLater()
+        qapp.processEvents()
+
+
+def test_the_click_hold_ends_when_the_command_shows_up(qapp):
+    app_model, content = _mock_panel()
+    send = _button(content, "Send")
+    hardware = app_model.hardware
+    try:
+        QTest.mouseClick(send, Qt.MouseButton.LeftButton)
+        assert not send.isEnabled()
+
+        # The behaviour thread made the token: pending_tokens holds the commands now.
+        hardware.pending_tokens = ["token"]
+        content._on_hardware_model_property_changed(HardwareModel.PENDING_COMMAND_PROPERTY, "SEND", None)
+        assert not send.isEnabled()
+        hardware.pending_tokens = []
+        content._on_hardware_model_property_changed(HardwareModel.PENDING_COMMAND_PROPERTY, None, "SEND")
+
+        assert send.isEnabled()
+    finally:
+        content.deleteLater()
+        qapp.processEvents()
+
+
+def test_a_refused_click_releases_the_commands_after_the_hold(qapp, monkeypatch):
+    from reachaq.app.view import hardware_control_content as module
+
+    monkeypatch.setattr(module, "COMMAND_CLICK_HOLD_MS", 50)
+    app_model, content = _mock_panel()
+    send = _button(content, "Send")
+    try:
+        QTest.mouseClick(send, Qt.MouseButton.LeftButton)  # refused: no command shows up
+        assert not send.isEnabled()
+
+        QTest.qWait(300)
+
+        assert send.isEnabled()
+    finally:
+        content.deleteLater()
+        qapp.processEvents()
+
+
+def test_stop_stops_the_stage_and_the_laser(qapp):
+    import threading
+
+    from reachaq.app.model.hardware_model import OPERATOR_STOP_REASON
+
+    app_model, content = _mock_panel()
+    laser = threading.Event()
+    app_model.stop_laser_for_operator_stop.side_effect = laser.set
+    try:
+        QTest.mouseClick(content._stop_button, Qt.MouseButton.LeftButton)
+
+        app_model.hardware.estop.assert_called_once_with(OPERATOR_STOP_REASON)
+        assert laser.wait(5.0)
+    finally:
+        content.deleteLater()
+        qapp.processEvents()

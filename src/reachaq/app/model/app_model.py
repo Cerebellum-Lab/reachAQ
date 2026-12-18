@@ -435,6 +435,8 @@ _LASER_CALIBRATION_RAMP_END_WAIT_S = 2.0
 #: laser; the reset is refused, and the close raises, while the ramp still
 #: holds the output.
 _LASER_CONTROLLER_CLOSE_S = 15.0
+#: What LASER says once an operator STOP closed it (AppModel.stop_laser_for_operator_stop).
+_LASER_OPERATOR_STOP_REASON = "laser closed by STOP; Refresh Hardware reopens it"
 #: How long stopping acquisition, or closing, waits for a session to be
 #: stopped and saved before going on without it (Ben, 2026-11-23). Saving a
 #: 45-minute session took 15.5 s on christielab10.
@@ -968,6 +970,9 @@ def _phase_moves_pellet_target(document) -> bool:
 
 class AppModel(ObservableObject):
     status_file_path: ClassVar[Path] = Path("~/.config/reachAQ/running_status.env")
+    #: Set while an operator STOP closes the laser (stop_laser_for_operator_stop), so that the
+    #: disconnect it causes is told as the STOP's, not as unexpected.
+    _laser_closed_by_stop: ClassVar[bool] = False
 
     configuration_loaded_event: AppModelEvents.configuration_loaded_event
     on_error: AppModelEvents.on_error
@@ -9720,6 +9725,40 @@ class AppModel(ObservableObject):
             self._set_laser_status_after_close(
                 lambda refusal: (SubsystemState.FAILED, dict(error=refusal)) if refusal else None)
 
+    def stop_laser_for_operator_stop(self) -> None:
+        """Operator STOP: put every laser out now (operator_actions.operator_stop, audit B7-06).
+
+        Through the paths that already make the laser safe, never a direct NI write: an Idle
+        calibration ramp's own controller is closed as reachAQ's close closes it, and System
+        Mode's controller as Stop closes it (_close_laser_within_bound): shutters closed first,
+        any pulse, stim test or ramp cancelled, the analog output driven to its minimum, the
+        laser process ended. LASER is then FAILED, so that Refresh Hardware, or the next Run,
+        reopens it; a recording in progress is told the laser is gone, as for any laser loss.
+        Blocks for as long as the bounded close; call it off the Qt thread.
+        """
+        try:
+            if self._close_laser_calibration_controller(keep_error=False):
+                logger.warning("STOP closed the laser calibration controller; its ramp ends")
+        except Exception:
+            logger.exception("STOP: closing the laser calibration controller failed")
+        if not self._laser.is_connected:
+            return
+        logger.warning("STOP: closing the laser controller (%s)", _LASER_OPERATOR_STOP_REASON)
+        self._laser_closed_by_stop = True
+        try:
+            try:
+                self._laser.stop_direct_trigger_receiver()
+            except Exception:
+                logger.exception("STOP: stopping the direct laser trigger receiver failed")
+            self._close_laser_within_bound("STOP goes on")
+        finally:
+            self._laser_closed_by_stop = False
+        if self._acquisition.started and not self._acquisition.stopping:
+            # Not left STOPPED, which Refresh Hardware does not retry.
+            self._set_laser_status_after_close(
+                lambda refusal: (SubsystemState.FAILED,
+                                 dict(error=refusal or _LASER_OPERATOR_STOP_REASON)))
+
     def _close_laser_within_bound(self, going_on: str) -> None:
         """Close System Mode's laser controller, waiting for it with a bound.
 
@@ -12423,7 +12462,9 @@ class AppModel(ObservableObject):
                 and current is not None
                 and current.state is SubsystemState.READY
             ):
-                reason = "laser controller disconnected unexpectedly"
+                reason = (
+                    _LASER_OPERATOR_STOP_REASON if self._laser_closed_by_stop
+                    else "laser controller disconnected unexpectedly")
                 self._set_subsystem_status(
                     SubsystemId.LASER,
                     SubsystemState.FAILED,

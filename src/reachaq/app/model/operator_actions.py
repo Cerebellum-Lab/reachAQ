@@ -87,7 +87,8 @@ def manual_command_refusal(app_model) -> Optional[str]:
     """Why Hardware Control's manual commands (Home, Set, the Compound Move buttons) are
     unavailable now, or None: the panel's own rule. They need the board connected, its
     connect finished (configured and homed), a firmware that accepts commands, and no
-    command still in flight. STOP is never refused."""
+    command still in flight, and no calibration or session start or stop running
+    (manual_command_state_refusal). STOP is never refused."""
     hardware = app_model.hardware
     if not hardware.pellet_version:
         return "the pellet board is not connected"
@@ -97,7 +98,64 @@ def manual_command_refusal(app_model) -> Optional[str]:
         return "the pellet board's firmware does not accept commands; see Hardware Status"
     if hardware.pending_tokens:
         return "a pellet command is still running; wait for it (reachaq-ctl status shows pendingTokens)"
+    return manual_command_state_refusal(app_model)
+
+
+#: App states that move the stage, or sequence the pellet board, by themselves: a manual
+#: command, which skips the pellet machine's conditions (force=True), would interleave with
+#: them (audit B7-04).
+_STAGE_BUSY_APP_STATUSES = {
+    AppModelStatus.CALIBRATION_3D: "3D calibration is moving the stage",
+    AppModelStatus.CALIBRATION_DCS: "the DCS calibration is moving the stage",
+}
+_STAGE_BUSY_SESSION_STATUSES = {
+    SessionRecordingStatus.ARMING: "the session is starting",
+    SessionRecordingStatus.STOPPING: "the session is stopping",
+    SessionRecordingStatus.ABORTING: "the session is being aborted",
+}
+
+
+def manual_command_state_refusal(app_model) -> Optional[str]:
+    """Why the manual commands are unavailable in the app's current state, or None.
+
+    Refused while 3D calibration or the DCS calibration runs, and while a session arms, stops
+    or aborts: each runs its own stage or pellet sequence (audit B7-04). A running recording
+    keeps them: Send then delivers the protocol's trial (AppModel.request_pellet_send)."""
+    status = getattr(app_model, "status", None)
+    if status in _STAGE_BUSY_APP_STATUSES:
+        return f"{_STAGE_BUSY_APP_STATUSES[status]}; wait for it to finish"
+    session = getattr(app_model, "session_recording_status", None)
+    if session in _STAGE_BUSY_SESSION_STATUSES:
+        return f"{_STAGE_BUSY_SESSION_STATUSES[session]}; wait for it to finish"
     return None
+
+
+def operator_stop(app_model) -> bool:
+    """STOP, from either STOP button: make the stage and the laser safe with one press.
+
+    The stage first: every pellet axis ESTOPped now (HardwareModel.estop, fire-and-forget and
+    bounded, so a hung board does not hang the caller). Then the laser, on a thread of its own:
+    its controller closed as System Mode's Stop closes it (shutters closed, any pulse or ramp
+    cancelled, analog output to its minimum), which can take seconds (AppModel.
+    stop_laser_for_operator_stop, audit B7-06). Whether the stage STOP was sent."""
+    from reachaq.app.model.hardware_model import OPERATOR_STOP_REASON
+
+    logger.notice("User-control: STOP pressed")
+    try:
+        sent = bool(app_model.hardware.estop(OPERATOR_STOP_REASON))
+    except Exception:
+        logger.exception("STOP: the pellet ESTOP failed")
+        sent = False
+    stop_laser = getattr(app_model, "stop_laser_for_operator_stop", None)
+    if stop_laser is not None:
+        def put_laser_out():
+            try:
+                stop_laser()
+            except Exception:
+                logger.exception("STOP: putting the laser out failed; make the laser safe by hand")
+
+        threading.Thread(target=put_laser_out, name="OperatorStop-laser", daemon=True).start()
+    return sent
 
 
 def stage_home(app_model) -> Optional[UUID]:
