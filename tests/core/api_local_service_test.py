@@ -144,6 +144,44 @@ def test_late_command_result_goes_to_the_requesting_client(service):
             other.wait_response("s2", timeout=0.3)
 
 
+def test_a_nonce_pending_for_one_client_is_refused_for_another(service):
+    # B6-05: B must not take over A's final response by reusing A's nonce.
+    service.command_request_delegate = lambda request: _respond(
+        request, ApiCommandRequestResult.PENDING_WITH_NOTIFICATION)
+    with ApiClient(port=service.port) as a, ApiClient(port=service.port) as b:
+        assert a.request("START_ACQUISITION", nonce="n1")["result"] == "pending_with_notification"
+        refused = b.request("GET_STATUS", nonce="n1")
+        assert refused["result"] == "failed"
+        assert refused["errorCode"] == "command_error"
+        assert "already in use" in refused["errorMessage"]
+        service.send_command_result(_respond(_Req("n1", ApiCommand.START_ACQUISITION)))
+        assert a.wait_response("n1")["result"] == "success"
+        with pytest.raises(Exception):
+            b.wait_response("n1", timeout=0.3)
+
+
+def test_a_reply_that_cannot_be_encoded_still_gets_an_answer(service):
+    # B6-25: a malformed delegate reply is reported, and the connection stays usable.
+    calls = []
+
+    def delegate(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return dataclasses.replace(_respond(request), result="not a result")
+        return _respond(request)
+
+    service.command_request_delegate = delegate
+    with ApiClient(port=service.port) as client:
+        rsp = client.request("GET_STATUS", nonce="bad")
+        assert rsp["result"] == "exception"
+        assert rsp["errorCode"] == "system_error"
+        assert client.request("GET_STATUS", nonce="good")["result"] == "success"
+
+
+class _Req:
+    def __init__(self, nonce, command):
+        self.nonce, self.command = nonce, command
+
 def test_busy_port_leaves_the_service_stopped(service):
     second = create_api_service(ApiOptions(port=service.port))
     assert second.start() is False
