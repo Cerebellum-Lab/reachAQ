@@ -55,8 +55,8 @@ from reachaq.app.model.dcs_calibration import (ARMS_NOT_SET, DEFAULT_DCS_DURATIO
 from reachaq.app.model.dcs_state import DcsState
 from reachaq.app.model.operator_actions import (add_refresh_listener, begin_nidaq_discovery,
                                                 end_nidaq_discovery, hardware_refresh_refusal,
-                                                refresh_hardware, refresh_in_progress,
-                                                remove_refresh_listener)
+                                                operator_stop, refresh_hardware,
+                                                refresh_in_progress, remove_refresh_listener)
 from reachaq.app.model.helpers import get_config_location
 from reachaq.app.model.calibration_geometry import camera_serial, match_cameras
 from reachaq.app.model.handle_3d_calibration import capture_reference_entry, make_3d_calib
@@ -71,6 +71,7 @@ from reachaq.app.view.calibration_dialog import (CalibrationDialog, CalibrationR
 from reachaq.app.view.calibration_library_view import CalibrationLibraryView
 from reachaq.app.view.main_content import MainContent
 from reachaq.app.view.multi_selection_menu import MultiSelectionMenu
+from reachaq.app.view.stop_window import StopWindow
 from reachaq.app.view.ui_availability import calculate_ui_availability
 from reachaq.app.view.nidaq_monitor_window import NidaqMonitorWindow
 from reachaq.app.view.nidaq_port_configuration_dialog import NidaqPortConfigurationDialog
@@ -241,6 +242,9 @@ class MainWindow(QMainWindow):
             self.setContentsMargins(0, 0, 0, 0)
 
             self.main_content = MainContent(app_model)
+            # Outside this window's layout, so nothing in it hides or covers STOP, and it
+            # takes clicks while a modal dialog is open (audit B7-01 to B7-03).
+            self._stop_window = StopWindow(lambda: operator_stop(app_model), user_preferences)
 
             self._create_actions()
             self.main_content.set_hardware_refresh_action(self.refresh_hardware_action)
@@ -1163,6 +1167,7 @@ class MainWindow(QMainWindow):
             logging.getLogger().removeHandler(status_log_handler)
             status_log_handler.close()
         self.main_content.close()
+        self._stop_window.close_for_exit()
         dialogs = self._open_dialogs
         self._open_dialogs = []
         for dialog in dialogs:
@@ -1315,6 +1320,14 @@ class MainWindow(QMainWindow):
             abandoned = True
         logger.error("the GUI thread did not start the capture stop within %.0f s; closing without it", timeout)
         return False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Once, with the main window: placed on its screen, then always shown.
+        stop_window = self._stop_window
+        if not stop_window.isVisible() and not self._closing:
+            stop_window.place(self)
+            stop_window.show()
 
     def closeEvent(self, event):
         logger.debug("received closeEvent: %s", event)

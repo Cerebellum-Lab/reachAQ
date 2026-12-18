@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Union
 
-from PySide6.QtCore import QByteArray, QCoreApplication, QRect, QSettings
+from PySide6.QtCore import QByteArray, QCoreApplication, QPoint, QRect, QSettings
 
 from reachaq.core import ObservableObject
 from reachaq.core.logging import get_verbose_logger
@@ -218,6 +218,23 @@ class UserPreferences(ObservableObject):
     @right_panel_state.setter
     def right_panel_state(self, value: str) -> None:
         self._settings.setValue("ui/panels/right_side_state", str(value))
+
+    @property
+    def stop_window_position(self) -> Optional[QPoint]:
+        """Where the operator left the STOP window, or None: it then opens in its default place.
+
+        Written only once the operator moves it (StopWindow.moveEvent), so a preferences file
+        of a version without the window never holds the key unless it was moved."""
+        try:
+            value = self._settings.value("ui/stop_window_position")
+        except Exception as exc:
+            logger.warning("Could not read ui/stop_window_position from the preferences: %s", exc)
+            return None
+        return QPoint(value) if isinstance(value, QPoint) else None
+
+    @stop_window_position.setter
+    def stop_window_position(self, value: QPoint) -> None:
+        self._settings.setValue("ui/stop_window_position", QPoint(value))
 
     @property
     def right_panel_detached_geometry(self) -> QRect:
