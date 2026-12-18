@@ -76,10 +76,14 @@ class FirmwareCompatibilityPolicy:
         path = Path(path) if path else Path(__file__).with_name(POLICY_FILE)
         with path.open("r", encoding="utf-8") as stream:
             record = yaml.safe_load(stream) or {}
+        if not isinstance(record, dict):
+            raise ValueError("Pellet firmware compatibility policy must be a mapping")
         if record.get("schema_version") != 1:
             raise ValueError("Unsupported pellet firmware compatibility schema")
         entries = {}
         for item in record.get("versions", ()):
+            if not isinstance(item, dict):
+                raise ValueError("Pellet firmware compatibility policy versions must be mappings")
             version = str(item.get("version", "")).strip()
             if not version or version in entries:
                 raise ValueError("Firmware policy versions must be nonempty and unique")
@@ -145,7 +149,9 @@ class FirmwareCompatibilityPolicy:
         required = tuple(entry.get("required_capabilities", ()))
         missing = tuple(name for name in required if name not in reported)
         expected_wire = int(entry.get("wire_schema_version", 0))
-        if wire_schema_version not in (None, 0, expected_wire):
+        # Only an unreported schema passes unchecked: 0 is the decoder's default,
+        # not a schema a physical board qualified with (B5-22).
+        if wire_schema_version is not None and wire_schema_version != expected_wire:
             return FirmwareCompatibility(
                 version=version,
                 supported=False,
@@ -204,6 +210,8 @@ class IoModuleCompatibilityPolicy:
         path = Path(path) if path else Path(__file__).resolve().with_name(IO_MODULE_POLICY_FILE)
         with path.open("r", encoding="utf-8") as stream:
             record = yaml.safe_load(stream) or {}
+        if not isinstance(record, dict):
+            raise ValueError("IO module firmware compatibility policy must be a mapping")
         if record.get("schema_version") != 1:
             raise ValueError("Unsupported IO module firmware compatibility schema")
         if record.get("board_type") != "io_module":
@@ -211,6 +219,8 @@ class IoModuleCompatibilityPolicy:
         images = []
         names = set()
         for item in record.get("images") or ():
+            if not isinstance(item, dict):
+                raise ValueError("IO module firmware policy images must be mappings")
             name = str(item.get("image", "")).strip()
             if not name or name in names:
                 raise ValueError("IO module firmware policy images must be nonempty and unique")

@@ -479,3 +479,34 @@ def test_the_emulator_version_still_matches():
         "emulator v0.1.0", emulation=True)
     assert result.version == "0.1.0"
     assert result.commands_allowed
+
+
+def test_a_physical_board_reporting_wire_schema_zero_is_refused():
+    # 0 is the decoder default, not schema 1 (B5-22). The emulator's own entry
+    # is schema 0 and still matches.
+    policy = FirmwareCompatibilityPolicy.load()
+
+    result = policy.evaluate("Pellet: 2.4.0", wire_schema_version=0, capabilities=0x217)
+
+    assert not result.commands_allowed
+    assert "Wire schema 0" in result.reason
+    assert policy.evaluate("0.1.0", wire_schema_version=0, emulation=True).commands_allowed
+
+
+@pytest.mark.parametrize("text", ["- just\n- a list\n", "schema_version: 1\nversions: [2.4.0]\n"])
+def test_a_malformed_pellet_policy_is_a_value_error(tmp_path, text):
+    path = tmp_path / "policy.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="policy"):
+        FirmwareCompatibilityPolicy.load(path)
+
+
+@pytest.mark.parametrize("text", ["- just\n- a list\n",
+                                  "schema_version: 1\nboard_type: io_module\nimages: [x]\n"])
+def test_a_malformed_io_module_policy_is_a_value_error(tmp_path, text):
+    path = tmp_path / "policy.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="policy"):
+        IoModuleCompatibilityPolicy.load(path)
