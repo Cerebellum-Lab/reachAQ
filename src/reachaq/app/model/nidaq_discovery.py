@@ -182,6 +182,10 @@ def discover_nidaq_devices() -> Tuple[Tuple[NidaqDevicePorts, ...], Optional[str
         error = "NI-DAQmx discovery timed out while probing devices."
         _log_discovery_result(tuple(), error, started)
         return tuple(), error
+    except OSError as exc:
+        error = f"NI-DAQmx discovery could not start its probe process: {exc}"
+        _log_discovery_result(tuple(), error, started)
+        return tuple(), error
 
     if completed.returncode != 0:
         stderr = completed.stderr.strip()
