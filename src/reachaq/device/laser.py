@@ -67,6 +67,12 @@ class LaserPulseTrain:
     def __post_init__(self):
         object.__setattr__(self, "channel_id", normalize_laser_channel_id(self.channel_id))
         object.__setattr__(self, "trigger_edge", self.trigger_edge.lower())
+        for name in ("amplitude_volts", "duration_ms", "baseline_ms", "post_stim_ms", "frequency_hz",
+                     "pmt_shutter_open_delay_ms", "pmt_shutter_close_delay_ms",
+                     "trigger_output_pulse_ms", "timing_trigger_output_pulse_ms"):
+            value = getattr(self, name)
+            if value is not None and not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number")
         if self.duration_ms <= 0:
             raise ValueError("duration_ms must be positive")
         if self.baseline_ms < 0:
@@ -253,6 +259,8 @@ class LaserDiodePowerCurve:
         object.__setattr__(self, "points", points)
 
     def command_for_diode_voltage(self, target_diode_volts: float) -> float:
+        if not math.isfinite(target_diode_volts):
+            raise ValueError(f"target diode voltage {target_diode_volts} V is not a finite number")
         if target_diode_volts < self.points[0].diode_volts or target_diode_volts > self.points[-1].diode_volts:
             raise ValueError(
                 f"target diode voltage {target_diode_volts} V is outside calibration range "
