@@ -227,15 +227,17 @@ def validate_closed_video(
         "writer": writer_count,
         "timestamps": timestamp_count,
     }
-    if len(set(counts.values())) > 1:
-        warnings.append(
-            "camera frame counts disagree: "
-            + ", ".join(f"{name}={value}" for name, value in counts.items())
-        )
     if decoded_count <= 0 and not failure:
         failure = "closed video contains zero decodable frames"
     if timestamp_count <= 0 and not failure:
         failure = "camera timestamp file contains zero rows"
+    if len(set(counts.values())) > 1 and not failure:
+        # Frame N no longer matches timestamp row N, so the video cannot be
+        # used as recorded (B5-04). No rig recording since 2026-11 differed.
+        failure = (
+            "camera frame counts disagree: "
+            + ", ".join(f"{name}={value}" for name, value in counts.items())
+        )
 
     return ClosedVideoValidation(
         video_path=video_path.as_posix(),
