@@ -30,6 +30,17 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Fixed
 
+- **Motor Configuration Save in the pellet delivery tool keeps the motor's settings.** Save
+  built a new configuration from the form, so it dropped the axis's travel limit and ack
+  timeout (the host's travel clamp fell back to 36.5 mm until the next connect), and a Save made
+  before the selected motor's settings were read back wrote the previous motor's values, or
+  zeros. Save now starts from the configuration read back for that motor and changes only the
+  fields edited in the form. It stays disabled until the read-back arrives, a late read-back for
+  another motor is ignored, and a zero velocity, acceleration, homing velocity, micro step or
+  steps/revolution value, or a servo minimum position not below its maximum, is refused with a
+  message instead of being sent. A micro step value the list does not offer, such as 128, is
+  shown and kept instead of making Save fail.
+  (Audit B12-01.)
 - **A refresh after animal metadata setup applies the new column mapping.** Running setup again
   (to fix the RFID, tag or name column, or to toggle skipping animals without an RFID) and then
   refreshing before the source file changed reported the cache as unchanged and kept the old
