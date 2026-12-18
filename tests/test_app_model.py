@@ -408,6 +408,49 @@ def test_protocol_automatic_shift_updates_future_absolute_target(app_model, tmp_
     assert controller.accepted_target == (11.0, 20.0, 30.0)
 
 
+def test_protocol_automatic_shift_keeps_each_lane_to_its_own_target(app_model, tmp_path):
+    # B5-03: one controller served every lane, so a right-lane row was
+    # compiled at the left lane's target.
+    app_model._trial_protocol_repository = TrialProtocolRepository(tmp_path)
+    app_model.save_ordered_protocol(TrialProtocolDocument(
+        protocol_id="automatic",
+        name="Automatic",
+        trial_count=2,
+        defaults=ProtocolPatch.from_mapping({
+            "enabled": True,
+            "position_mode": "reach_derived_automatic",
+            "automatic_window_size": 1,
+        }),
+    ))
+    app_model._selected_animal = SimpleNamespace(
+        pellet_x=0.0, pellet_y=0.0, pellet_z=0.0, target_y_limit=None,
+    )
+    delivery = app_model.behavior.algorithm.active_config.pellet_delivery
+    delivery.lane_left_offset_dcs = (-4.0, 0.0, 0.0)
+    delivery.lane_right_offset_dcs = (4.0, 0.0, 0.0)
+    left = app_model._trial_protocol_schedule.row(1).from_record({
+        **app_model._trial_protocol_schedule.row(1).to_record(),
+        "position_lane": "left",
+    })
+    right = app_model._trial_protocol_schedule.row(2).from_record({
+        **app_model._trial_protocol_schedule.row(2).to_record(),
+        "position_lane": "right",
+    })
+    on_target = SimpleNamespace(reaches=(ReachTrajectory(
+        start_perf=1.0, closest_perf=1.1, end_perf=1.2,
+        closest_offset=(1.5, -3.0, 1.0), consumed=False,
+    ),))
+
+    assert app_model._update_protocol_automatic_shift(on_target, SimpleNamespace(
+        trial_id=1, attempt_label="1.1",
+        protocol_context={"trial_row": left.to_record()},
+    ))
+
+    assert app_model._automatic_shift_controller(left).accepted_target == (
+        -4.0, 0.0, 0.0)
+    assert app_model._automatic_shift_controller(right).latest is None
+
+
 def test_protocol_automatic_shift_reads_the_target_the_trial_ran_at(app_model, tmp_path):
     app_model._trial_protocol_repository = TrialProtocolRepository(tmp_path)
     app_model.save_ordered_protocol(TrialProtocolDocument(

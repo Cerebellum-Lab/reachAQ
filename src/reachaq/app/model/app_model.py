@@ -7690,11 +7690,14 @@ class AppModel(ObservableObject):
                 "Unknown automatic shift policy: "
                 f"{row.automatic_shift_policy_id}"
             )
+        # One controller per lane: its targets are absolute DCS around that
+        # lane's baseline, so sharing one sent rows to another lane (B5-03).
         key = (
             row.automatic_shift_policy_id,
             base_policy.revision,
             row.automatic_window_method.value,
             row.automatic_window_size,
+            row.position_lane.value,
         )
         controller = self._automatic_protocol_shifts.get(key)
         if controller is None:
