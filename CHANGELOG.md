@@ -30,6 +30,12 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Fixed
 
+- **A refresh after animal metadata setup applies the new column mapping.** Running setup again
+  (to fix the RFID, tag or name column, or to toggle skipping animals without an RFID) and then
+  refreshing before the source file changed reported the cache as unchanged and kept the old
+  mapping's RFIDs. The refresh now compares the records it read with the cached ones, so a new
+  mapping replaces the cache; an unchanged file read through the same mapping is still skipped.
+  The cache format is unchanged. (Audit B8-01.)
 - **One camera late to a Stop no longer ends live inference's view of later recordings.** A
   live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
   left the hand-off broken for the rest of the System Mode run: no later recording told live
