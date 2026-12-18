@@ -263,3 +263,17 @@ def test_row_post_clear_delay_bounds_are_enforced():
             "cue_lock_timing": False,
             "cue_post_clear_delay_ms": MAX_POST_CLEAR_DELAY_MS + 1,
         })
+
+
+def test_the_post_clear_delay_starts_no_earlier_than_the_last_block():
+    # A clear gate's observed_at is its oldest contributing observation, which
+    # can predate the evaluation that last saw the block. The delay counts from
+    # the later of the two, so Tone 2 cannot come up early (B5-13).
+    policy = _policy(lock_timing=False, post_clear_delay_ms=300)
+    policy.start(100.0, 900)
+    policy.evaluate(101.4, CueGateState(observed_at=101.4, pellet_present=False))
+
+    waiting = policy.evaluate(101.5, _clear(101.1))
+
+    assert waiting.decision is CueDecision.WAIT
+    assert waiting.remaining_seconds == pytest.approx(0.2)
