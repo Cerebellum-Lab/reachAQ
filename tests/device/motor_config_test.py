@@ -113,3 +113,11 @@ def test_a_target_a_rounding_error_past_a_limit_is_inside():
     assert stepper_travel_refusal("x", -1e-9, config) is None
     assert stepper_travel_refusal("x", 35.00001, config) is not None
     assert stepper_travel_refusal("x", -0.00001, config) is not None
+
+
+
+@pytest.mark.parametrize("loaded", [None, [], "text"])
+def test_an_empty_or_non_mapping_motor_file_is_refused_with_a_clear_error(loaded):
+    # B2-10: an empty motor_config.yaml failed the connect with AttributeError on None.get.
+    with pytest.raises(ValueError, match="motor configuration"):
+        MotorConfigurationFile.from_yaml_dict(loaded, source=None)

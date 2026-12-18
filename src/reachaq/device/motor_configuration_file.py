@@ -116,6 +116,8 @@ class MotorConfigurationFile(MotorConfigurations):
         """
         items_loaded = []
 
+        if not isinstance(yaml_dict, dict):
+            raise ValueError(f"the motor configuration is empty or not a mapping ({type(yaml_dict).__name__})")
         pellet_dct: Dict = yaml_dict.get("pellet", {})
         switch = pellet_dct.get("profile_ack_deadlines", True)
         if not isinstance(switch, bool):
