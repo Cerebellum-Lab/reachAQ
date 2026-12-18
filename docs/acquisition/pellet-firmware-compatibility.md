@@ -75,6 +75,10 @@ conda run -n reachaq python -c "import reachaq.app.model.firmware_compatibility 
 The hardware refresh reports `controller connection failed`, CAN safety
 shutdown starts, and the log names the reason:
 
+- `Firmware version '<reported>' is not a release version (X.Y.Z)`: the board
+  reported something other than a plain release, such as `2.4.0-dirty` or
+  `2.4.0-rc1`. Boards report three numbers, so this means a development build or
+  a host fault; reflash a listed release.
 - `Firmware version has not been explicitly qualified (detected=X.Y.Z)`: the
   checkout reachAQ runs from does not list that version. Run `reachaq-sync`,
   restart reachAQ, and check again; if the version is still unlisted, reflash a

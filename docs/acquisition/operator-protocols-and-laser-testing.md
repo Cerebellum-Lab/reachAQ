@@ -35,6 +35,12 @@ prompts and save into the profile library.
 - **New tone** — profile id, frequency, duration.
 - **New auto shift** — the automatic pellet-shift policy.
 
+If `stimulus_profiles.json` cannot be read (written by a newer reachAQ, or
+damaged), the Protocol tab says so and every profile edit is refused, so the file
+is never replaced by the defaults. A copy is kept beside it as
+`stimulus_profiles.unreadable-<date>.json`. Fix or move the file aside, then load
+the configuration again.
+
 A laser pulse profile is not made here. Build it on the **Pulse Builder** tab
 in **Laser Control** — see Part 2. A profile there is the pulse train and
 nothing else; which laser fires it, and how, is chosen later, wherever the
@@ -162,6 +168,9 @@ it appears in the Session protocol dropdown like any other.
 - **Recompiling replaces in place.** The compiled protocol keeps the
   experiment's identifier and its revision increments, so you do not accumulate
   copies.
+- **A compile never replaces a protocol it did not make.** Creating or
+  compiling an experiment is refused when a protocol with the same identifier
+  exists that was not compiled from it. Choose another experiment identifier.
 
 ---
 
@@ -331,8 +340,8 @@ refused, never as fired. Its time is the host's, taken just before the
 output's start, or as Run Pulse calls the laser controller with *external*,
 so the output starts at or after it. A press that is disarmed fired nothing,
 and is not recorded. A pulse fired while
-no session records is not recorded. Test stim stays refused while a session is
-recording.
+no session records is not recorded. Test stim is refused unless the session is
+Ready: while it records, arms, stops, analyzes or aborts.
 
 Stopping System Mode, or closing reachAQ, while a Run Pulse train is still
 running closes the shutters first, then cancels the train. A cancel, this
@@ -422,7 +431,7 @@ these lines, and this path has not yet been run on its hardware.
 
 Pick a profile in **Profile:**. Then, in the **Test stim** section below Run
 Pulse, pick a route in **Route:** and press **Test stim**. It is available
-once the system is running, and refused while a session records.
+once the system is running, and refused unless the session is Ready.
 
 **Route:** offers:
 

@@ -6,6 +6,37 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **An unreadable `stimulus_profiles.json` is no longer overwritten by the next profile edit.**
+  A file from a newer version (after a rollback), with an unknown field, or cut off, left the
+  defaults in memory, and the first tone, laser or automatic-shift edit saved them over every
+  stored profile. Edits are now refused while the file cannot be read, the Protocol tab shows
+  the error, and a copy is kept as `stimulus_profiles.unreadable-<date>.json`.
+- **`Sliding last X` automatic shift settles instead of oscillating.** Reaches made before a
+  shift were applied again on top of it; each reach is now kept as an absolute hand position,
+  using the target its trial ran at. `Legacy batch` results are unchanged.
+- **Each pellet lane has its own automatic-shift history.** Left and right reach-derived rows
+  sharing a policy shared one target, so a row could be presented at the other lane's position.
+- **A camera whose video, writer and timestamp counts disagree is incomplete.** It was saved
+  complete with a warning. The session is now incomplete and the operator sees **Camera
+  recording incomplete**. No christielab10 recording since 2026-11-01 had a mismatch.
+- **The automatic quick validation waits for a running manual validation** instead of being
+  skipped with a log line; the session then gets its `validation/quick.json`. The validation
+  state gains `queued_session_path`.
+- **A firmware version with a build suffix is not the qualified release.** `2.4.0-dirty`,
+  `-rc1` or `v2.4.0-3-g...` passed as `2.4.0`; they are now refused and shown as reported.
+  Boards report three numbers, so released firmware is unaffected.
+- **Compiling an experiment never replaces a protocol it did not make.** Creating or compiling
+  an experiment whose identifier is taken by a hand-built protocol is refused.
+- **One failing notification observer no longer stops the others.** A camera whose command
+  queue had closed kept every later camera from getting ENABLE or DISABLE_RECORDING. An
+  observer may now also add or remove observers, or post, without deadlocking.
+- **"Frames acquired" and "% inferenced" follow the posed cameras**, not the 900 Hz stimCam in
+  stimulation mode. Its dropped frames still count.
+- **The bench stim test is refused unless the session is Ready.** It could fire while a
+  session armed, stopped, analyzed or aborted.
+
 ## [4.4.0] - 2026-12-17
 
 ### Added

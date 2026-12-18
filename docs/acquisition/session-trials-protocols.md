@@ -87,7 +87,10 @@ Automatic positioning is mutually exclusive with fixed XYZ. `Legacy batch`
 matches the retained nonoverlapping autotrainer window; `Sliding last X`
 recomputes after every eligible reach once X results exist. Both use the retained
 diamond/triangle coordinate owner and resolve an absolute target, so retries
-cannot move twice. Before X reaches, the calibrated lane baseline is retained.
+cannot move twice. Each reach is kept as an absolute hand position (its offset
+plus the target its trial ran at), so a reach made before a shift is not applied
+again after it. Each lane (center, left, right) has its own history and target.
+Before X reaches, the calibrated lane baseline is retained.
 Automatic-shift policies are named, versioned reusable profiles. Each profile
 freezes its eligible success/failure outcomes, mean or median reduction, desired
 reach offset, per-axis deadbands, maximum update, maximum absolute displacement,

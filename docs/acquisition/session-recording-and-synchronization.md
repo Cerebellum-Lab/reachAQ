@@ -260,10 +260,12 @@ After all enabled writers acknowledge closure, ReachAQ validates camera videos i
 parallel. Each `ffprobe` count has a 30-second deadline; a timeout becomes a retained
 source failure rather than entering an unbounded decoder fallback. ReachAQ compares
 the decoded frame count with both the writer-reported count and timestamp rows. A
-count mismatch is a structured warning containing the camera role/serial and
-all three counts. The first writer exception and total writer-error count are
-preserved. An unreadable or zero-frame video marks the source and session
-incomplete, but every file and diagnostic is retained.
+count mismatch is a source failure naming all three counts: frame N of the video
+no longer matches timestamp row N, so the camera and the session are incomplete
+and the operator gets the **Camera recording incomplete** alert. The first writer
+exception and total writer-error count are preserved; writer errors with matching
+counts stay a warning. An unreadable or zero-frame video also marks the source
+and session incomplete. Every file and diagnostic is retained.
 
 Stop also starts a 30-second writer-acknowledgement watchdog. Expiry reports a
 persistent lifecycle/data diagnostic but does not delete files, disconnect hardware,
