@@ -90,6 +90,68 @@ All notable changes to reachAQ are recorded here. The format follows
   (Audit B7-03.)
 - **A double-click on Send sent two pellets.** After a click, the manual commands stay disabled
   until the command shows as in progress, or for 1 s if it was refused. (Audit B7-05.)
+- **Non-finite numbers are refused where they used to be taken.** A NaN or infinite stage
+  target, laser voltage or pulse-train field, saved training-plan progress, stimulus trigger
+  offset, recording duration limit or stop drain timeout is refused with an error instead of
+  moving, firing or never triggering. A hand-edited stimulus trigger category whose `enabled` is
+  not `true` or `false` (`"false"` counted as enabled), an automatic-shift `window_size` that is
+  not a whole number, and a fractional `capture_binning`, `hbin` or `vbin` are refused rather
+  than coerced. Files the app writes are unaffected. (Audit B2-06, B2-07, B2-11, B2-12, B5-14,
+  B5-15, B5-32, B5-33, B5-35.)
+- **An empty motor configuration file is refused with a clear error** instead of an unrelated
+  one. (Audit B2-10.)
+- **Pellet ACKs nobody is waiting for are passed on** to the other listeners instead of being
+  swallowed while a command waits for its own. (Audit B2-05.)
+- **An intertrial detection that cannot start ends that trial's analysis as failed** instead of
+  leaving it waiting. (Audit B2-08.)
+- **The NI-DAQ signal stream starts and stops cleanly.** A start while the worker is still
+  stopping is refused with a warning (`... still stopping`); the startup timeout counts from the
+  worker's launch; a worker that survives terminate is killed; worker log lines never block it.
+  The level poll no longer opens the device while a stream is starting, the wiring test also
+  stops a stream that is still starting, and a test tone that fails is reported instead of
+  raised. (Audit B3-06, B3-11, B3-12, B3-13, B3-15,
+  B3-16, B3-17.)
+- **Turning a second laser trace on no longer replays samples into the first.** (Audit B3-07.)
+- **`validate_laser_hardware` refuses to run beside the application**, as other hardware tools
+  do. (Audit B3-18.)
+- **NI-DAQ discovery and the channel plan.** A probe that cannot be started is a discovery error;
+  a trigger readback on an output terminal is refused however its name is spelled (`/Dev1/...`
+  or `dev1/...`); the monitor survey notes digital lines on ports it does not show. (Audit
+  B3-19, B3-21, B3-22.)
+- **Live pose.** A live pose older than the last one delivered is dropped instead of being
+  passed on after the newer one. Setting the project no longer waits forever for a pose
+  result process that died; it gives up after 10 s. A body part the pose model lacks is missing
+  in live 3D instead of taking the last part's position. (Audit B4-05, B4-07, B4-10.)
+- **A 3D calibration index with a field of the wrong type is skipped** like any damaged index,
+  instead of stopping the search through the remaining ones. (Audit B4-08.)
+- **Hardware status.** A GPU query that cannot be started shows as an error entry instead of
+  escaping the hardware scan. (Audit B4-17.)
+- **Tone 2's post-clear delay can no longer start before the block it follows** in unlocked cue
+  timing, so Tone 2 could come up to 0.5 s early. (Audit B5-13.)
+- **One unreadable posed-frames file loses only its own camera's count** in the session's exact
+  counts. (Audit B5-16.)
+- **A compiled experiment protocol names the experiment revision the compile saved**, the only
+  one kept, not the one before it. (Audit B5-18.)
+- **3D calibration capture.** A reference capture that fails part way leaves no reference
+  images, so the calibration no longer ships one camera's while the log says there are none.
+  Every capture teardown step runs and the cameras' configurations are always restored, and an
+  error there no longer hides the capture's own. (Audit B5-19, B5-20.)
+- **A physical pellet board reporting wire schema 0 is refused.** 0 is what an unanswered or
+  undecoded capabilities report reads as; qualified boards report 1. The emulator is unaffected.
+  A malformed firmware policy file is a clear error. (Audit B5-22, B5-36.)
+- **The diamond coordinate check.** A NaN diamond position counts as invalid, and the "Could not
+  ensure valid diamond position" check counts from the start of inference rather than firing on
+  the first bad sample. (Audit B5-26.)
+- **Session files on Windows.** Atomic session writes failed on Windows (`os.fsync` on a
+  read-only handle). An interrupted write no longer leaves a hidden `.tmp` beside the file, and a
+  directory sync that fails after the file is in place is a warning, not a failed write. (Audit
+  B5-27, B5-28.)
+- **A cut-off last line of a camera timestamp file is not counted as a row**, so the camera's
+  counts disagree and the camera is recording incomplete, as for any other missing row. (Audit
+  B5-30.)
+- **A numbered video's processed-frames file carries its number** (`_processed_frames_1.txt`),
+  as its timestamps file does. Recordings that overwrite, the normal case, are unchanged. (Audit
+  B5-36.)
 
 ## [4.4.0] - 2026-12-17
 
