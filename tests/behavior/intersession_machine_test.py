@@ -107,3 +107,22 @@ def test_stop_recording_session_when_analysis_ongoing(mock_system, machine, capl
             assert machine.state == SystemState.intersession
 
     assert machine.state == SystemState.ready, "Must be ready after intersession analysis"
+
+
+
+
+def test_a_detection_that_does_not_start_ends_the_analysis_as_failed(mock_system, machine):
+    # B2-08: a None from perform_detection left the machine in detection for good.
+    intersession = machine.intersession
+    project = machine.project
+    machine.state = SystemState.intersession
+    with mock_system.mock_perform_segmentation():
+        intersession.perform_segmentation(project)
+    segment_cfg = intersession._segmentation_configuration
+    with mock_system.mock_perform_detection() as m_perf_detect:
+        m_perf_detect.return_value = None
+        segment_cfg.complete(True)
+
+    assert intersession.state == IntersessionState.idle
+    assert intersession._detection_configuration is None
+    assert intersession._segmentation_configuration is None
