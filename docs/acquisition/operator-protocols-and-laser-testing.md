@@ -564,6 +564,23 @@ shutter** holds the PMT shutter open for the ramp. Press **Run Ramp**.
   shutter at the rig - only when that CRITICAL appears and says the output
   may still hold up to the ramp's highest command.
 
+## Stopping a pulse, a stim test or a ramp
+
+While a laser operation runs, a red **Stop laser** button shows on the Laser
+Control status line.
+
+- **A Run Pulse fired from its press (internal mode) is cancelled on its own.**
+  Its shutter closes, its output is aborted and goes back to its minimum, and
+  the laser stays connected. The pulse is recorded as cancelled.
+- **Anything else is stopped the way STOP stops the laser.** This covers an
+  external-mode Run Pulse, Test stim and the calibration ramp. The laser
+  controller closes, which closes the shutters and puts the output at 0 V.
+  LASER then reads Failed until Refresh Hardware or the next Run reopens it.
+
+**STOP**, in the always-on-top STOP window or in Hardware Control, does both:
+it stops the pellet stage and puts the laser out. See the STOP section of
+[session-recording-and-synchronization.md](session-recording-and-synchronization.md).
+
 ## If reachAQ or the laser process dies
 
 The NI laser runs in a laser process of its own. If reachAQ crashes, is
