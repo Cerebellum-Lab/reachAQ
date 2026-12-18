@@ -53,6 +53,12 @@ class StimulusTriggerCategory:
             raise ValueError(
                 f"Stimulus trigger category {self.category_id!r} has no trigger"
             )
+        if not isinstance(self.enabled, bool):
+            # bool("false") is True, so a string is never coerced (B5-15).
+            raise ValueError(
+                f"Stimulus trigger category {self.category_id!r}: "
+                "enabled must be true or false"
+            )
 
     @property
     def is_offset_trigger(self) -> bool:
@@ -106,7 +112,7 @@ def _normalize_offset(value: Any, category_id: str) -> Optional[int]:
         )
     try:
         offset = int(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(
             f"Trigger offset for {category_id!r} must be integer milliseconds"
         ) from exc
@@ -136,7 +142,7 @@ def _as_category(entry: Any) -> StimulusTriggerCategory:
         category_id=category_id,
         trigger=trigger,
         label=label,
-        enabled=bool(source.get("enabled", True)),
+        enabled=source.get("enabled", True),
         percentage=_normalize_percentage(source.get("percentage", 0.0)),
         offset_ms=_normalize_offset(source.get("offset_ms"), category_id),
     )
