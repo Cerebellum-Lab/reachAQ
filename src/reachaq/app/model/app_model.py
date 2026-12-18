@@ -6883,6 +6883,24 @@ class AppModel(ObservableObject):
         with self._trial_protocol_lock:
             return self._experiment_repository.documents
 
+    def _refuse_protocol_not_from_experiment(self, experiment_id: str) -> None:
+        """Refuse when a protocol with the experiment's id came from elsewhere.
+
+        A compile saves its protocol under the experiment's id, which replaced
+        a hand-built protocol of that id without a word (B5-07). Compiled
+        protocols are told apart by the description the compiler writes.
+        """
+        existing = self._trial_protocol_repository.get(experiment_id)
+        if existing is None:
+            return
+        if not existing.description.startswith(
+            "Compiled from experiment {} revision ".format(experiment_id)
+        ):
+            raise ValueError(
+                "A protocol {!r} already exists that was not compiled from "
+                "this experiment; choose another experiment ID".format(experiment_id)
+            )
+
     def create_experiment(self, experiment_id: str, name: str):
         """Start an empty experiment for the builder to fill."""
         with self._trial_protocol_lock:
@@ -6890,6 +6908,7 @@ class AppModel(ObservableObject):
                 raise ValueError(
                     "Experiment {!r} already exists".format(experiment_id)
                 )
+            self._refuse_protocol_not_from_experiment(experiment_id)
             return self._experiment_repository.save(
                 ExperimentComposition(experiment_id=experiment_id, name=name)
             )
@@ -6918,6 +6937,7 @@ class AppModel(ObservableObject):
             composition = self._experiment_repository.get(experiment_id)
             if composition is None:
                 raise ValueError("Unknown experiment {!r}".format(experiment_id))
+            self._refuse_protocol_not_from_experiment(experiment_id)
             compiled = compile_experiment(
                 composition, self._trial_protocol_set_repository.library()
             )

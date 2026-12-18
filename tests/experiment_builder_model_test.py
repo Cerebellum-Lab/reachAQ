@@ -137,3 +137,51 @@ def test_compiling_is_refused_while_a_session_records(stocked):
     with pytest.raises(RuntimeError):
         stocked.compile_and_save_experiment("day3")
     assert stocked._trial_protocol_repository.get("day3") is None
+
+
+def _hand_built_protocol(stocked, tmp_path, protocol_id):
+    from reachaq.app.model.trial_protocol_repository import TrialProtocolRepository
+    from reachaq.app.model.trial_protocol_schedule import TrialProtocolDocument
+
+    stocked._trial_protocol_repository = TrialProtocolRepository(tmp_path / "protocols")
+    return stocked.save_ordered_protocol(TrialProtocolDocument(
+        protocol_id=protocol_id,
+        name="Hand built",
+        trial_count=4,
+        defaults=ProtocolPatch.from_mapping({"enabled": True}),
+    ))
+
+
+def test_an_experiment_cannot_take_a_hand_built_protocols_id(stocked, tmp_path):
+    # B5-07: compiling replaced a protocol of the same id with no warning.
+    _hand_built_protocol(stocked, tmp_path, "mouse-a")
+
+    with pytest.raises(ValueError, match="protocol 'mouse-a' already exists"):
+        stocked.create_experiment("mouse-a", "Mouse A")
+
+
+def test_compiling_never_replaces_a_hand_built_protocol(stocked, tmp_path):
+    stocked.create_experiment("mouse-a", "Mouse A")
+    stocked.save_experiment_entries(
+        "mouse-a", (ExperimentSetEntry(set_id="baseline", set_revision=1),))
+    # Made after the experiment, e.g. in another window.
+    _hand_built_protocol(stocked, tmp_path, "mouse-a")
+
+    with pytest.raises(ValueError, match="protocol 'mouse-a' already exists"):
+        stocked.compile_and_save_experiment("mouse-a")
+
+    assert stocked._trial_protocol_repository.get("mouse-a").name == "Hand built"
+
+
+def test_recompiling_replaces_the_experiments_own_protocol(stocked, tmp_path):
+    from reachaq.app.model.trial_protocol_repository import TrialProtocolRepository
+
+    stocked._trial_protocol_repository = TrialProtocolRepository(tmp_path / "protocols")
+    stocked.create_experiment("mouse-a", "Mouse A")
+    stocked.save_experiment_entries(
+        "mouse-a", (ExperimentSetEntry(set_id="baseline", set_revision=1),))
+    first = stocked.compile_and_save_experiment("mouse-a")
+
+    second = stocked.compile_and_save_experiment("mouse-a")
+
+    assert second.revision == first.revision + 1
