@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Union, ClassVar, TextIO, Type, Any
+from typing import List, Dict, Optional, Tuple, Union, ClassVar, TextIO, Type, Any, Callable
+from uuid import uuid4
 from typing_extensions import Self
 import yaml
 
@@ -24,6 +26,36 @@ from .nidaq_stream_configuration import NidaqSignalChannelConfiguration, NidaqSi
 from .persistence_configuration import PersistenceConfiguration
 
 logger = get_verbose_logger(__name__)
+
+
+def _write_atomically(path: Path, content: Union[str, bytes],
+                      validate: Optional[Callable[[Path], Any]] = None) -> None:
+    """Write `content` to `path` so that a failure part way leaves the previous file whole.
+
+    The steps of app.model.atomic_session_io.atomic_publish_file, which core
+    does not import: a temporary file beside the target, fsync, an optional
+    check of what was written, os.replace, then fsync of the directory.
+    """
+    staged = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        with staged.open("wb" if isinstance(content, bytes) else "w") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        if validate is not None:
+            validate(staged)
+        os.replace(staged, path)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    if os.name == "posix":
+        descriptor = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass  # some file systems refuse a directory fsync; the replace has happened
+        finally:
+            os.close(descriptor)
 
 #
 
@@ -79,11 +111,27 @@ class SystemConfiguration:
         return loaded
 
     @classmethod
+    def backup_path(cls, path: Union[Path, str]) -> Path:
+        """Where load_yaml_file(save_backup=True) keeps a copy of the last file that loaded."""
+        path = Path(path)
+        return path.with_name(f"{path.name}.bak")
+
+    @classmethod
     def load_yaml_file(cls: Type[Self], path: Union[Path, str], *, save_backup: bool = False) -> Self:
+        """Load `path`. With save_backup, a copy of the file is kept at backup_path(path)
+        once it has loaded; a file that fails to load leaves the last copy alone."""
         path: Path = Path(path)
         logger.debug("loading configuration from %r", path)
         with path.open() as fh:
-            return cls.load_yaml(fh, file_path=path if save_backup else None)
+            loaded = cls.load_yaml(fh, file_path=path if save_backup else None)
+        if save_backup:
+            backup = cls.backup_path(path)
+            try:
+                _write_atomically(backup, path.read_bytes())
+            except OSError as err:
+                # The configuration has loaded; a missing backup is not a reason to refuse it.
+                logger.warning("could not keep a backup of %s at %s: %s", path, backup, err)
+        return loaded
 
     @classmethod
     def make_default_yaml_config_path(cls, dir_path: Path) -> Path:
@@ -117,15 +165,14 @@ class SystemConfiguration:
             logger.notice("Writing to %r as json", p.as_posix())
             content = json.dumps(asdict(self))
             # dump before writing to file, to prevent empty file on dump issue
-            with p.open("w") as file:
-                file.write(content)
+            _write_atomically(p, content)
         if as_yaml:
             p = path.with_suffix(".yaml")
             logger.notice("Writing to %r as yaml", p.as_posix())
             content = self.dump_yaml()
-            # dump before writing to file, to prevent empty file on dump issue
-            with p.open("w") as file:
-                file.write(content)
+            # dump before writing to file, to prevent empty file on dump issue; written
+            # beside it and checked to load before it replaces the file (audit B6-03)
+            _write_atomically(p, content, validate=self.load_yaml_file)
 
     def get_camera(self, camera_id: CameraId) -> Optional[CameraConfiguration]:
         if len(self._camera_map) == 0 or camera_id not in self._camera_map:

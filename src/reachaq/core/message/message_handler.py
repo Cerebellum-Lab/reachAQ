@@ -130,20 +130,27 @@ class MessageHandler(ObservableObject):
                     "Error during decoded_message_received callback: %s",
                     err,
                 )
+            # Every path below is inside a try: an exception that escaped one
+            # ended this thread, and with it every later status, ACK and
+            # refusal for the rest of the run (audit B6-04).
             if msg == SystemStatusMessageKind.ACKNOWLEDGE:
-                tok, perf_c = data
                 try:
+                    tok, perf_c = data
                     self.ack_received(tok, perf_c=perf_c)
                 except Exception as err:
-                    logger.exception("Error during ack_received callback: %s", err)
+                    logger.exception("Error during ack_received callback: %s ; data=%s", err, data)
             elif msg == SystemStatusMessageKind.COMMAND_REFUSED:
-                tok, perf_c, refusal = data
                 try:
+                    tok, perf_c, refusal = data
                     self.command_refused(tok, perf_c=perf_c, refusal=refusal)
                 except Exception as err:
-                    logger.exception("Error during command_refused callback: %s", err)
+                    logger.exception("Error during command_refused callback: %s ; data=%s", err, data)
             elif msg == SystemStatusMessageKind.FIRMWARE_VERSION:
-                self.property_changed(MessageHandler.FIRMWARE_VERSION_PROPERTY, data, None)
+                try:
+                    self.property_changed(MessageHandler.FIRMWARE_VERSION_PROPERTY, data, None)
+                except Exception as err:
+                    logger.exception("Error during firmware_version property change: %s ; data=%s",
+                                     err, data)
             else:
                 try:
                     self.message_received(msg, data)
@@ -162,13 +169,22 @@ class MessageHandler(ObservableObject):
             self._input_queue.put((TERMINATE, None))
 
     def wait_terminated(self, *, timeout: float=3):
+        """Wait up to `timeout` for the thread to end, then drop what is left in its queue.
+
+        Bounded: a thread still busy after `timeout` (a slow callback) keeps
+        its queue and is not waited for. The queue.join() that used to follow
+        had no timeout, and hung app close after the thread had died with a
+        message in hand (audit B6-04).
+        """
         thread = self._current_thread
         queue = self._input_queue
         if thread is not None:
             self._current_thread = None
             thread.join(timeout)
             if thread.is_alive():
-                logger.warning("message handler thread still alive")
+                logger.warning("message handler thread still alive after %.1f s; not waiting for it", timeout)
+                self._input_queue = None
+                return
         if queue is not None:
             self._input_queue = None
             while not queue.empty():
@@ -178,7 +194,6 @@ class MessageHandler(ObservableObject):
                     break
                 logger.warning("drop unhandled %s ; %s", type(obj), obj)
                 queue.task_done()
-            queue.join()
 
     def message_received(self, msg, _data):
         pass

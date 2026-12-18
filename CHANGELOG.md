@@ -30,6 +30,29 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Fixed
 
+- **One camera late to a Stop no longer ends live inference's view of later recordings.** A
+  live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
+  left the hand-off broken for the rest of the System Mode run: no later recording told live
+  inference it had ended, so its live pose files were left open and those sessions saved
+  incomplete. The other cameras now give up on the late one, log which camera it was
+  (`camera N late to the end-of-recording hand-off`) and end the recording for live inference;
+  the late camera hands off as soon as it arrives, and the next Stop works as before. A full
+  recorder queue at Stop (a slow data disk) no longer skips that camera's hand-off.
+- **Every watchdog timeout is handled.** With one watchdog already timed out, a second one -
+  another camera, or the CAN reader or writer - was never handled: the camera was not stopped
+  or marked failed, and no CAN recovery started. Each timeout is now handled when it happens.
+- **The system configuration can no longer be left cut off by a failed save.** A full disk, a
+  crash or a power cut during a save emptied `system_configuration.yaml`, and the next start ran
+  unconfigured. Saves now write a temporary file, check it loads and then replace the file, so
+  a failed save leaves the previous file. Each start also keeps a copy of the file it loaded as
+  `system_configuration.yaml.bak`. The file's content is unchanged, so v4.4.0 and v4.3.2 still
+  read it.
+- **A bad pellet message no longer stops all later ones, and closing the app no longer hangs
+  on it.** An error while handling a pellet ACK, refusal or firmware-version message ended the
+  thread that delivers pellet messages: later positions, ACKs and refusals were dropped for the
+  rest of the run, and closing the app then hung before it saved the preferences and
+  configuration. The error is now logged and the next message handled, and closing waits at
+  most 3 s for that thread.
 - **Sessions recorded since v4.2.0 pass the validator's schema check.** The app writes
   `metadataSchemaVersion: 4`, but the session validator accepted only 2 and 3, so every new
   session failed `session.schema` ("Unsupported pre-release session schema"). It now accepts 4.

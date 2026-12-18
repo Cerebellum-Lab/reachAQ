@@ -17,6 +17,12 @@ class WatchdogMonitor(BaseDetector[WatchdogConfig]):
 
     config_cls = WatchdogConfig
 
+    # Published at each check with the keys that have timed out since the last
+    # one, sorted. is_engaged alone says only that some watchdog is out: with
+    # one already out, a second left it True->True and was never handled
+    # (audit B6-02). Each timeout is published once, until it resumes.
+    TIMED_OUT_PROPERTY = "timed_out_watchdogs"
+
     use_daemon = True
     default_timer_delay = 1  # "refresh" rate
 
@@ -24,6 +30,12 @@ class WatchdogMonitor(BaseDetector[WatchdogConfig]):
         super().__init__()
         self._watchdogs: Dict[str, WatchdogEvaluatePerfCounterT] = {}
         self._engaged_watchdogs: Set[str] = set()
+
+    def _start(self):
+        super()._start()
+        # Hand over again every watchdog still out, as start() clearing
+        # is_engaged always made the old edge do.
+        self._engaged_watchdogs = set()
 
     @property
     def registered_watchdogs(self) -> List[str]:
@@ -71,3 +83,6 @@ class WatchdogMonitor(BaseDetector[WatchdogConfig]):
                 logger.notice("watchdog %s resumed live, delay=%.1f ; p_now=%.1f", key, delay, p_now)
         self._engaged_watchdogs = engaged
         self.is_engaged = len(engaged) > 0
+        timed_out = sorted(engaged - prev_engaged)
+        if timed_out:
+            self.property_changed(self.TIMED_OUT_PROPERTY, timed_out, None)
