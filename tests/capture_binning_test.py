@@ -102,3 +102,21 @@ def test_applying_the_base_binning_clears_the_preset():
     assert [c.capture_binning for c in cameras] == [None, None]
     with pytest.raises(ValueError, match="does not divide"):
         apply_capture_binning(cameras, 3)
+
+
+@pytest.mark.parametrize("key,value", [("capture_binning", "inf"), ("hbin", "nan"), ("width", "inf")])
+def test_a_non_finite_value_is_refused(key, value):
+    # int(inf) raised OverflowError (B5-35).
+    params = {**BASE, "capture_binning": "2", key: value}
+    with pytest.raises(ValueError, match=f"{key}='{value}' is not a number"):
+        runtime_capture_params(params)
+
+
+@pytest.mark.parametrize("key,value,read", [
+    ("capture_binning", "2.5", capture_factor),
+    ("hbin", "4.5", base_binning),
+])
+def test_a_fractional_binning_is_refused_rather_than_truncated(key, value, read):
+    params = {**BASE, "capture_binning": "2", key: value}
+    with pytest.raises(ValueError, match="whole number"):
+        read(params)
