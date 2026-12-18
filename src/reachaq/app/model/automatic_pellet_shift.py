@@ -96,13 +96,20 @@ class AutomaticShiftPolicy:
 class ReachPositionObservation:
     reach_id: str
     outcome: str
+    #: Hand minus pellet at the reach's closest approach.
     closest_offset_dcs: Tuple[float, float, float]
+    #: The pellet target in force for the reach. None: the controller's
+    #: accepted target (or the baseline) when the reach is added.
+    pellet_dcs: Optional[Tuple[float, float, float]] = None
 
     def __post_init__(self):
         values = tuple(float(value) for value in self.closest_offset_dcs)
         if not self.reach_id or len(values) != 3 or not all(math.isfinite(v) for v in values):
             raise ValueError("Reach observation requires an ID and three finite DCS values")
         object.__setattr__(self, "closest_offset_dcs", values)
+        if self.pellet_dcs is not None:
+            object.__setattr__(
+                self, "pellet_dcs", _vector(self.pellet_dcs, "pellet_dcs"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -176,7 +183,17 @@ class AutomaticPelletShiftController:
             self._seen_reach_ids.add(observation.reach_id)
             if observation.outcome not in self._policy.eligible_outcomes:
                 return None
-            self._buffer.append(observation)
+            # Kept as the absolute hand position, so a reach made before a
+            # shift is not applied again on top of it (B5-02).
+            pellet = (
+                observation.pellet_dcs
+                or self._accepted_target
+                or _vector(baseline_dcs, "baseline_dcs")
+            )
+            self._buffer.append((observation.reach_id, tuple(
+                observation.closest_offset_dcs[axis] + pellet[axis]
+                for axis in range(3)
+            )))
             if len(self._buffer) < self._policy.window_size:
                 return None
             window = tuple(self._buffer)
@@ -192,8 +209,9 @@ class AutomaticPelletShiftController:
                 if self._policy.reduction_method is ShiftReductionMethod.MEAN
                 else statistics.median
             )
+            # The window's hand position, relative to the target in force.
             reduced = tuple(
-                reducer(item.closest_offset_dcs[axis] for item in window)
+                reducer(hand[axis] for _, hand in window) - prior[axis]
                 for axis in range(3)
             )
             raw_shift = tuple(
@@ -220,7 +238,7 @@ class AutomaticPelletShiftController:
                 generation=self._generation,
                 policy_id=self._policy.policy_id,
                 window_method=self._policy.window_method,
-                reach_ids=tuple(item.reach_id for item in window),
+                reach_ids=tuple(reach_id for reach_id, _ in window),
                 reduced_reach_offset_dcs=reduced,
                 recommended_shift_dcs=recommended,
                 baseline_dcs=baseline,

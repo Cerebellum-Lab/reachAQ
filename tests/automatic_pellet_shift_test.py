@@ -83,3 +83,64 @@ def test_median_reduction_ignores_one_extreme_reach():
     result = controller.add(_reach(3, 100.0), baseline_dcs=(0, 0, 0))
 
     assert result.reduced_reach_offset_dcs[0] == 2.0
+
+
+def _settle(method, *, give_pellet, trials=20, window=5):
+    """The mouse always reaches to absolute x = 3.0 and the policy wants the
+    hand 1.5 mm past the pellet, so the right pellet x is 1.5."""
+    controller = AutomaticPelletShiftController(AutomaticShiftPolicy(
+        window_method=method,
+        window_size=window,
+        target_reach_offset_dcs=(1.5, 0.0, 0.0),
+    ))
+    pellet_x, used = 0.0, []
+    for trial in range(trials):
+        generation = controller.add(
+            ReachPositionObservation(
+                f"t{trial}", "failure", (3.0 - pellet_x, 0.0, 0.0),
+                pellet_dcs=(pellet_x, 0.0, 0.0) if give_pellet else None,
+            ),
+            baseline_dcs=(0.0, 0.0, 0.0),
+        )
+        if generation is not None:
+            controller.accept(generation.generation)
+        pellet_x = (controller.accepted_target or (0.0, 0.0, 0.0))[0]
+        used.append(round(pellet_x, 6))
+    return used
+
+
+def test_sliding_window_settles_instead_of_winding_up():
+    # B5-02: reaches made before a shift were applied again on top of it,
+    # so the target oscillated 1.5, 2.7, 3.36, ... -0.47 ...
+    for give_pellet in (True, False):
+        used = _settle("sliding_last_x", give_pellet=give_pellet)
+        assert used[:4] == [0.0] * 4
+        assert used[4:] == [1.5] * 16
+
+
+def test_legacy_batch_still_settles_the_same_way():
+    used = _settle("legacy_batch", give_pellet=True)
+    assert used == [0.0] * 4 + [1.5] * 16
+
+
+def test_a_reach_at_an_older_target_is_judged_at_that_target():
+    controller = AutomaticPelletShiftController(AutomaticShiftPolicy(
+        window_method="sliding_last_x",
+        window_size=2,
+        target_reach_offset_dcs=(0.0, 0.0, 0.0),
+        deadbands_mm=(0.0, 0.0, 0.0),
+    ))
+    controller.add(ReachPositionObservation("a", "failure", (1.0, 0, 0),
+                                            pellet_dcs=(0, 0, 0)),
+                   baseline_dcs=(0, 0, 0))
+    first = controller.add(ReachPositionObservation("b", "failure", (1.0, 0, 0),
+                                                    pellet_dcs=(0, 0, 0)),
+                           baseline_dcs=(0, 0, 0))
+    controller.accept(first.generation)
+    assert controller.accepted_target == (1.0, 0.0, 0.0)
+    # Hand at x = 1 again, from a trial that ran at the new target.
+    second = controller.add(ReachPositionObservation("c", "failure", (0.0, 0, 0),
+                                                     pellet_dcs=(1.0, 0, 0)),
+                            baseline_dcs=(0, 0, 0))
+    assert second.reduced_reach_offset_dcs == (0.0, 0.0, 0.0)
+    assert second.resolved_target_dcs == (1.0, 0.0, 0.0)

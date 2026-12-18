@@ -13713,6 +13713,10 @@ class AppModel(ObservableObject):
                     lane_offset,
                 )
             )
+            # The target this trial ran at; the reach offsets are relative to it.
+            ran_at = (context.get("compiled_recipe") or {}).get(
+                "resolved_dcs_target"
+            )
             latest = None
             for index, trajectory in enumerate(result.reaches, start=1):
                 latest = controller.add(
@@ -13720,6 +13724,7 @@ class AppModel(ObservableObject):
                         reach_id=f"{finalized.attempt_label}:reach-{index}",
                         outcome=("success" if trajectory.consumed else "failure"),
                         closest_offset_dcs=trajectory.closest_offset,
+                        pellet_dcs=None if ran_at is None else tuple(ran_at),
                     ),
                     baseline_dcs=baseline,
                 ) or latest
