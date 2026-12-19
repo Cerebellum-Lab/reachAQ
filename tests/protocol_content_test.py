@@ -243,3 +243,20 @@ def test_filling_a_laser_field_copies_the_rows_whole_laser_action(content):
 def test_the_laser_column_shows_the_laser(content):
     assert content._display_value("laser_channel_id", 0) == "None"
     assert content._display_value("laser_channel_id", 2) == "Laser 2"
+
+
+def test_a_library_action_that_fails_on_the_file_system_is_shown(content, monkeypatch):
+    # B11-12: OSError (an unreadable import, an unwritable export) was not
+    # caught, so it raised in the slot with no message to the operator.
+    from reachaq.app.view import protocol_content as module
+
+    shown = []
+    monkeypatch.setattr(module.QMessageBox, "warning",
+                        lambda parent, title, text: shown.append((title, text)))
+
+    def unwritable(*_args):
+        raise PermissionError(13, "Permission denied", "/srv/protocols/out.yaml")
+
+    content._run_library_action(unwritable)
+
+    assert len(shown) == 1 and shown[0][0] == "Protocol action failed"

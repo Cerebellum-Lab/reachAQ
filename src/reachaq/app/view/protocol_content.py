@@ -1046,7 +1046,9 @@ class ProtocolContent(ContentWidget):
     def _run_library_action(self, action, *args, **kwargs):
         try:
             action(*args, **kwargs)
-        except (FileExistsError, KeyError, RuntimeError, TypeError, ValueError) as error:
+        # OSError: an import from an unreadable file or an export to an
+        # unwritable folder (FileExistsError is one too).
+        except (OSError, KeyError, RuntimeError, TypeError, ValueError) as error:
             QMessageBox.warning(self, "Protocol action failed", operator_text(error))
 
     @invoke_method
