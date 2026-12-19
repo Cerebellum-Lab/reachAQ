@@ -194,3 +194,20 @@ def test_a_frame_of_another_width_and_the_same_height_resizes_the_scene(qapp):
     rect = view.scene().sceneRect()
     assert (rect.width(), rect.height()) == (96, 64)
     assert view._inside(QPointF(90, 10)) and not view._inside(QPointF(10, 70))
+
+
+def test_revert_asks_before_it_swaps_the_live_model(qapp, tmp_path, monkeypatch):
+    # B11-07: one click on Revert swapped the live model with no confirmation.
+    from PySide6.QtWidgets import QMessageBox
+
+    app_model = _FakeAppModel(tmp_path)
+    reverted = []
+    app_model.revert_pose_model = lambda: reverted.append(True) or "previous"
+    window = PoseTrainingWindow(app_model)
+    answers = iter([QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes])
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: next(answers))
+
+    window.revert_button.click()
+    assert reverted == []
+    window.revert_button.click()
+    assert reverted == [True]
