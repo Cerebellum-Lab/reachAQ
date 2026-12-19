@@ -347,6 +347,13 @@ hardware: !HardwareConfiguration
         {"io_module_analog_divider_ratio": -1.0},
         {"io_module_analog_divider_ratio": float("nan")},
         {"io_module_analog_divider_ratio": float("inf")},
+        # B6-21: a quoted "false" is a truthy string.
+        {"can_enabled": "false"},
+        {"pellet_controller_enabled": "false"},
+        {"nidaq_enabled": 1},
+        {"rfid_reader_enabled": "no"},
+        {"rehome_after_can_failure": "false"},
+        {"io_module_enabled": "true"},
     ),
 )
 def test_the_io_module_settings_refuse_what_cannot_work(kwargs):
