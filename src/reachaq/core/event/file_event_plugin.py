@@ -39,13 +39,15 @@ class FileEventPlugin(EventManagerPlugin):
         if not self._write_active:
             logger.debug("write not active, skipping %s", info)
             return
-        file_timestamp = datetime.now()
+        # The hour file is chosen by the event's own time, not by when the
+        # worker gets to it: an event at xx:59:59.9 belongs to that hour.
+        file_timestamp = info.when if isinstance(info.when, datetime) else datetime.now()
         needs_update = (
             self._have_new_project
             or file_timestamp.hour != self._current_record_interval
         )
         if needs_update:
-            self._update_event_file()
+            self._update_event_file(file_timestamp)
         event_file = self._event_file
         if event_file is None:
             logger.warning("event_file None, skipping %s", info)
@@ -79,7 +81,7 @@ class FileEventPlugin(EventManagerPlugin):
             logger.debug("closing %s", event_file.name)
             event_file.close()
 
-    def _update_event_file(self):
+    def _update_event_file(self, when: Optional[datetime] = None):
         self.close()
         if not self._write_active:
             return
@@ -87,7 +89,7 @@ class FileEventPlugin(EventManagerPlugin):
         self._have_new_project = False
         if project is not None:
             event_file_info = project.get_monitor_file(name="events", interval=ProjectInterval.HOUR,
-                                                       when=datetime.now())
+                                                       when=datetime.now() if when is None else when)
             if event_file_info is None:
                 logger.error("unable to write to expected event file location")
                 return
@@ -96,7 +98,7 @@ class FileEventPlugin(EventManagerPlugin):
                 file_path = Path(event_file_info.file)
                 file_existed = file_path.exists()
                 file_path.parent.mkdir(exist_ok=True, parents=True)
-                fh = file_path.open("a")
+                fh = file_path.open("a", newline="")
                 dict_writer = csv.DictWriter(
                     fh,
                     fieldnames=["Time" , "Index", "EventId", "EventName", "Data", "Repeat"],
