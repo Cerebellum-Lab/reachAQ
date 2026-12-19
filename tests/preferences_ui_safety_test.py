@@ -162,3 +162,26 @@ def test_a_browsed_data_location_is_applied_once(app_model, monkeypatch, tmp_pat
     finally:
         content.close()
         app_model._inference = previous_inference
+
+
+def test_spin_boxes_show_configured_values_outside_their_default_range(app_model):
+    # B11-10: each value was set before its range, so Qt clamped it to the
+    # default range: -5 showed as 0, 7 as 5 and 150 as 99.99.
+    from PySide6.QtWidgets import QDoubleSpinBox
+
+    _qapp()
+    algo = app_model.behavior.algorithm
+    algo.pellet_uncover_y_dcs = -5.0
+    algo.pellet_uncover_delay = 7.0
+    algo.pellet_missing_time = 150.0
+    previous_inference = app_model._inference
+    app_model._inference = SimpleNamespace(is_enabled=False, model_location="")
+    content = PreferencesContent(app_model.preferences, app_model)
+    try:
+        boxes = {box.toolTip(): box for box in content.findChildren(QDoubleSpinBox)}
+        assert boxes["Min Y DCS for all hand parts"].value() == -5.0
+        assert boxes["Duration with min Y DCS valid before trigger uncover"].value() == 7.0
+        assert boxes["Delay pellet missing after which load pellet can be executed"].value() == 150.0
+    finally:
+        content.close()
+        app_model._inference = previous_inference

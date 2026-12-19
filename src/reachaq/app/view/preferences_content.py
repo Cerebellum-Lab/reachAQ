@@ -383,8 +383,11 @@ class PreferencesContent(QWidget):
         add_enabled_state(lambda: self._deliver_pellet_missing_seconds_spinbox.setEnabled(
             self._deliver_pellet_toggle.isEnabled() and self._deliver_pellet_toggle.isChecked()
         ))
-        spinbox.setValue(algo.pellet_missing_time)
+        # The range before the value, wide enough for the configured value:
+        # Qt clamps a value set first to the default 0-99.99 range.
         spinbox.setDecimals(2)
+        spinbox.setRange(0, max(99.99, algo.pellet_missing_time))
+        spinbox.setValue(algo.pellet_missing_time)
         spinbox.setSingleStep(0.05)
         def max_pellet_missing_seconds_changed(value):
             update_config(
@@ -424,10 +427,9 @@ class PreferencesContent(QWidget):
         add_enabled_state(lambda s=spinbox, t=self._pellet_cover_toggle:
             s.setEnabled(t.isChecked())
         )
-        spinbox.setValue(algo.pellet_uncover_y_dcs)
-        spinbox.setMinimum(-30)
-        spinbox.setMaximum(30)
         spinbox.setDecimals(1)
+        spinbox.setRange(min(-30, algo.pellet_uncover_y_dcs), max(30, algo.pellet_uncover_y_dcs))
+        spinbox.setValue(algo.pellet_uncover_y_dcs)
         spinbox.setSingleStep(0.5)
         def pellet_uncover_y_dcs_changed(value):
             update_config(
@@ -446,10 +448,9 @@ class PreferencesContent(QWidget):
         add_enabled_state(lambda s=spinbox, t=self._pellet_cover_toggle:
                           s.setEnabled(t.isChecked())
                           )
-        spinbox.setValue(algo.pellet_uncover_delay)
-        spinbox.setMinimum(0)
-        spinbox.setMaximum(5)
         spinbox.setDecimals(2)
+        spinbox.setRange(0, max(5, algo.pellet_uncover_delay))
+        spinbox.setValue(algo.pellet_uncover_delay)
         spinbox.setSingleStep(0.1)
         def pellet_uncover_delay_changed(value):
             update_config(
