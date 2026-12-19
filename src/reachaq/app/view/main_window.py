@@ -658,8 +658,8 @@ class MainWindow(QMainWindow):
     def on_previous_plan_phase(self):
         app_model = self._app_model
         plan = app_model.attached_plan
-        if plan is None:
-            return
+        if plan is None or not plan.can_fallback:
+            return  # a stale enable at the first phase; fallback() would raise
         phase_idx = plan.phases.index(plan.current_phase)
         if phase_idx > 0:
             target = plan.phases[phase_idx - 1]
@@ -673,10 +673,10 @@ class MainWindow(QMainWindow):
     def on_next_plan_phase(self):
         app_model = self._app_model
         plan = app_model.attached_plan
-        if plan is None:
-            return
+        if plan is None or not plan.can_advance:
+            return  # a stale enable at the last phase: there is no next phase (audit B7-10)
         phase_idx = plan.phases.index(plan.current_phase)
-        if 0 <= phase_idx <= len(plan.phases) - 1:
+        if 0 <= phase_idx < len(plan.phases) - 1:
             target = plan.phases[phase_idx + 1]
             if not self._check_target_next_or_previous_plan_phase("advance", target):
                 return
