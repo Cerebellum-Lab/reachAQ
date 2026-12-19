@@ -373,9 +373,12 @@ def segment_reaches_f2(
                         if testA and testB:
                             if debug >= 2:
                                 logger.debug('reach began at frame %d!', frame)
+                            # The same reference as the other events' delays
+                            # (intersession_process): the presentation offset,
+                            # else the delivery offset, else 0, never NaN.
                             delay_since_presented = (
                                 frame / fps
-                                - project.first_pellet_presentation_offset
+                                - project.get_first_pellet_presentation_offset()
                             )
                             reach_dict = {
                                 'init': frame,
