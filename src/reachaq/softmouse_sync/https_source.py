@@ -218,7 +218,10 @@ class SoftMouseHttpsSource:
 
     def _url(self, path: str) -> str:
         url = urljoin(self.configuration.base_url.rstrip("/") + "/", path)
-        if urlparse(url).netloc != urlparse(self.configuration.base_url).netloc:
+        # Scheme as well as host: an http:// link on the same host would carry
+        # the session cookie in clear.
+        target, origin = urlparse(url), urlparse(self.configuration.base_url)
+        if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
             raise ValueError("Refusing a SoftMouse request outside the configured origin")
         return url
 
@@ -265,12 +268,24 @@ class SoftMouseHttpsSource:
 
         # SoftMouse changes the form action with JavaScript before submitting.
         # A requests-based client must use that final endpoint explicitly.
-        login_response = self.session.request(
-            form["method"],
-            self._url(cfg.login_submit_path),
-            data=values,
-            timeout=cfg.request_timeout_seconds,
-        )
+        # Redirects are followed here, each checked against the origin: requests
+        # would re-send the form, password included, on a 307/308 to any host.
+        method, url, data = form["method"], self._url(cfg.login_submit_path), values
+        for _hop in range(10):
+            login_response = self.session.request(
+                method,
+                url,
+                data=data,
+                timeout=cfg.request_timeout_seconds,
+                allow_redirects=False,
+            )
+            if not getattr(login_response, "is_redirect", False):
+                break
+            url = self._url(login_response.headers["Location"])
+            if login_response.status_code not in (307, 308):
+                method, data = "GET", None
+        else:
+            raise RuntimeError("SoftMouse login redirected too many times")
         login_response.raise_for_status()
         login_parser = self._parse_page(login_response.text)
         if any("login" in item["action"].casefold() for item in login_parser.forms):
