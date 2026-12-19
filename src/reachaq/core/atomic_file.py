@@ -1,0 +1,41 @@
+"""Write a small file so that a failure part way leaves the previous one whole."""
+
+import os
+from pathlib import Path
+from typing import Any, Callable, Optional, Union
+from uuid import uuid4
+
+
+def write_atomically(path: Path, content: Union[str, bytes],
+                     validate: Optional[Callable[[Path], Any]] = None) -> None:
+    """Write `content` to `path` so that a failure part way leaves the previous file whole.
+
+    The steps of app.model.atomic_session_io.atomic_publish_file, which core
+    does not import: a temporary file beside the target, fsync, an optional
+    check of what was written, os.replace, then fsync of the directory.
+    """
+    staged = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        with staged.open("wb" if isinstance(content, bytes) else "w") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        if validate is not None:
+            validate(staged)
+        try:
+            # Keep the replaced file's permissions; a new file would take the umask's.
+            os.chmod(staged, path.stat().st_mode & 0o7777)
+        except FileNotFoundError:
+            pass
+        os.replace(staged, path)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    if os.name == "posix":
+        descriptor = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass  # some file systems refuse a directory fsync; the replace has happened
+        finally:
+            os.close(descriptor)
