@@ -204,3 +204,18 @@ def test_a_part_reported_as_none_is_hidden_not_left_stale(qapp):
 
     assert _visible(view) == {"Pellet"}
 
+
+def test_a_part_outside_the_table_keeps_its_colour_across_restarts():
+    # B12-08: the fallback colour came from hash(), which PYTHONHASHSEED changes
+    # on every start.
+    import subprocess
+    import sys
+
+    code = ("from reachaq.pyside.capture.QtGLImageView import overlay_colour_for;"
+            "print(repr(overlay_colour_for('Ear_left')))")
+    colours = set()
+    for seed in ("1", "2", "3"):
+        env = dict(os.environ, PYTHONHASHSEED=seed, QT_QPA_PLATFORM="offscreen")
+        colours.add(subprocess.run([sys.executable, "-c", code], env=env, check=True,
+                                   capture_output=True, text=True).stdout.strip())
+    assert len(colours) == 1
