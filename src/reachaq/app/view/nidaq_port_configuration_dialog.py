@@ -258,7 +258,10 @@ class NidaqPortConfigurationDialog(QDialog):
             self._nidaq_ports = self._build_nidaq_port_configuration(device.name)
             self._laser_configuration = self._build_laser_configuration()
         except Exception as exc:
-            logger.error("Invalid DAQ port configuration: %s", str(exc) or exc.__class__.__name__)
+            reason = str(exc) or exc.__class__.__name__
+            logger.error("Invalid DAQ port configuration: %s", reason)
+            self._status_label.setText(f"Not saved: {reason}")
+            self._status_label.setStyleSheet("color: #b00020;")
             return
         super().accept()
 
@@ -448,7 +451,7 @@ class NidaqPortConfigurationDialog(QDialog):
         return NidaqPortConfiguration(
             device_name=device_name,
             device_identities=tuple(
-                self._device_identity(self._devices[name])
+                self._with_configured_breakout(self._device_identity(self._devices[name]))
                 for name in selected_device_names
                 if name in self._devices
             ),
@@ -461,7 +464,10 @@ class NidaqPortConfigurationDialog(QDialog):
         return NidaqTimingConfiguration(
             sync_mode=self._sync_mode_combo.currentData(),
             timing_master=self._timing_master_combo.currentData(),
-            require_hardware_synchronization=True,
+            # Derived from the mode: "independent" says the boards are not
+            # synchronized, and asking for both is refused (C5).
+            require_hardware_synchronization=(
+                self._sync_mode_combo.currentData() != "independent"),
             reference_clock_source=self._optional_text(self._reference_clock_edit),
             start_trigger_source=self._optional_text(self._start_trigger_edit),
             sample_clock_source=self._optional_text(self._sample_clock_edit),
@@ -532,6 +538,23 @@ class NidaqPortConfigurationDialog(QDialog):
                 "and starts the resolved master last."
             )
         self._timing_status_label.setText(explanation)
+
+    def _with_configured_breakout(self, identity: NidaqDeviceIdentity) -> NidaqDeviceIdentity:
+        """The identity with the breakout the configuration names for that
+        board: the dialog does not edit it, so a save must not erase it."""
+        if identity.breakout:
+            return identity
+        names = {identity.logical_name, identity.runtime_name} - {None, ""}
+        for configured in self._configuration.nidaq_ports.device_identities or ():
+            if not configured.breakout:
+                continue
+            same_serial = (configured.serial_number is not None
+                           and configured.serial_number == identity.serial_number)
+            same_name = bool(names & ({configured.logical_name, configured.runtime_name} - {None, ""}))
+            if same_serial or (configured.serial_number is None and same_name) or (
+                    identity.serial_number is None and same_name):
+                return dataclasses.replace(identity, breakout=configured.breakout)
+        return identity
 
     @staticmethod
     def _device_identity(device: NidaqDevicePorts) -> NidaqDeviceIdentity:
