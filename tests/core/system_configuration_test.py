@@ -57,7 +57,7 @@ def test_same_version_unknown_attribute_raise():
 version: {SystemConfiguration.version}
 unknown_attribute: 42
 """
-    with pytest.raises(TypeError, match="unknown_attribute"):
+    with pytest.raises(ValueError, match="unknown_attribute"):
         SystemConfiguration.load_yaml(io.StringIO(config_text))
 
 
