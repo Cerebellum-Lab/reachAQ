@@ -93,3 +93,29 @@ def test_fixed_port_from_environment_is_still_honoured(tmp_path):
     options = create_default_api_options({"REACHAQ_API_PORT": "5000", "REACHAQ_API_DISCOVERY_DIR": str(tmp_path)})
     assert options.port == 5000
     assert options.discovery_dir == tmp_path
+
+
+def test_a_record_without_a_start_time_is_not_trusted_or_removed(tmp_path):
+    # B6-20: a record with no processStartTime was trusted for any live pid.
+    record = tmp_path / f"instance-{os.getpid()}.json"
+    record.write_text(json.dumps({
+        "schemaVersion": 1, "pid": os.getpid(), "host": "127.0.0.1", "port": 1, "simulated": False,
+    }), encoding="utf-8")
+    assert list_api_instances(tmp_path) == []
+    assert record.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX ownership")
+def test_records_in_a_directory_of_another_account_are_ignored(tmp_path, monkeypatch):
+    # B6-20: the shared fallback directory could be created first by another account.
+    svc = _start(tmp_path)
+    try:
+        real_uid = os.getuid()
+        monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
+        assert list_api_instances(tmp_path) == []
+        with pytest.raises(PermissionError):
+            from reachaq.core.api.discovery import publish_instance
+            publish_instance(tmp_path, "127.0.0.1", 1, False)
+    finally:
+        monkeypatch.undo()
+        svc.stop()

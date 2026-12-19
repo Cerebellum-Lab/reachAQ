@@ -67,6 +67,17 @@ def default_discovery_dir(environ: Optional[Mapping[str, str]] = None) -> Path:
     return Path(tempfile.gettempdir()) / f"reachaq-runtime-{os.getuid()}" / "reachaq" / "api"
 
 
+def _owned_by_another_account(path: Path) -> bool:
+    """True when `path` belongs to another account (POSIX only).
+
+    The fallback directory sits under the shared temporary directory, where
+    another account could create it first and plant records."""
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        return False
+    return path.lstat().st_uid != getuid()
+
+
 def _process_start_time(pid: int) -> Optional[float]:
     try:
         return psutil.Process(pid).create_time()
@@ -78,6 +89,8 @@ def publish_instance(directory: Path, host: str, port: int, simulated: bool) -> 
     """Write this process's record atomically and return its path."""
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if _owned_by_another_account(directory):
+        raise PermissionError(f"{directory} belongs to another account")
     pid = os.getpid()
     record = {
         "schemaVersion": SCHEMA_VERSION,
@@ -107,13 +120,18 @@ def withdraw_instance(path: Optional[Path]) -> None:
 
 def _read(path: Path) -> Optional[ApiInstance]:
     """The record's instance, None when its process is not running; raises on a bad file."""
+    if _owned_by_another_account(path):
+        raise PermissionError("the record belongs to another account")
     data = json.loads(path.read_text(encoding="utf-8"))
     pid = int(data["pid"])
     started = _process_start_time(pid)
     recorded = data.get("processStartTime")
     if started is None:
         return None
-    if recorded is not None and abs(float(recorded) - started) > _START_TIME_TOLERANCE_S:
+    if recorded is None:
+        # Without its start time the record cannot be told from a reused pid.
+        raise ValueError("the record has no process start time")
+    if abs(float(recorded) - started) > _START_TIME_TOLERANCE_S:
         return None
     return ApiInstance(
         pid=pid, host=str(data["host"]), port=int(data["port"]),
@@ -125,6 +143,12 @@ def list_api_instances(directory: Optional[Path] = None) -> List[ApiInstance]:
     """The running instances with a published API, by pid. Removes stale records."""
     directory = default_discovery_dir() if directory is None else Path(directory)
     instances = []
+    try:
+        if _owned_by_another_account(directory):
+            logger.warning("Ignoring local API records in %s: it belongs to another account", directory)
+            return instances
+    except FileNotFoundError:
+        return instances
     for path in sorted(directory.glob("instance-*.json")):
         try:
             instance = _read(path)
