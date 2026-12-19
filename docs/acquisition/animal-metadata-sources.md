@@ -76,8 +76,11 @@ sets up their own.
 - **Database:** a SQLite path (or `sqlite:///path`), or an SQLAlchemy URL
   **without** the password (`postgresql+psycopg://host/colony`); an optional
   username and password; and the query, one `SELECT` (or `WITH … SELECT`)
-  returning a row per animal. SQLite is opened read-only. The query's column
-  names are what you map.
+  returning a row per animal. SQLite is opened read-only. A server database
+  runs what it is sent, so a second statement or a writing clause (`INSERT`,
+  `DELETE`, `SELECT … INTO` and the like, outside quotes) is refused; still
+  give reachAQ a read-only database account. The query's column names are
+  what you map.
 - **Shared publication:** the publication's `.manifest.json`. The manifest
   carries the publisher's column mapping, so there is nothing to map.
 
@@ -101,7 +104,10 @@ keep the stored one.
 
 ## When it refreshes
 
-- **Refresh now** in Preferences, or `reachaq-animal-metadata refresh`.
+- **Refresh now** in Preferences, or `reachaq-animal-metadata refresh`. The
+  app refreshes only when it is READY; the terminal command does not check,
+  and it replaces the cache a running reachAQ reads. With reachAQ open, use
+  **Refresh now** instead.
 - **Refresh this computer's local cache daily**: at app start and at each
   midnight. For a spreadsheet or a shared publication, reachAQ first compares
   the file's hash with the last import and skips an unchanged one. SoftMouse

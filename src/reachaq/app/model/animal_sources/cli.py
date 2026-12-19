@@ -215,7 +215,11 @@ def main(argv=None) -> int:
     setup = commands.add_parser("setup", help="choose and set up the source, interactively")
     setup.add_argument("--kind", help="source kind (default: ask)")
     commands.add_parser("status", help="show the source and this computer's cache")
-    commands.add_parser("refresh", help="fetch the source into this computer's cache")
+    commands.add_parser(
+        "refresh",
+        help=("fetch the source into this computer's cache; it replaces the cache a running "
+              "reachAQ reads, so use the app's own Refresh while reachAQ is open"),
+    )
     publish = commands.add_parser("publish", help="fetch the source and write the shared publication")
     publish.add_argument("--destination", type=Path, help="publication directory (default: from setup)")
     publish.add_argument("--require-mount", type=Path, help="refuse unless this path is a mount point")
