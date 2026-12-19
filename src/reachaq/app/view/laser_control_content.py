@@ -136,6 +136,15 @@ def _failure_line(text: str, maximum_length: int) -> str:
     return first_line(text, maximum_length - len(code)) + code
 
 
+def pulse_complete_text(laser_number: int, pulse_train) -> str:
+    """The footer's line for a finished Run Pulse. With "Close shutter" unticked
+    the shutter stays open after it, and the line says so (audit B7-09)."""
+    text = f"Pulse complete: laser {laser_number}"
+    if getattr(pulse_train, "open_shutter", False) and not getattr(pulse_train, "close_shutter", True):
+        text += "; shutter left open"
+    return text
+
+
 class _LaserOperationWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
@@ -321,7 +330,7 @@ class _RunPulsePress:
                     "Laser %s: Run Pulse was clicked before its arm was ready; "
                     "fired once armed, its start asked for %.1f ms after the click",
                     laser_number, fallback_ms)
-            return f"Pulse complete: laser {laser_number}"
+            return pulse_complete_text(laser_number, self.pulse_train)
         return self._ended_unfired(
             laser_number,
             f"was held over {_RUN_PULSE_ARM_CAP_S:g} s" if timed_out
@@ -1345,7 +1354,7 @@ class _LaserChannelTab(QWidget):
         def operation():
             self._app_model.laser.run_pulse_train(
                 pulse_train, manual_context=manual_context)
-            return f"Pulse complete: laser {self._channel.channel_id.value}"
+            return pulse_complete_text(self._channel.channel_id.value, pulse_train)
 
         self._start_operation(f"Running laser {self._channel.channel_id.value} pulse train", operation)
 
