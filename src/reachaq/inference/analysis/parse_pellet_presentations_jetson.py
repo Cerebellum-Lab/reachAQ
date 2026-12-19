@@ -13,6 +13,7 @@ import pandas as pd
 from scipy.signal import savgol_coeffs, filtfilt
 
 from reachaq.core import get_verbose_logger, Offset3DTuple, ProjectInfo
+from reachaq.core.atomic_file import written_then_renamed
 from reachaq.core.reach_event import (
     ReachEvent,
     ReachEventOutcome,
@@ -123,7 +124,7 @@ def segment_reaches(
         debug=debug,
     )
 
-    with open(save_file_path, 'wb') as f:
+    with written_then_renamed(save_file_path) as staged, open(staged, 'wb') as f:
         pickle.dump(reach_events, f)
 
     def save_reach_events_h5():
@@ -131,8 +132,6 @@ def segment_reaches(
         # could be done
         reach_event_h5_path = project_info.get_reach_event_path()
         reach_df = pd.DataFrame(reach_events, columns=['init', 'end', 'max', 'outcome', 'delay_since_presented'])
-        reach_df.to_hdf(reach_event_h5_path, key="reach", mode="w")  # use mode='w' for first write,
-        # subsequent writes to it will be with mode='a'
 
         column_names = (*df_lr, "3d")
         index_labels = ("x", "y", "z")
@@ -166,13 +165,17 @@ def segment_reaches(
             pellet_dfs = pd.DataFrame(columns=columns)
         else:
             pellet_dfs = pd.concat(pellet_dfs, ignore_index=True)
-        pellet_dfs.to_hdf(reach_event_h5_path, key="pellet", mode="a")
 
         if len(reaches_dfs) == 0:
             trajectory_dfs = pd.DataFrame(columns=columns)
         else:
             trajectory_dfs = pd.concat(OrderedDict((k, trj) for k, trj in enumerate(reaches_dfs)))
-        trajectory_dfs.to_hdf(reach_event_h5_path, key="trajectory", mode="a")
+        # All three keys go to a temporary file that is renamed when complete,
+        # so a failure part way never leaves a file holding only some of them.
+        with written_then_renamed(reach_event_h5_path) as staged:
+            reach_df.to_hdf(staged, key="reach", mode="w")
+            pellet_dfs.to_hdf(staged, key="pellet", mode="a")
+            trajectory_dfs.to_hdf(staged, key="trajectory", mode="a")
         logger.verbose("saved in %.1fs reach_events df to %s",
                        time.perf_counter() - p_before,
                        reach_event_h5_path)
@@ -509,7 +512,7 @@ def segment_reaches_f2(
             frame += 1
 
     pellet_file_path = os.path.join(vid_dir, vid_name_base + '_pelletHistory.pickle')
-    with open(pellet_file_path, 'wb') as f:
+    with written_then_renamed(pellet_file_path) as staged, open(staged, 'wb') as f:
         pickle.dump(pellet_events, f)
     
     if debug >= 1:

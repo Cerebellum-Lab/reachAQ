@@ -24,6 +24,7 @@ import pandas as pd
 from scipy.signal import butter, filtfilt
 
 from reachaq.core import ProjectInfo
+from reachaq.core.atomic_file import written_then_renamed
 from reachaq.core.logging import get_verbose_logger
 from reachaq.inference.config import load_calib_stereo_params
 from reachaq.inference import calibration_FLIR as cal_flir
@@ -579,7 +580,8 @@ def reorient_and_center(
         cam_offsets=cam_offsets,
         save_offsets=save_offsets,
     )
-    res_df_3d.to_hdf(centered_path_3d, "df_with_missing", format="table", mode="w")
+    with written_then_renamed(centered_path_3d) as staged:
+        res_df_3d.to_hdf(staged, "df_with_missing", format="table", mode="w")
     return res_df_3d
 
 
@@ -729,7 +731,8 @@ def reorient_and_center_measured(
         save_offsets=save_offsets,
         frame_transform=preset.frame_transform,
     )
-    res_df_3d.to_hdf(centered_path_3d, key="df_with_missing", format="table", mode="w")
+    with written_then_renamed(centered_path_3d) as staged:
+        res_df_3d.to_hdf(staged, key="df_with_missing", format="table", mode="w")
     return res_df_3d
 
 
@@ -1062,7 +1065,8 @@ def process_raw_data(
     for ndx, df in enumerate(df_LR):
         filt_name = Path(video_paths[ndx]).stem + '_filtered2D.h5'
         filt_path = os.path.join(vid_dir, filt_name)
-        df.to_hdf(str(filt_path), "df_with_missing", format="table", mode="w")
+        with written_then_renamed(filt_path) as staged:
+            df.to_hdf(staged, "df_with_missing", format="table", mode="w")
         logger.info("Saved dataframe to %s", filt_path)
 
     if len(df_LR) == 0:

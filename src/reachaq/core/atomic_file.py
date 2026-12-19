@@ -1,8 +1,9 @@
 """Write a small file so that a failure part way leaves the previous one whole."""
 
 import os
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Iterator, Optional, Union
 from uuid import uuid4
 
 
@@ -39,3 +40,22 @@ def write_atomically(path: Path, content: Union[str, bytes],
             pass  # some file systems refuse a directory fsync; the replace has happened
         finally:
             os.close(descriptor)
+
+
+@contextmanager
+def written_then_renamed(path: Union[str, Path]) -> Iterator[str]:
+    """Yield a temporary path beside `path`; rename it onto `path` when the block ends.
+
+    For files written by a library in several steps (pandas HDF5 keys, a
+    pickle): a failure part way removes the temporary file and leaves the
+    previous `path`, if any, whole, so a reader never takes a truncated file
+    for a complete one.
+    """
+    path = Path(path)
+    staged = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        yield str(staged)
+        os.replace(staged, path)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
