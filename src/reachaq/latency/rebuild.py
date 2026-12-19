@@ -79,7 +79,9 @@ def main(argv=None) -> int:
     parser.add_argument("--primary-camera", default=None)
     parser.add_argument("--delivery-calibration-from", type=Path, default=None,
                         help="judge the latch pairing by this system configuration's "
-                             "NI delivery calibration, not the one alignment.json recorded")
+                             "NI delivery calibration, not the one alignment.json recorded; "
+                             "the camera exposure still comes from alignment.json, and a "
+                             "session that recorded none keeps its latch pairing refused")
     args = parser.parse_args(argv)
     delivery = _delivery_from_alignment(args.session_dir)
     if args.delivery_calibration_from is not None:
