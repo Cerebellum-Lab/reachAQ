@@ -186,7 +186,7 @@ class LogQueueListenerProc(Process):
         self._command_executed.clear()
         self._command_queue.put((cmd, data))
         if not self._command_executed.wait(5):
-            logger.warning("command %s timeout after 5s, skipping waiting")
+            logger.warning("command %s timeout after 5s, skipping waiting", cmd)
 
     @listener_command
     def set_handler_level(self, name, level):
@@ -235,16 +235,17 @@ class LogQueueListenerProc(Process):
 
     def _switch_file_handler(self, path: Path):
         logger.info("Switching file handler to %s", path)
-        prev = self._file_handler
-        self._add_file_handler(path)
+        with self._listener.handlers_lock:
+            prev = self._file_handler
+            self._add_file_handler(path)
+            if prev is not None:
+                self._listener.handlers = tuple(
+                    handler for handler in self._listener.handlers
+                    if handler != prev
+                )
+                prev.close()
         if prev is not None:
-            logger.verbose("removing previous handler %s", prev)
-            self._listener.handlers = tuple(
-                handler for handler in self._listener.handlers
-                if handler != prev
-            )
-            logger.debug("new handlers: %s", self._listener.handlers)
-            prev.close()
+            logger.verbose("removed previous handler %s; new handlers: %s", prev, self._listener.handlers)
 
     #
 
@@ -292,7 +293,7 @@ class LogQueueListenerProc(Process):
             args, kwargs = data[1]
             meth = getattr(self, f"_{cmd}", None)
             if meth is None:
-                logger.warning("unknown command: %sr", cmd)
+                logger.warning("unknown command: %r", cmd)
                 command_executed()
                 continue
             try:
@@ -312,6 +313,8 @@ def main_exception_hook(exc_type, exc_value, exc_traceback):
 
 
 def thread_exception_hook(arg):
+    if arg.exc_type is not None and issubclass(arg.exc_type, SystemExit):
+        return  # a thread that calls sys.exit() ends normally, as threading's own hook treats it
     logger.exception("Fatal unhandled thread exception: %s", arg.exc_value)
     _notify_fatal_exception(f"thread exception ({arg.thread.name})", arg.exc_value)
 
@@ -465,6 +468,9 @@ class WithThreadIdQueueListener(logging.handlers.QueueListener):
         super().__init__(*args, **kwargs)
         self._2_sorter = []
         self._q_2_sorter_lock = threading.Lock()
+        #: Held while a record goes to the handlers and while the handlers are
+        #: swapped, so a record never reaches a file handler being closed.
+        self.handlers_lock = threading.RLock()
         self._delay_buffer = 0.25  # aggregate records up to that age, and only output when older than that, sorted
         self._recheck_delay = 0.1  # delay between re-aggregate/sorts
         self._sorter_thread = threading.Thread(target=self._sorter, daemon=True)
@@ -508,13 +514,14 @@ class WithThreadIdQueueListener(logging.handlers.QueueListener):
                 break
 
     def _handle(self, record):
-        for handler in self.handlers:
-            if not self.respect_handler_level:
-                process = True
-            else:
-                process = record.levelno >= handler.level
-            if process:
-                handler.handle(record)
+        with self.handlers_lock:
+            for handler in self.handlers:
+                if not self.respect_handler_level:
+                    process = True
+                else:
+                    process = record.levelno >= handler.level
+                if process:
+                    handler.handle(record)
 
     def handle(self, record):
         record = self.prepare(record)
