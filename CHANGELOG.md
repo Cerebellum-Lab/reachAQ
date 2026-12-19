@@ -209,6 +209,80 @@ All notable changes to reachAQ are recorded here. The format follows
 - **A numbered video's processed-frames file carries its number** (`_processed_frames_1.txt`),
   as its timestamps file does. Recordings that overwrite, the normal case, are unchanged. (Audit
   B5-36.)
+- **Local API.** A nonce still waiting for its reply is refused for a second request, and a
+  reply that cannot be encoded is reported instead of dropped. The client keeps reading after a
+  line that is not a JSON object and releases a finished nonce's queue. A coalesced repeat event
+  is not sent to API clients twice. API discovery ignores records of another account and
+  records without a start time. (Audit B6-05, B6-06, B6-20, B6-24, B6-25.)
+- **Configuration.** An unknown setting names its section and key; nested keys load as
+  written. Hardware switches must be `true` or `false`. Laser command limits and scales must be
+  finite, and two lasers cannot share an output line. (Audit B6-07, B6-08, B6-09, B6-10, B6-21.)
+- **An infinite cue interval is refused**, and an infinite delay tau falls back to the default.
+  (Audit B6-13.)
+- **A stopped pellet monitor keeps no pose samples.** (Audit B6-12.)
+- **DCS and animal files are written atomically** and keep their permissions. (Audit B6-14.)
+- **Logging and events.** A record never reaches a file handler that is being closed. An event
+  posted while the event log closes is queued before the stop marker, goes to the hour file of
+  its own time, and the CSV is opened with `newline=''`. (Audit B6-15, B6-17, B6-18, B6-19.)
+- **Live queue.** A put without an index clears the slot's category; a shift target is dumped
+  as an offset. (Audit B6-22, B6-23.)
+- **Hardware panel and laser panel.** Motor feedback says STOPPED or NEEDS HOME and shows the
+  real position. The laser footer says when a pulse leaves the shutter open. (Audit B7-08,
+  B7-09.)
+- **A stale Next or Previous phase action at the end of a plan does nothing.** (Audit B7-10.)
+- **A malformed moved-camera settings file reverts the control** like an unwritable one.
+  (Audit B7-14.)
+- **Pose labelling follows the frame's width** as well as its height. (Audit B7-15.)
+- **Latency analysis finds each CAN ack by binary search**, not a scan of every ack. The
+  rebuild tool's help says the delivery override does not supply a missing exposure. (Audit
+  B8-03, B8-06.)
+- **Animal metadata.** A locked or busy registry cache is no longer moved aside as corrupt. A
+  server database query that writes or holds a second statement is refused. The docs and the
+  refresh command's help say a refresh replaces the cache a running app reads. (Audit B8-05,
+  B8-07, B8-09.)
+- **The pellet delivery test tool.** Disconnect clears a command whose ack never came; a motor
+  configuration that cannot be loaded closes the connection; an unused import that failed on
+  Windows is gone. The README says the tool has no STOP. (Audit B8-11, B8-12, B8-13, B8-14.)
+- **The NI-DAQ wiring check** uses the app's CAN transport settings, and a failed read lowers
+  the output it holds. The monitor's wiring button is disabled only when the check starts.
+  (Audit B8-15, B8-18, B11-08.)
+- **Reach segmentation and 3D preparation.** A reach's `delay_since_presented` counts from the
+  first pellet presentation offset. Offline 3D warns when it pairs cameras by row because a
+  file has no frame index, and when a camera has no recorded frame rate. A recorded-offsets file
+  whose checksum does not match no longer stops the search for one that does. The reach-event,
+  pellet-history and 3D files are written to a temporary file and renamed. (Audit B9-04, B9-07,
+  B9-10, B9-14.)
+- **Pose training.** The final weights and their sidecar are written to temporary files and
+  renamed, so an interrupted save leaves the previous pair. A labelled image removed from the
+  dataset is deleted when the dataset is saved, not at once, and adding it again keeps it. Revert
+  asks before it discards the labels. (Audit B9-08, B9-09, B11-07.)
+- **The multi-resolution calibration report says when stereo checks were not possible.**
+  (Audit B10-04.)
+- **An `inf` camera setting no longer stops the configuration save**; it is kept as written, as
+  `nan` is. (Audit B10-07.)
+- **Simulation.** `--simulate` help says that a `-c` configuration keeps its own cameras and data folder, and a simulation refuses to run in the
+  rig's own configuration folder. (Audit B10-09, B10-11.)
+- **SoftMouse over HTTPS.** The login follows redirects only to the same scheme and host, at
+  most 10, and a 301-303 is followed with a GET without the password. (Audit B10-12, B10-13.)
+- **DAQ ports.** A save keeps each board's breakout, independent mode can be saved, and a
+  refused save says why. (Audit B11-03, B11-04.)
+- **Settings dialogs.** Animal metadata setup reports a preferences save that fails. The
+  behavior page's intertrial analysis switch can be changed only when Ready and is put back
+  when the change is refused. Preferences shows a configured value outside the usual range
+  instead of clamping it. A protocol library action that fails on disk is reported. (Audit
+  B11-06, B11-09, B11-10, B11-12.)
+- **NI delivery calibration.** The tool refuses any output the laser configuration drives
+  (auxiliary and PMT shutter outputs too), however the name is spelled, and the jumper check
+  returns its output to 0 V when a read fails. (Audit B12-03, B12-04.)
+- **A laser kill test victim whose orchestrator died closes the output** in the sigterm and
+  sigkill modes too, not after an hour. (Audit B12-05.)
+- **Live overlay.** A part reported without a position this frame is hidden, not left at its
+  last position, and a part outside the colour table keeps its colour across restarts. A
+  camera frame whose width is not a multiple of 4 is no longer drawn sheared. (Audit B12-07,
+  B12-08, B12-10.)
+- **The training plan card is rebuilt when a plan reloads with other phases.** (Audit B12-09.)
+- **Playback cameras loop at the end of the file** even when OpenCV's frame count estimate is
+  wrong, and the frame rate estimate no longer divides by zero. (Audit B12-11.)
 
 ## [4.4.0] - 2026-12-17
 
