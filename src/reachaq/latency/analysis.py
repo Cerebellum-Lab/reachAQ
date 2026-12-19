@@ -376,18 +376,26 @@ def can_loop(*, can_events, wall_map) -> dict:
     acks = rows(b"ack")
     ack_perf = numpy.full(len(tokens), NAN)
     ack_wall = numpy.full(len(tokens), NAN)
+    # Acks grouped by uuid, each group in time order (a stable sort keeps the
+    # earlier row first on a tie), so each send is one binary search instead
+    # of a scan of every ack.
+    acks_by_uuid = {}
+    for value in numpy.unique(acks["can_uuid"]):
+        group = numpy.flatnonzero(acks["can_uuid"] == value)
+        group = group[numpy.argsort(acks["perf"][group], kind="stable")]
+        acks_by_uuid[float(value)] = (group, acks["perf"][group])
     for index in range(len(tokens)):
         if uuid[index] < 0 or not math.isfinite(send[index]):
             continue
         # The 8-bit uuid wraps, so the ack is the first one with this uuid
         # after this send, and within two seconds of it.
-        match = numpy.flatnonzero(
-            (acks["can_uuid"] == uuid[index])
-            & (acks["perf"] >= send[index])
-            & (acks["perf"] <= send[index] + 2.0)
-        )
-        if match.size:
-            first = match[numpy.argmin(acks["perf"][match])]
+        found = acks_by_uuid.get(float(uuid[index]))
+        if found is None:
+            continue
+        group, group_perf = found
+        position = int(numpy.searchsorted(group_perf, send[index], side="left"))
+        if position < len(group) and group_perf[position] <= send[index] + 2.0:
+            first = group[position]
             ack_perf[index] = acks["perf"][first]
             ack_wall[index] = acks["kernel_wall"][first]
     trial_perf = numpy.full(len(tokens), NAN)

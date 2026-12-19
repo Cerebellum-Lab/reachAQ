@@ -248,3 +248,22 @@ def test_hardware_loop_without_output_edges_is_absent():
                                     unusable={"laser1_diode": "swing 0.0001 against noise"})
     assert result["status"] == "absent"
     assert "laser1_diode" in result["reason"]
+
+
+def test_can_loop_takes_the_first_ack_of_the_uuid_after_each_send():
+    # The 8-bit uuid wraps: two sends share uuid 9. Acks are recorded out of
+    # time order, and one comes more than two seconds after the last send.
+    events = np.zeros(12, dtype=CAN_EVENT_DTYPE)
+    _sent_command(events, 0, b"t1", 9, 1.000)
+    _sent_command(events, 4, b"t2", 9, 1.500)
+    events[8] = (b"ack", b"", b"", 9, 1.520, np.nan, np.nan)
+    events[9] = (b"ack", b"", b"", 9, 1.010, np.nan, np.nan)
+    events[10] = (b"ack", b"", b"", 9, 9.000, np.nan, np.nan)
+    events[11] = (b"ack", b"", b"", 7, 1.001, np.nan, np.nan)
+
+    result = analysis.can_loop(can_events=events, wall_map=None)
+
+    stages = _stages(result)
+    assert result["summary"] == {"commands": 2, "acked": 2}
+    assert stages["round_trip"]["n"] == 2
+    assert stages["round_trip"]["p50"] == pytest.approx(0.015)
