@@ -127,3 +127,25 @@ def test_turing_cards_train_in_fp32_and_newer_ones_in_bf16(monkeypatch):
     assert autocast_dtype("cuda") is None
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 9))
     assert autocast_dtype("cuda") is torch.bfloat16
+
+
+def test_a_crash_between_the_weights_and_the_sidecar_never_pairs_new_with_old(tmp_path, monkeypatch):
+    # B9-08: training into a folder that holds a model, the new weights were
+    # written before the sidecar, so a crash between them left them under the
+    # old sidecar.
+    from reachaq.inference.keypoint import train as train_module
+
+    output = tmp_path / "m"
+    _run(output)
+    real_replace = os.replace
+
+    def crash_on_weights(source, target):
+        if os.path.basename(target) == WEIGHTS:
+            raise OSError("crash")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(train_module.os, "replace", crash_on_weights)
+    with pytest.raises(OSError, match="crash"):
+        _run(output)
+
+    assert not (output / SIDECAR).exists()
