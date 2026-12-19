@@ -114,6 +114,9 @@ class PoseDataset:
         self.val_sessions = sorted(set(val_sessions))
         self.meta = dict(meta or {})
         self.rows: typing.List[FrameRow] = []
+        # Frames removed since the last save: their images go when save()
+        # writes the labels without them, so an unsaved removal loses nothing.
+        self._removed_images: typing.Set[str] = set()
 
     # -- files ------------------------------------------------------------
 
@@ -189,6 +192,12 @@ class PoseDataset:
             values = ["" if numpy.isnan(v) else f"{v:.3f}" for v in row.points.reshape(-1)]
             writer.writerow([row.frame, row.session, row.status, *values])
         _atomic_write(os.path.join(self.path, LABELS_FILE), text.getvalue().encode("utf-8"))
+        for frame in sorted(self._removed_images):
+            try:
+                os.remove(self.image_path(frame))
+            except FileNotFoundError:
+                pass
+        self._removed_images.clear()
 
     # -- rows -------------------------------------------------------------
 
@@ -220,6 +229,7 @@ class PoseDataset:
             raise ValueError(f"{frame!r} is already in the dataset")
         path = self.image_path(frame)
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._removed_images.discard(frame)
         if not cv2.imwrite(path, image):
             raise OSError(f"cannot write {path!r}")
         if points is None:
@@ -243,10 +253,7 @@ class PoseDataset:
 
     def remove(self, frame: str) -> None:
         self.rows.remove(self.row(frame))
-        try:
-            os.remove(self.image_path(frame))
-        except FileNotFoundError:
-            pass
+        self._removed_images.add(frame)
 
     def frames_from(self, session: str) -> typing.List[str]:
         return [row.frame for row in self.rows if row.session == session]

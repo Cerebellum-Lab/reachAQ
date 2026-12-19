@@ -277,3 +277,31 @@ def test_read_frames_can_shrink_as_it_decodes(tmp_path):
     found = read_frames(str(video), [0, 5], size=32)
     assert found[5].shape == (32, 32)
     assert found[5].dtype == numpy.uint8
+
+
+def test_an_unsaved_removal_keeps_the_image_the_saved_labels_name(tmp_path):
+    # B9-09: remove() deleted the image at once, so closing without saving
+    # left labels.csv naming a missing image.
+    data = _dataset_with_rows(tmp_path)
+    frame = data.rows[0].frame
+    data.remove(frame)
+
+    reopened = PoseDataset.open(data.path)
+    assert os.path.exists(reopened.image_path(frame))
+    reopened.content_hash()
+
+    data.save()
+    assert not os.path.exists(data.image_path(frame))
+    assert frame not in [row.frame for row in PoseDataset.open(data.path).rows]
+
+
+def test_a_frame_removed_and_added_again_keeps_its_new_image(tmp_path):
+    data = _dataset_with_rows(tmp_path)
+    row = data.rows[0]
+    data.remove(row.frame)
+    stem = row.frame.split("/")[-1].rsplit(".", 1)[0]
+    again = data.add_image(numpy.full((FRAME_SIZE, FRAME_SIZE), 9, "uint8"), row.session, stem)
+    data.save()
+
+    assert again == row.frame
+    assert os.path.exists(data.image_path(again))
