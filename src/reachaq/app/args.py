@@ -68,7 +68,9 @@ def make_reachaq_parser(
                         action="store_true")
     parser.add_argument("--simulate", action="store_true",
                         help="run on simulated cameras, NI-DAQ, CAN board and laser, "
-                             "with configuration, preferences and data in --sim-home")
+                             "with configuration, preferences and data in --sim-home; "
+                             "a -c configuration keeps its own cameras and data folder, "
+                             "and --preferences-file its own preferences")
     parser.add_argument("--sim-home", type=Path, default=Path("~/.reachaq-sim"),
                         help="the simulation's own home folder, used with --simulate")
     parser.add_argument("--sim-reset", action="store_true",
