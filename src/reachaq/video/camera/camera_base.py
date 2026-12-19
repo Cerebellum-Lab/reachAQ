@@ -207,7 +207,9 @@ class CameraBase:
         return True
 
     def _calculate_fps(self) -> float:
-        if self._frame_count > 1:
-            return self._frame_count * 1e9 / (self._last_when - self._capture_start)
+        span = self._last_when - self._capture_start
+        # Two time_ns() reads within one clock tick (Windows) give a zero span.
+        if self._frame_count > 1 and span > 0:
+            return self._frame_count * 1e9 / span
 
         return 0
