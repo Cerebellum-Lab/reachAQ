@@ -644,13 +644,15 @@ class NidaqMonitorWindow(QMainWindow):
 
     # ------------------------------------------------------------------ stimulus
 
-    def _run_in_background(self, work, done) -> None:
+    def _run_in_background(self, work, done) -> bool:
+        """Start `work` on the worker; False, with the reason shown, while another runs."""
         if self._worker is not None and self._worker.isRunning():
             self._status.setText("another action is still running")
-            return
+            return False
         self._worker = _Worker(work, self)
         self._worker.finished_with.connect(done)
         self._worker.start()
+        return True
 
     def _play_tone(self) -> None:
         frequency = int(self._tone_hz.value())
@@ -690,13 +692,16 @@ class NidaqMonitorWindow(QMainWindow):
 
     def _run_wiring_test(self) -> None:
         shutters = self._test_shutters.isChecked()
+        started = self._run_in_background(
+            lambda: self._session.run_wiring_test(open_shutters=shutters),
+            self._wiring_test_finished)
+        if not started:
+            # Refused while another action runs: the button stays usable.
+            return
         self._run_test.setEnabled(False)
         self._test_output.setPlainText(
             "Running " + " ".join(self._session.wiring_test_command(
                 open_shutters=shutters)) + "\n")
-        self._run_in_background(
-            lambda: self._session.run_wiring_test(open_shutters=shutters),
-            self._wiring_test_finished)
 
     def _wiring_test_finished(self, ok: bool, output: str) -> None:
         self._run_test.setEnabled(True)
