@@ -225,6 +225,23 @@ def test_run_holds_the_home_lock_and_a_second_run_writes_nothing(home, tmp_path)
     acquire_instance_lock(run.lock_path).close()  # released with the handle
 
 
+def test_the_rig_settings_folder_is_refused_as_the_sim_home(home, tmp_path, monkeypatch):
+    # B10-11: --sim-home ~/reachAQ --sim-reset overwrote the rig's configuration,
+    # preferences and motor files and replaced its calibration folder.
+    from reachaq.core import config_directory
+
+    rig = tmp_path / "rig-settings"
+    rig.mkdir()
+    (rig / "system_configuration.yaml").write_text("the rig's")
+    monkeypatch.setattr(config_directory, "DEFAULT_CONFIG_DIR", rig)
+
+    with pytest.raises(SystemExit, match="settings folder"):
+        prepare_simulation(_parse("--sim-home", rig.as_posix(), "--sim-reset"))
+
+    assert sorted(path.name for path in rig.iterdir()) == ["system_configuration.yaml"]
+    assert (rig / "system_configuration.yaml").read_text() == "the rig's"
+
+
 @needs_flock
 def test_a_held_home_refuses_before_creating_it(home, tmp_path):
     sim = tmp_path / "sim"

@@ -96,6 +96,10 @@ def prepare_simulation(args) -> SimulationRun:
 
     home = Path(getattr(args, "sim_home", None) or DEFAULT_SIM_HOME).expanduser().resolve()
     reset = bool(getattr(args, "sim_reset", False))
+    # Before reachaq.core is imported (_refuse_the_rig_folder imports it): it
+    # imports diamond_triangle_config, which reads this once.
+    os.environ[ENV_DIAMOND_TRIANGLE_CONFIG] = home.joinpath("diamond_triangle_offset.yaml").as_posix()
+    _refuse_the_rig_folder(home)
     # Before any file is written: a second run must not regenerate the
     # configuration under a running one. The lock makes only the home's parent.
     home.parent.mkdir(parents=True, exist_ok=True)
@@ -108,12 +112,32 @@ def prepare_simulation(args) -> SimulationRun:
         raise
 
 
+def _refuse_the_rig_folder(home: Path) -> None:
+    """Raise SystemExit, having written nothing, when `home` is the rig's own settings folder.
+
+    A simulation regenerates the configuration, preferences and motor files of
+    its home and replaces its calibration folder, so a rig folder given as
+    --sim-home would lose them.
+    """
+    from reachaq.core.config_directory import DEFAULT_CONFIG_DIR
+
+    rig_folders = {DEFAULT_CONFIG_DIR.expanduser().resolve()}
+    try:
+        from reachaq.app.model.user_preferences import stored_configuration_location
+        rig_folders.add(stored_configuration_location().resolve())
+    except Exception:  # no Qt settings to read: the default folder is still refused
+        pass
+    if home in rig_folders:
+        raise SystemExit(
+            f"--sim-home {home} is this computer's reachAQ settings folder; a simulation "
+            "would replace its configuration, preferences, motor files and calibration. "
+            "Choose another folder.")
+
+
 def _prepare_locked(args, home: Path, reset: bool, instance_lock) -> SimulationRun:
     for directory in (home, home / "Data", home / "animals"):
         directory.mkdir(parents=True, exist_ok=True)
-    # Before reachaq.core is imported: it imports diamond_triangle_config,
-    # which reads this once.
-    os.environ[ENV_DIAMOND_TRIANGLE_CONFIG] = home.joinpath("diamond_triangle_offset.yaml").as_posix()
+
 
     from reachaq.core import SystemConfiguration
 
