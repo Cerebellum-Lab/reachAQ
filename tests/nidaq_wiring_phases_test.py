@@ -250,3 +250,44 @@ def test_the_frequency_mapping_answers_by_line_name():
     # Every mapped frequency resolves back to the line it raises.
     for frequency, field in TONE_CONFIRMATION_FREQUENCIES_HZ:
         assert tone_confirmation_frequency(field) == frequency
+
+
+class _FailingPort:
+    """A port that reads once while being opened, then fails."""
+
+    def __init__(self):
+        self.reads = 0
+        self.di_channels = SimpleNamespace(add_di_chan=lambda channel: None)
+
+    def read(self):
+        self.reads += 1
+        if self.reads > 2:
+            raise RuntimeError("DI read failed")
+        return 0
+
+    def close(self):
+        pass
+
+
+class _OutputBoard:
+    def __init__(self):
+        self.levels = []
+
+    def set_digital_output(self, output, level):
+        self.levels.append((output, level))
+
+
+def test_a_read_that_fails_while_an_output_is_held_lowers_it(monkeypatch):
+    # B8-18: the read between the high and the low raised, so the output stayed high.
+    monkeypatch.setattr(verify, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(verify, "DIGITAL_PORTS", ("port0",))
+    port = _FailingPort()
+    nidaqmx = SimpleNamespace(Task=lambda name: port)
+    board = _OutputBoard()
+
+    with pytest.raises(RuntimeError, match="DI read failed"):
+        verify.check_digital(nidaqmx, board, None, [_point("stim", "PXI1Slot5/port0/line0")],
+                             lambda label, observed: None)
+
+    assert board.levels[0][1] is True
+    assert board.levels[-1] == (board.levels[0][0], False)
