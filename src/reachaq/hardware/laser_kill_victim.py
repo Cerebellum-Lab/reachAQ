@@ -227,9 +227,15 @@ def act(
         _shut_down(model, operation)
         return 0
     if mode in ("sigterm", "sigkill"):
-        # The orchestrator's signal ends this sleep. Getting past it means no
-        # signal came.
-        pause(3600)
+        # The orchestrator's signal ends this wait; getting past it means no
+        # signal came. An orchestrator that died between the cue and its
+        # signal would leave the output held for the hour, so, as in hang,
+        # the output is closed once the parent has gone.
+        for _second in range(3600):
+            pause(1)
+            if is_orphaned():
+                _shut_down(model, operation)
+                return 3
         return 3
     if mode == "exception":
         raise RuntimeError("laser kill test: exception mode")
