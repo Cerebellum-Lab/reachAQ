@@ -300,11 +300,12 @@ class FixedArrayMultiQueue:
         cur_view = memoryview(self._buffers[buffer_index][camera][batch_index]).cast("B")
         # reshape does not copy if not necessary
         cur_view[:] = content.reshape(-1)
-        if frame_idx is not None:
-            b = numpy.frombuffer(
-                memoryview(self._frame_indices).cast("B"), "int64", len(self._frame_indices)
-            ).reshape((self._cam_count, self._depth, self._frames_per_camera))[camera]
-            b[buffer_index][batch_index] = frame_idx
+        # No index is a plain live frame (-1, ONLINE_NO_RECORDING): the slot must
+        # not keep a previous frame's EOF or PADDING category.
+        b = numpy.frombuffer(
+            memoryview(self._frame_indices).cast("B"), "int64", len(self._frame_indices)
+        ).reshape((self._cam_count, self._depth, self._frames_per_camera))[camera]
+        b[buffer_index][batch_index] = -1 if frame_idx is None else frame_idx
         stamps = numpy.frombuffer(
             memoryview(self._frame_perf_c).cast("B"), "float64",
             len(self._frame_perf_c)

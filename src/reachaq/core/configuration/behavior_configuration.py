@@ -255,7 +255,9 @@ def add_behavior_configuration_representers(dumper: Type[yaml.SafeDumper]):
 
     from reachaq.core.configuration import repr_offset3d_tuple
 
-    dumper.add_representer(ShiftXYZTarget, repr_offset3d_tuple)
+    # A dataclass, not a tuple: written as the Offset3DTuple that replaced it.
+    dumper.add_representer(ShiftXYZTarget, lambda dumper_, target: repr_offset3d_tuple(
+        dumper_, Offset3DTuple(**dataclasses.asdict(target))))
     # changed to use Offset3dTuple
 
 
