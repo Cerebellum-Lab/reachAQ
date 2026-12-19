@@ -922,6 +922,26 @@ def test_intersession_offsets_of_a_library_entry_come_from_the_offsets_store(tmp
     assert _load_saved_offsets(entry.as_posix()) == ({"x_off": 3.0}, False)
 
 
+def test_a_recorded_offsets_file_is_found_past_a_same_named_file_with_another_sha256(tmp_path):
+    # B9-10: the search stopped at the first file of the recorded name, even
+    # when its sha256 differed and a later place kept the right one.
+    from reachaq.inference.analysis.prepare_jetson_data import _recorded_offsets_path
+
+    entry = _entry(tmp_path / "reachAQ")
+    store_dir = entry.parent / ".offsets" / entry.name
+    store_dir.mkdir(parents=True)
+    used = pickle.dumps({"x_off": 5.0})
+    (store_dir / DEFAULT_CAM_OFFSET_FILE_NAME).write_bytes(pickle.dumps({"x_off": 6.0}))
+    (entry / DEFAULT_CAM_OFFSET_FILE_NAME).write_bytes(used)
+    recorded = {"name": DEFAULT_CAM_OFFSET_FILE_NAME, "sha256": hashlib.sha256(used).hexdigest()}
+
+    assert _recorded_offsets_path(entry.as_posix(), recorded) == (entry / DEFAULT_CAM_OFFSET_FILE_NAME, "")
+
+    (entry / DEFAULT_CAM_OFFSET_FILE_NAME).unlink()
+    path, why = _recorded_offsets_path(entry.as_posix(), recorded)
+    assert path is None and "does not have the sha256" in why
+
+
 def test_intersession_offsets_fall_back_to_a_legacy_entry_s_own_file(tmp_path):
     config = tmp_path / "reachAQ"
     legacy = config / NAME

@@ -613,12 +613,17 @@ def _recorded_offsets_path(src_dir: str, recorded: dict) -> Tuple[Optional[Path]
     if library is not None:
         places += [offsets_dir(library, offsets_key(library, folder.name)), offsets_dir(library, folder.name)]
     places.append(folder)
+    # A file of that name with another sha256 does not end the search: a later
+    # place may still keep the one the session used.
+    mismatched = []
     for place in dict.fromkeys(places):
         candidate = place / name
         if candidate.is_file():
             if hashlib.sha256(candidate.read_bytes()).hexdigest() == recorded["sha256"]:
                 return candidate, ""
-            return None, f"{candidate} does not have the sha256 the session recorded"
+            mismatched.append(str(candidate))
+    if mismatched:
+        return None, f"{', '.join(mismatched)} does not have the sha256 the session recorded"
     return None, f"{name} is no longer kept for the calibration in {src_dir}"
 
 
