@@ -183,3 +183,14 @@ def test_cancel_is_available_after_a_failed_run(qapp, tmp_path):
     app_model.pose_training._set_state(TrainingState.FAILED)
     window.refresh_training_controls()
     assert window.cancel_button.isEnabled()
+
+
+def test_a_frame_of_another_width_and_the_same_height_resizes_the_scene(qapp):
+    # B7-15: the scene rect followed the row count only.
+    view = KeypointLabelView()
+    nan = numpy.full((3, 2), numpy.nan, "float32")
+    view.set_frame(numpy.zeros((64, 64), "uint8"), nan, PARTS, pending=False)
+    view.set_frame(numpy.zeros((64, 96), "uint8"), nan, PARTS, pending=False)
+    rect = view.scene().sceneRect()
+    assert (rect.width(), rect.height()) == (96, 64)
+    assert view._inside(QPointF(90, 10)) and not view._inside(QPointF(10, 70))

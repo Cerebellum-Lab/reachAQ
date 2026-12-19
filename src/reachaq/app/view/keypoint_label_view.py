@@ -59,7 +59,7 @@ class KeypointLabelView(QGraphicsView):
         self._dragging: typing.Optional[int] = None
         # A placing click selects the next part on release; a drag does not.
         self._advance = False
-        self._size = 0
+        self._size = (0, 0)  # (columns, rows) of the frame shown
 
     # -- state ------------------------------------------------------------
 
@@ -86,8 +86,8 @@ class KeypointLabelView(QGraphicsView):
         rows, cols = image.shape[:2]
         qimage = QImage(image.data, cols, rows, cols, QImage.Format.Format_Grayscale8).copy()
         self._pixmap.setPixmap(QPixmap.fromImage(qimage))
-        if rows != self._size:
-            self._size = rows
+        if (cols, rows) != self._size:
+            self._size = (cols, rows)
             self.scene().setSceneRect(QRectF(-0.5, -0.5, cols, rows))
             self.fit()
         if list(parts) != self._parts:
@@ -158,7 +158,8 @@ class KeypointLabelView(QGraphicsView):
         return index if distance[index] <= HIT_RADIUS else None
 
     def _inside(self, scene: QPointF) -> bool:
-        return -0.5 <= scene.x() < self._size - 0.5 and -0.5 <= scene.y() < self._size - 0.5
+        cols, rows = self._size
+        return -0.5 <= scene.x() < cols - 0.5 and -0.5 <= scene.y() < rows - 0.5
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt's name
         if not self._parts:
