@@ -80,6 +80,10 @@ class PelletMisplacedDetector(BaseDetector[PelletMisplacedDetectorConfiguration]
         if pellet_inference_3d is None:
             # no need put None 3d loc, the check is done by timer
             return
+        if not self._running:
+            # Only the running check drops old samples; a stopped monitor
+            # (IDLE, calibration, DCS) must not keep collecting them.
+            return
         rel_to_diamond = dcs_cfg.diamond_coord - pellet_inference_3d
         dcs_pellet_3d = dcs_cfg.inference_to_diamond(rel_to_diamond)
         if __debug__:
