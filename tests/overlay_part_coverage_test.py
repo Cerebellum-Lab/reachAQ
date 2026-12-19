@@ -192,3 +192,15 @@ def test_regating_is_idempotent():
     algorithm.set_confidence_threshold(0.25)
 
     assert algorithm._plot_threshold == pytest.approx(0.25)
+
+
+def test_a_part_reported_as_none_is_hidden_not_left_stale(qapp):
+    # B12-07: a None value was skipped, so its dot kept the last position.
+    view = _view(qapp)
+    view.set_points(_points(("Pellet", "Star")))
+    points = _points(("Pellet",))
+    points["Star"] = None
+    view.set_points(points)
+
+    assert _visible(view) == {"Pellet"}
+
