@@ -235,7 +235,7 @@ def normalize_cue_intervals(values: Iterable[int]) -> Tuple[int, ...]:
             raise ValueError("Cue intervals must be integer milliseconds")
         try:
             numeric = int(value)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("Cue intervals must be integer milliseconds") from exc
         if numeric != value:
             raise ValueError("Cue intervals must be integer milliseconds")
@@ -293,7 +293,7 @@ def normalize_tau_ms(value: Any) -> int:
         return EXPONENTIAL_CDF_TAU_MS
     try:
         tau_ms = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return EXPONENTIAL_CDF_TAU_MS
     return max(
         MINIMUM_EXPONENTIAL_CDF_TAU_MS,

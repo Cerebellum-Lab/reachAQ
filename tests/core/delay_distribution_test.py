@@ -283,3 +283,14 @@ def test_calculated_profile_tracks_distance_from_the_reference_cdf():
     assert profile.categorical_cdf_at_values[-1] == 1.0
     assert profile.continuous_mass_below_first_value > 0.0
     assert profile.continuous_mass_above_last_value > 0.0
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+def test_an_infinite_cue_interval_is_a_value_error(value):
+    # B6-13: int(inf) raised OverflowError, which callers do not catch.
+    with pytest.raises(ValueError):
+        normalize_cue_intervals((value,))
+
+
+def test_an_infinite_tau_falls_back_like_any_unreadable_tau():
+    assert normalize_tau_ms(float("inf")) == normalize_tau_ms("not a number")
