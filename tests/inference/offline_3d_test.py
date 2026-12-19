@@ -964,3 +964,20 @@ def test_recorded_geometry_reads_params_as_the_app_does():
         assert offline_3d.recorded_geometry(params) == calibration_geometry.live_inference_geometry(params), params
     with pytest.raises(ValueError):
         offline_3d.recorded_geometry({"hbin": 2, "vbin": 4})
+
+
+def test_one_pose_file_without_frame_idx_is_named_when_all_pair_by_row(caplog):
+    # B9-07: every camera fell back to pairing by row, with no word of it.
+    from types import SimpleNamespace
+
+    with_index = SimpleNamespace(node_names=["Pellet"], frame_idx=np.arange(3), n_rows=3,
+                                 path=Path("left_live.h5"))
+    without = SimpleNamespace(node_names=["Pellet"], frame_idx=None, n_rows=3,
+                              path=Path("right_live.h5"))
+
+    with caplog.at_level(logging.WARNING):
+        poses = offline_3d._SessionPoses([], [with_index, without], 0.5)
+
+    assert list(poses.frames) == [0, 1, 2]
+    assert "pairs frames by row" in caplog.text and "right_live.h5" in caplog.text
+    assert "left_live.h5" not in caplog.text
