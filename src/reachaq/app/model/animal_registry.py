@@ -52,6 +52,11 @@ class AnimalRegistry:
             self._initialize()
         except RegistrySchemaError:
             raise
+        except sqlite3.OperationalError:
+            # Locked, busy or unable to open: the file is not corrupt (that is
+            # a plain DatabaseError), so it must not be moved aside, and a
+            # writer holding it would otherwise commit into the backup.
+            raise
         except sqlite3.DatabaseError:
             if not self.path.exists():
                 raise
