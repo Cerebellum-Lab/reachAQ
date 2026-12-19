@@ -481,3 +481,28 @@ def test_stop_stops_the_stage_and_the_laser(qapp):
     finally:
         content.deleteLater()
         qapp.processEvents()
+
+
+def test_motor_feedback_says_stopped_or_needs_home_and_shows_the_real_position(qapp, app_model):
+    # B7-08: it read green LIVE after a STOP and showed a position past travel as 35.
+    hardware = app_model.hardware
+    content = HardwareControlContent(app_model)
+    try:
+        position = Offset3DTuple(2.0, 36.5, -0.5)
+        hardware._last_motor_coordinates = position
+        hardware._pellet_version = "2.4.0"
+        hardware._estop_record = {"reason": "operator STOP"}
+        content._on_hardware_model_property_changed(HardwareModel.PELLET_ESTOP_PROPERTY, None, None)
+        assert content._motor_feedback_label.text() == _format_motor_feedback("STOPPED", position)
+        hardware._estop_record = None
+        hardware._axes_needing_home = ("Y",)
+        content._on_hardware_model_property_changed(HardwareModel.PELLET_NEEDS_HOME_PROPERTY, None, None)
+        assert content._motor_feedback_label.text() == _format_motor_feedback("NEEDS HOME", position)
+        hardware._axes_needing_home = ()
+        content._on_hardware_model_property_changed(HardwareModel.POS_XYZ, position, None)
+        assert content._motor_feedback_label.text() == "• LIVE •   X 2.0 | Y 36.5 | Z −0.5 mm"
+    finally:
+        hardware._estop_record = None
+        hardware._axes_needing_home = ()
+        hardware._pellet_version = ""
+        hardware._last_motor_coordinates = Offset3DTuple(math.nan, math.nan, math.nan)

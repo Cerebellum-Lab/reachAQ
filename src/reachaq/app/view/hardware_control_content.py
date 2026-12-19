@@ -334,10 +334,11 @@ class HardwareControlContent(ContentWidget):
         self.update()
 
     def _update_motor_feedback(self):
+        # The reported position as it is: clamping it to the 0-35 mm editor range
+        # showed a position past travel as 35 (audit B7-08).
         position = self._hardware_model.last_position
         if position is None:
             position = Offset3DTuple(math.nan, math.nan, math.nan)
-        position = _motor_to_ui_position(position)
         set_position = _motor_to_ui_position(
             self._hardware_model.motor_send_coordinates
         )
@@ -347,6 +348,12 @@ class HardwareControlContent(ContentWidget):
             color = "#6b7280"
         elif self._hardware_model.pellet_status_timeout_engaged:
             status = "STALE"
+            color = "#9a6700"
+        elif self._hardware_model.pellet_estop is not None:
+            status = "STOPPED"
+            color = "#b42318"
+        elif self._hardware_model.pellet_axes_needing_home:
+            status = "NEEDS HOME"
             color = "#9a6700"
         elif all(math.isfinite(value) for value in position):
             status = "LIVE"
@@ -451,6 +458,8 @@ class HardwareControlContent(ContentWidget):
             HardwareModel.SEND_Y,
             HardwareModel.SEND_Z,
             HardwareModel.DEVICE_PELLET_STATUS_TIMEOUT_ENGAGED,
+            HardwareModel.PELLET_ESTOP_PROPERTY,
+            HardwareModel.PELLET_NEEDS_HOME_PROPERTY,
         }:
             self._update_motor_feedback()
 
