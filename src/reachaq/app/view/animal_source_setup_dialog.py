@@ -351,13 +351,15 @@ class AnimalSourceSetupDialog(QDialog):
                     "" if self.kind_name == PublicationSource.kind else self.publish_mount.text()
                 ),
             )
+            # Inside the try: a preferences file that cannot be written is
+            # reported here, not raised out of the Save button.
+            save = getattr(self._preferences, "save", None)
+            if save is not None:
+                save()
         except Exception as exc:
             logger.warning("Animal metadata source setup not saved: %s", exc)
             self.status.setText(f"Not saved: {exc}")
             return
-        save = getattr(self._preferences, "save", None)
-        if save is not None:
-            save()
         logger.info(
             "Animal metadata source saved: kind=%s secrets=%s",
             self.saved.configuration.kind,
