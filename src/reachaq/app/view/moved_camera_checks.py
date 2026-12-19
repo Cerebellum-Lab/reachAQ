@@ -157,7 +157,7 @@ class MovedCameraChecks(QGroupBox):
                 self._app_model.reference_image_check_enabled = enabled
             else:
                 self._app_model.update_moved_camera_check(check, enabled=enabled)
-        except OSError as err:
+        except (OSError, ValueError, KeyError) as err:  # unwritable, or a malformed settings.yaml
             switch = self.switches[check]
             switch.blockSignals(True)
             try:
@@ -189,8 +189,8 @@ class MovedCameraChecks(QGroupBox):
             return
         try:
             self._app_model.update_moved_camera_check(check, **{field.key: value})
-        except OSError as err:
-            # settings.yaml could not be written: the field shows what is stored again.
+        except (OSError, ValueError, KeyError) as err:
+            # settings.yaml could not be written or read: the field shows what is stored again.
             edit.setText(self._stored[(check, field.key)])
             edit.setStyleSheet("")
             error.setText(f"{field.label}: not saved: {err}")
