@@ -801,6 +801,11 @@ def reorient_and_center_step1(
             center_len = 10
             if np.shape(center_3d)[0] < center_len:
                 center_len = 0
+            if orig_cam_offsets:
+                # The DCS or recorded offsets win; the session's own median of bp2use is
+                # only for a session with none recorded (B9-03).
+                logger.info("Centring on the loaded camera offsets, not on the session's %s", bp2use)
+                center_len = 0
 
         elif center_method[0] == 2:
 
