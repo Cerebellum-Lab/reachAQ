@@ -6,6 +6,8 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.5.1] - 2026-12-21
+
 ### Fixed
 
 - **An IO module digital ring that rolls over is reported once, as retention.** When a session
