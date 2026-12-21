@@ -27,6 +27,26 @@ All notable changes to reachAQ are recorded here. The format follows
 - **Manual pellet commands follow the app's state.** Home, Set, Load, Send, Retract, Release and
   Cover are disabled, and refused by the local API, during 3D calibration and DCS, and while a
   session arms, stops or aborts. They stay available during a recording. (Audit B7-04.)
+- **After STOP, or while an axis needs a home, the hardware panel's motion buttons are
+  disabled.** Set, Load, Send, Retract, Release and Cover say why in their tooltip; Home, STOP
+  and the position readout stay available. (Audit B7-07.)
+- **The unused Start/Stop action is gone.** It was never on a toolbar or menu, so its Ctrl+R
+  did nothing; System Mode is started from its combo box as before. (Audit B7-11.)
+- **Offline 3D centres on the DCS or recorded camera offsets.** The session's own Diamond
+  median replaced them; it is now used only for a session with no offsets recorded. Reach
+  counts are unchanged, as reach detection is translation-invariant; `_centered3D.h5`
+  coordinates move to the frame live 3D used. (Audit B9-03.)
+- **A simulation and the live app refuse each other.** A `--simulate` run takes the rig's
+  instance lock as well as its sim home's, and either one started while the other runs exits
+  with status 3. (Audit B10-10.)
+- **Starting System Mode closes the DAQ monitor**, releasing its lines and the paused NI input
+  stream before the acquisition opens them. (Audit B11-15.)
+- **Pulse trains.** A pulse as wide as its period, which made the whole train one continuous
+  level, is refused by the Pulse Builder, Run Pulse and Test stim. A train that pulses for more
+  than 5 s asks before it is saved, and before Run Pulse or Test stim first fires it; protocol
+  trials do not ask. (Audit B12-02.)
+- **An unknown delay preset in a cue interval profile is refused, naming it**, instead of
+  running the published 4 s preset. (Audit B6-13.)
 
 ### Fixed
 
@@ -283,6 +303,10 @@ All notable changes to reachAQ are recorded here. The format follows
 - **The training plan card is rebuilt when a plan reloads with other phases.** (Audit B12-09.)
 - **Playback cameras loop at the end of the file** even when OpenCV's frame count estimate is
   wrong, and the frame rate estimate no longer divides by zero. (Audit B12-11.)
+- **A numeric new-animal name cell reads as the ID does**: a whole number is `7`, not `7.0`.
+  Numeric external ID cells keep importing as text. (Audit B8-10.)
+- **The licence check parses SPDX AND/OR**, so an expression that ANDs in a GPL licence fails
+  while an OR with an allowed option, such as PySide6's, passes. (Audit B12-12.)
 
 ## [4.4.0] - 2026-12-17
 
