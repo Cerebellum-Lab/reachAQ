@@ -309,8 +309,8 @@ class _Label:
 
 
 def _given_back(window) -> bool:
-    """Run, the 3D action and the app status are the operator's again."""
-    return (window.run_action.enabled and window.make_3d_calib_action.enabled
+    """The 3D action and the app status are the operator's again."""
+    return (window.make_3d_calib_action.enabled
             and not window.make_3d_calib_action.checked and window._app_model.status is AppModelStatus.IDLE)
 
 
@@ -352,7 +352,6 @@ def _window(location: Path, monkeypatch, *, override_answer=None, dcs_after=DcsS
         _show_msg_box=lambda title, text, icon: seen.boxes.append((title, text)),
         _ask_install_failed_3d_calib=ask,
         _ask_activate_3d_calib=ask_activate,
-        run_action=_Action(enabled=False),
         make_3d_calib_action=_Action(enabled=False, checked=True),
         _calibration_due_label=_Label(),
     )

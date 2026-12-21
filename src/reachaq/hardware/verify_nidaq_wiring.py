@@ -326,13 +326,16 @@ def check_digital(nidaqmx, interface, configuration, points, report):
                 for device in devices
             }
             interface.set_digital_output(output, True)
-            time.sleep(SETTLE_SECONDS)
-            per_device_after = {
-                device: {port: int(task.read())
-                         for (dev, port), task in tasks.items() if dev == device}
-                for device in devices
-            }
-            interface.set_digital_output(output, False)
+            try:
+                time.sleep(SETTLE_SECONDS)
+                per_device_after = {
+                    device: {port: int(task.read())
+                             for (dev, port), task in tasks.items() if dev == device}
+                    for device in devices
+                }
+            finally:
+                # A failed read must not leave the board output high.
+                interface.set_digital_output(output, False)
             time.sleep(SETTLE_SECONDS)
 
             observed = []
@@ -608,12 +611,11 @@ def main() -> int:
                 observed_by_point[point.fingerprint] = (
                     CONFIRMED, f"held high by {label}")
 
+    # The transport the app opens (REACHAQ_CAN_*; SocketCAN can0, 1 M / 5 M
+    # FD by default on a Linux PC), not a fixed one.
     interface = CanInterface(
         required_targets=(Target.PELLET_DEVICE,),
-        can_transport=CanTransportConfiguration(
-            kind="socketcan", channel="can0", bitrate=1_000_000,
-            data_bitrate=5_000_000, fd=True,
-        ),
+        can_transport=CanTransportConfiguration.from_environment(),
     )
     laser = LaserModel()
     try:

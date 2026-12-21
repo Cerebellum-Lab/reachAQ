@@ -919,3 +919,15 @@ def test_christielab10s_laser_block_loads_and_keeps_its_lines_apart():
     assert not clock_line_clashes(
         laser.backplane_clock_line, laser.pulse_clock_line, laser.channels,
         laser.trigger_listener_inputs)
+
+
+
+@pytest.mark.parametrize("readback", ["/Dev1/port0/line3", "dev1/PORT0/line3"])
+def test_a_readback_on_an_output_is_refused_however_it_is_spelled(readback):
+    # B3-21: terminals were compared as typed, so a leading slash or another case
+    # hid a readback on an output line.
+    from reachaq.app.model.nidaq_channel_plan import trigger_readback_refusal
+
+    refusal = trigger_readback_refusal(1, readback, {"Dev1/port0/line3": "laser 1 shutter output"})
+
+    assert "laser 1 shutter output" in refusal

@@ -68,6 +68,15 @@ class HardwareConfiguration:
         io_module_analog_divider_ratio: float = 1.0,
         io_module_analog_modes: Tuple[str, ...] = (),
     ):
+        # Real booleans only: a quoted "false" is a non-empty string, and so true.
+        for name, value in (("can_enabled", can_enabled),
+                            ("pellet_controller_enabled", pellet_controller_enabled),
+                            ("nidaq_enabled", nidaq_enabled),
+                            ("rfid_reader_enabled", rfid_reader_enabled),
+                            ("rehome_after_can_failure", rehome_after_can_failure),
+                            ("io_module_enabled", io_module_enabled)):
+            if not isinstance(value, bool):
+                raise ValueError(f"{name} must be true or false, not {value!r}")
         self.pellet_identifier = pellet_identifier
         self.can_enabled = can_enabled
         self.pellet_controller_enabled = pellet_controller_enabled

@@ -121,6 +121,26 @@ def test_running_a_stim_test_starts_a_background_operation(app_model, qapp, monk
     assert calls == [("stim-a", 1, "hardware_stim3")]
 
 
+def test_a_stim_test_of_a_long_train_asks_first(app_model, qapp, monkeypatch):
+    # B12-02: 61 pulses at 10 Hz pulse for 6.05 s, past LONG_TRAIN_CONFIRM_SECONDS.
+    tab, started, statuses = make_tab(app_model)
+    tab.stim_profile_selector.clear()
+    tab.stim_profile_selector.addItem("long", "long")
+    tab.stim_profile_selector.setCurrentIndex(0)
+    monkeypatch.setattr(
+        type(app_model), "laser_profile",
+        lambda _self, profile_id: LaserPulseProfile(
+            profile_id, 1, 1.0, 50.0, pulse_count=61, frequency_hz=10.0))
+    tab._ask_long_train = lambda _text: False
+
+    tab._run_stim_test()
+    assert started == [] and statuses[-1] == ("Laser 1: long pulse train not fired", True)
+
+    tab._ask_long_train = lambda _text: True
+    tab._run_stim_test()
+    assert len(started) == 1
+
+
 def with_laser_profiles(monkeypatch, app_model, profiles):
     """trial_protocol_state is a read-only property, so patch it on the class."""
     monkeypatch.setattr(

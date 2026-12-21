@@ -39,8 +39,10 @@ class ApiEventPlugin(EventManagerPlugin):
             self._service = None
 
     def process_event(self, info: EventInfo, repeat_count: int) -> None:
+        # A repeat record (repeat_count > 0) re-delivers the last of a run of
+        # identical events that clients were already sent once: skip it.
         svc = self._service
-        if svc is not None:
+        if svc is not None and not repeat_count:
             svc.send_event(info)
 
     def flush(self) -> None:

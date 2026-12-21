@@ -677,3 +677,47 @@ def test_preferences_shows_the_checks_beside_their_switches(app_model):
         assert app_model.reference_image_check_enabled is True
     finally:
         content.close()
+
+
+def test_a_reference_capture_that_fails_part_way_leaves_no_reference_images(tmp_path, monkeypatch):
+    # Camera 1's PNG used to stay and ship with the calibration while the log
+    # said there were none (B5-19).
+    calls = []
+    app_model, session = _recording_app_model(tmp_path, calls)
+    cameras = [app_model.left_camera, app_model.right_camera]
+    saved = tuple(camera.save_configuration() for camera in cameras)
+    real_imwrite = cv2.imwrite
+    attempts = []
+
+    def imwrite(path, frame):
+        attempts.append(path)
+        return real_imwrite(path, frame) if len(attempts) == 1 else False
+
+    monkeypatch.setattr(h3d.cv2, "imwrite", imwrite)
+
+    with pytest.raises(RuntimeError, match="could not be written"):
+        h3d.capture_reference_images(cameras, saved, app_model.make_project_info(), session,
+                                     sleep=lambda s: None)
+
+    assert len(attempts) == 2
+    assert not list((session / h3d.REFERENCE_DIR).glob("*.png"))
+
+
+@pytest.mark.parametrize("check", ["reference_image", "pose_consistency"])
+def test_a_malformed_settings_file_reverts_the_switch_and_the_field(app_model, monkeypatch, check):
+    # B7-14: only OSError was caught; a malformed file raised out of the slot.
+    app_model_module = importlib.import_module("reachaq.app.model.app_model")
+    ui = _checks_ui(app_model)
+
+    def malformed(root, **changes):
+        raise ValueError("settings.yaml is not a mapping")
+
+    monkeypatch.setattr(app_model_module, "update_settings", malformed)
+    switch, error = ui.switches[check], ui.errors[check]
+    switch.setChecked(True)
+    assert not switch.isChecked()
+    assert error.text() == "not saved: settings.yaml is not a mapping"
+    key = "max_shift_px" if check == "reference_image" else "median_px"
+    edit = _edit(ui, check, key, "3")
+    assert edit.text() == ("4" if check == "reference_image" else "6")
+    assert error.text().endswith("not saved: settings.yaml is not a mapping")

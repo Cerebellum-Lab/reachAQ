@@ -117,3 +117,18 @@ def test_ids_are_unique():
                 api.ApiPelletShiftSource, api.ApiCommand):
         # An IntEnum silently turns a duplicate value into an alias.
         assert len(cls.__members__) == len(list(cls)), cls
+
+
+def test_an_event_goes_to_the_hour_file_of_its_own_time(tmp_path):
+    # B6-19: the file was chosen by processing time, so a late event crossed the hour.
+    from reachaq.core.project import ProjectInterval
+    project = ProjectInfo(root=str(tmp_path), device_id="christielab10", ensure_exists=True)
+    when = dt.datetime(2026, 1, 2, 10, 59, 59, 900000)
+    plugin = FileEventPlugin()
+    plugin.set_project(project)
+    plugin.process_event(EventInfo(ApiEventKind.systemStatus, when=when, index=1, context={}), 0)
+    plugin.close()
+    expected = project.get_monitor_file(name="events", interval=ProjectInterval.HOUR, when=when).file
+    assert [str(p) for p in tmp_path.rglob("*_events.csv")] == [str(expected)]
+    with open(expected, "rb") as fh:
+        assert b"\r\r\n" not in fh.read()

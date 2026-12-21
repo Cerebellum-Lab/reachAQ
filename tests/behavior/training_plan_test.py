@@ -310,3 +310,19 @@ def test_a_plan_file_that_is_not_utf8_is_a_format_error(tmp_path):
     with pytest.raises(PlanFormatError):
         repo.get_plans()
     assert repo.get_plan("anything") is None
+
+
+
+@pytest.mark.parametrize("where, key, value", [
+    ("visit", "targetOffsetDcs", [0.0, float("nan"), 0.0]),
+    ("visit", "targetOffsetDcs", [float("inf"), 0.0, 0.0]),
+    ("visit", "seconds", float("nan")),
+    ("lifetime", "seconds", float("inf")),
+])
+def test_saved_progress_with_a_non_finite_number_is_unreadable(plan, where, key, value):
+    # B2-12: Python's json reads NaN and Infinity; a NaN target offset reached the trial directive.
+    plan.record_trial(SUCCESS)
+    saved = json.loads(json.dumps(plan.serialize_progress()))
+    saved["phases"]["shaping-close"][where][key] = value
+    restored = TrainingPlan(parse_plan(_document()))
+    assert restored.deserialize_progress(saved) is LoadProgressResult.UNKNOWN_ERROR

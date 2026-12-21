@@ -368,6 +368,11 @@ class AppModel(ObservableObject):
                     "failed to read motor configuration file %s: %s", self._hardware_configuration,
                     err)
                 self.hardware_configuration = None
+                # Close the connection opened above: is_connected stays False,
+                # so Disconnect would not, and the next Connect would open a
+                # second one on the bus.
+                self._device_connection.request_disconnect()
+                self._device_connection = None
                 raise  # do not take any risk
 
         # Again at every connect: DCS may have been redone, or a 3D calibration made, since.
@@ -388,6 +393,10 @@ class AppModel(ObservableObject):
                 self._device_connection.request_disconnect()
                 self._device_connection = None
 
+        # An ack lost with the connection would otherwise block every later
+        # command, on this connection and the next.
+        self._last_command = None
+        self.command_pending = False
         # to have new events emitted on next connect, we better set these to None,
         # so that event listener(s) will get an on_property_changed callback triggered
         self.config = None
@@ -443,7 +452,7 @@ class AppModel(ObservableObject):
 
     def _send_command(self, message, data=None, *, context=None, force: bool=False):
         if self._last_command is not None and not force:
-            logger.verbose("ignoring command %s while existing command is in process with context=%s",
+            logger.warning("ignoring command %s while existing command is in process with context=%s",
                            message, self._last_command)
             return
 

@@ -282,6 +282,7 @@ def build_survey(devices: Sequence, configuration=None) -> MonitorSurvey:
                     reason="this card cannot read its own analog output; it "
                            "can only be seen on an input it is cabled to")
 
+        not_shown = []
         for channel in tuple(getattr(device, "digital_inputs", ()) or ()):
             port = _port_of(channel)
             if can_clock_digital and is_streamable_line(channel):
@@ -289,6 +290,13 @@ def build_survey(devices: Sequence, configuration=None) -> MonitorSurvey:
             elif port in STATIC_PORTS or not can_clock_digital:
                 # A level, not a waveform. Polled beside the stream.
                 add(channel, "digital", "static")
+            else:
+                not_shown.append(channel)
+        if not_shown:
+            notes.append((
+                device_name,
+                f"{device_name} digital lines not shown (not port0 to port2 of a "
+                f"board that clocks digital input): {', '.join(not_shown)}"))
 
         # PFI pins that are not port lines. On an M Series board PFI is
         # port1 and port2 and is already covered; on a board where it is

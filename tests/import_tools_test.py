@@ -137,7 +137,7 @@ def test_the_daq_monitor_is_offered_only_while_idle():
     from reachaq.app.view.main_window import MainWindow
 
     controls = (
-        "_app_model_status_combo", "run_action", "preferences_action",
+        "_app_model_status_combo", "preferences_action",
         "edit_camera_settings_action", "edit_daq_ports_action",
         "make_3d_calib_action", "refresh_hardware_action",
         "_animal_dropdown_combo", "_rfid_entry", "animal_metadata_action",
@@ -171,7 +171,7 @@ def test_the_daq_monitor_is_offered_only_while_idle():
         )
         MainWindow._refresh_ui_availability(window)
         offered[label] = window.daq_monitor_action.enabled
-        run_offered[label] = window.run_action.enabled
+        run_offered[label] = window._app_model_status_combo.enabled
 
     assert offered == {
         "idle": True, "running": False, "recording": False, "calibrating": False}

@@ -1,8 +1,9 @@
 """Prepare a `--simulate` run: its sim home, its environment and its defaults.
 
 `prepare_simulation` runs in the GUI's and headless' main() right after the
-arguments are parsed, before logging and AppModel. It takes the home's
-instance lock before it writes anything, in place of the rig's lock. The NI
+arguments are parsed, before logging and AppModel. It takes the rig's instance
+lock and the home's before it writes anything, so a simulation and the live
+app never run side by side (B10-10). The NI
 worker is a forkserver started in AppModel.__init__, and its children see only
 the environment the forkserver started with, so every variable is set here.
 
@@ -14,7 +15,7 @@ Everything the run writes lands in the sim home (default ~/.reachaq-sim):
     Data/                       session data and logs (persistence.outputLocation)
     animals/                    the animal registry
     runs/<utc>/signals.jsonl    this run's signal bus
-    app.lock                    the instance lock, apart from a rig instance's
+    app.lock                    the home's instance lock; the rig's is held too
 
 Protocols, stimulus profiles and the wiring record sit beside the
 configuration, as they do on a rig.
@@ -82,6 +83,9 @@ class SimulationRun:
     #: The held instance lock; keep it for the process's life. None where
     #: flock does not exist.
     instance_lock: Optional[IO[str]]
+    #: The rig's own instance lock, held as well so that the live app and a
+    #: simulation refuse each other; keep it for the process's life too.
+    rig_lock: Optional[IO[str]] = None
 
 
 def prepare_simulation(args) -> SimulationRun:
@@ -90,30 +94,64 @@ def prepare_simulation(args) -> SimulationRun:
     `args.configuration` and `args.preferences_file` are set to the home's
     files only when the user left them unset. Raises
     reachaq.app.instance_lock.AlreadyRunning, having written nothing,
-    while another simulation holds the home.
+    while the live app or another simulation runs, or another simulation
+    holds the home.
     """
     from reachaq.app.instance_lock import acquire_instance_lock
 
     home = Path(getattr(args, "sim_home", None) or DEFAULT_SIM_HOME).expanduser().resolve()
     reset = bool(getattr(args, "sim_reset", False))
+    # Before reachaq.core is imported (_refuse_the_rig_folder imports it): it
+    # imports diamond_triangle_config, which reads this once.
+    os.environ[ENV_DIAMOND_TRIANGLE_CONFIG] = home.joinpath("diamond_triangle_offset.yaml").as_posix()
+    _refuse_the_rig_folder(home)
     # Before any file is written: a second run must not regenerate the
-    # configuration under a running one. The lock makes only the home's parent.
-    home.parent.mkdir(parents=True, exist_ok=True)
-    instance_lock = acquire_instance_lock(home / LOCK_NAME)
+    # configuration under a running one, nor run beside the live app, whose
+    # lock it takes too. The locks make only the home's parent.
+    rig_lock = acquire_instance_lock()
     try:
-        return _prepare_locked(args, home, reset, instance_lock)
+        home.parent.mkdir(parents=True, exist_ok=True)
+        instance_lock = acquire_instance_lock(home / LOCK_NAME)
     except BaseException:
-        if instance_lock is not None:
-            instance_lock.close()
+        if rig_lock is not None:
+            rig_lock.close()
         raise
+    try:
+        run = _prepare_locked(args, home, reset, instance_lock)
+    except BaseException:
+        for lock in (instance_lock, rig_lock):
+            if lock is not None:
+                lock.close()
+        raise
+    return dataclasses.replace(run, rig_lock=rig_lock)
+
+
+def _refuse_the_rig_folder(home: Path) -> None:
+    """Raise SystemExit, having written nothing, when `home` is the rig's own settings folder.
+
+    A simulation regenerates the configuration, preferences and motor files of
+    its home and replaces its calibration folder, so a rig folder given as
+    --sim-home would lose them.
+    """
+    from reachaq.core.config_directory import DEFAULT_CONFIG_DIR
+
+    rig_folders = {DEFAULT_CONFIG_DIR.expanduser().resolve()}
+    try:
+        from reachaq.app.model.user_preferences import stored_configuration_location
+        rig_folders.add(stored_configuration_location().resolve())
+    except Exception:  # no Qt settings to read: the default folder is still refused
+        pass
+    if home in rig_folders:
+        raise SystemExit(
+            f"--sim-home {home} is this computer's reachAQ settings folder; a simulation "
+            "would replace its configuration, preferences, motor files and calibration. "
+            "Choose another folder.")
 
 
 def _prepare_locked(args, home: Path, reset: bool, instance_lock) -> SimulationRun:
     for directory in (home, home / "Data", home / "animals"):
         directory.mkdir(parents=True, exist_ok=True)
-    # Before reachaq.core is imported: it imports diamond_triangle_config,
-    # which reads this once.
-    os.environ[ENV_DIAMOND_TRIANGLE_CONFIG] = home.joinpath("diamond_triangle_offset.yaml").as_posix()
+
 
     from reachaq.core import SystemConfiguration
 

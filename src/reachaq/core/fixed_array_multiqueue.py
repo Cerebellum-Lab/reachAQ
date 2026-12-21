@@ -2,6 +2,7 @@ import ctypes
 import math
 import logging
 import multiprocessing
+import threading
 import time
 
 from multiprocessing import RawArray, Value
@@ -52,6 +53,11 @@ class FixedArrayMultiQueue:
 
         self._name = name
         self._barrier = mp_ctx.Barrier(cam_count)
+        # How many end-of-recording hand-offs each camera has reached, and the
+        # latest one the cameras gave up waiting for: see pad_to_batch_size.
+        self._hand_off_lock = mp_ctx.Lock()
+        self._hand_offs = mp_ctx.RawArray(ctypes.c_int64, cam_count)
+        self._abandoned_hand_off = mp_ctx.RawValue(ctypes.c_int64, 0)
         # indexing: [buffer][camera][batch_frame]
         self._buffers: List[List[List[RawArray]]] = []
 
@@ -182,8 +188,57 @@ class FixedArrayMultiQueue:
         """Set the total nbr of frames for cam_idx for eventual sync between camera writers"""
         self._cams_tot_frames[cam_idx].value = tot_frames
 
-    def pad_to_batch_size(self, cam_idx: int, empty_frame, cnt_net_q_put, *, timeout: float=10):
-        """Pad the queue so that all the cams are on same bucket, and the start of it."""
+    def pad_to_batch_size(self, cam_idx: int, empty_frame, cnt_net_q_put, *, timeout: float=10) -> bool:
+        """Pad the queue so that all the cams are on same bucket, and the start of it.
+
+        Every camera calls this once per Stop, before its end-of-recording
+        marker, and the cameras meet at the barrier to compare counts. Returns
+        False, with the late camera logged, when they did not all meet within
+        `timeout`; nothing is padded then, and the caller still puts its marker.
+
+        A camera that arrived after the timeout used to leave the barrier
+        broken for good, so every later Stop raised at once and no recording in
+        that run told live inference it had ended (audit B6-01). Now the
+        cameras that gave up reset it, and record that hand-off as abandoned: a
+        camera reaching an abandoned hand-off late hands off at once rather than
+        waiting another `timeout` for cameras that have already gone on.
+        """
+        with self._hand_off_lock:
+            hand_off = self._hand_offs[cam_idx] + 1
+            abandoned = self._abandoned_hand_off.value
+            self._hand_offs[cam_idx] = max(hand_off, abandoned)
+        if hand_off <= abandoned:
+            logger.error("%s: camera %s reached the end-of-recording hand-off late, after the other "
+                         "cameras stopped waiting for it; its frames were not padded", self, cam_idx)
+            return False
+        try:
+            self._meet_and_pad(cam_idx, empty_frame, cnt_net_q_put, timeout)
+        except threading.BrokenBarrierError:
+            self._abandon_hand_off(cam_idx, timeout)
+            return False
+        return True
+
+    def _abandon_hand_off(self, cam_idx: int, timeout: float) -> None:
+        """Give up this Stop's meeting, name the cameras that missed it, and reset the barrier."""
+        with self._hand_off_lock:
+            reached = list(self._hand_offs)
+            latest = max(reached)
+            self._abandoned_hand_off.value = max(self._abandoned_hand_off.value, latest)
+            # Level with the others, should this camera have missed an earlier hand-off.
+            self._hand_offs[cam_idx] = latest
+        late = [camera for camera, count in enumerate(reached) if count < latest]
+        # The other waiters raised as this one did; reset() waits for them to
+        # leave before the barrier takes new arrivals.
+        self._barrier.reset()
+        if late:
+            logger.error("%s: camera %s late to the end-of-recording hand-off; camera %s stopped "
+                         "waiting after %.1f s and handed off without padding",
+                         self, ", ".join(map(str, late)), cam_idx, timeout)
+        else:
+            logger.error("%s: the cameras did not all meet at the end-of-recording hand-off within "
+                         "%.1f s; camera %s handed off without padding", self, timeout, cam_idx)
+
+    def _meet_and_pad(self, cam_idx: int, empty_frame, cnt_net_q_put, timeout: float) -> None:
         barrier_wait = self._barrier.wait
         #
         p_before = time.perf_counter()
@@ -245,11 +300,12 @@ class FixedArrayMultiQueue:
         cur_view = memoryview(self._buffers[buffer_index][camera][batch_index]).cast("B")
         # reshape does not copy if not necessary
         cur_view[:] = content.reshape(-1)
-        if frame_idx is not None:
-            b = numpy.frombuffer(
-                memoryview(self._frame_indices).cast("B"), "int64", len(self._frame_indices)
-            ).reshape((self._cam_count, self._depth, self._frames_per_camera))[camera]
-            b[buffer_index][batch_index] = frame_idx
+        # No index is a plain live frame (-1, ONLINE_NO_RECORDING): the slot must
+        # not keep a previous frame's EOF or PADDING category.
+        b = numpy.frombuffer(
+            memoryview(self._frame_indices).cast("B"), "int64", len(self._frame_indices)
+        ).reshape((self._cam_count, self._depth, self._frames_per_camera))[camera]
+        b[buffer_index][batch_index] = -1 if frame_idx is None else frame_idx
         stamps = numpy.frombuffer(
             memoryview(self._frame_perf_c).cast("B"), "float64",
             len(self._frame_perf_c)

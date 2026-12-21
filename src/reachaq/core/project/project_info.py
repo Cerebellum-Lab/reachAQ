@@ -347,7 +347,7 @@ class ProjectInfo(_ProjectInfo):
         modifier = "" if index == 0 else "_" + str(index)
 
         ts_file = f"{vid_path.full_path}_timestamps{modifier}.txt"
-        frames_processed_indices_file = f"{vid_path.full_path}_processed_frames.txt"
+        frames_processed_indices_file = f"{vid_path.full_path}_processed_frames{modifier}.txt"
 
         return file_name, ts_file, frames_processed_indices_file
 

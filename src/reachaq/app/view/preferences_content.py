@@ -151,15 +151,21 @@ class PreferencesContent(QWidget):
 
         self._device_id_edit = QLineEdit(None, None)
         self._device_id_edit.setText(self._preferences.serial_number)
-        self._device_id_edit.textChanged.connect(self._device_id_changed)
+        self._commit_device_id = self._apply_when_edited(
+            self._device_id_edit, lambda: self._preferences.serial_number,
+            self._device_id_changed)
 
         self._data_location_edit = QLineEdit(None, None)
         self._data_location_edit.setText(self._app_model.output_location)
-        self._data_location_edit.textChanged.connect(self._data_location_changed)
+        self._commit_data_location = self._apply_when_edited(
+            self._data_location_edit, lambda: self._app_model.output_location,
+            self._data_location_changed)
 
         self._animal_location_edit = QLineEdit(None, None)
         self._animal_location_edit.setText(self._preferences.animal_location)
-        self._animal_location_edit.textChanged.connect(self._animal_location_changed)
+        self._commit_animal_location = self._apply_when_edited(
+            self._animal_location_edit, lambda: self._preferences.animal_location,
+            self._animal_location_changed)
 
         form_layout.addRow("Device Id:", self._device_id_label)
 
@@ -174,6 +180,7 @@ class PreferencesContent(QWidget):
                 form_layout.setRowVisible(idx, toggled)
             if not toggled:
                 self._device_id_edit.setText(plat_node_name)
+                self._commit_device_id()
 
         form_layout.addRow("<b>Alternate Device Id:</b>", self._device_id_edit)
         self._label_warning_device_id = QLabel("<b>Some services may not operate as expected with an alternate Device Id</b>")
@@ -286,7 +293,9 @@ class PreferencesContent(QWidget):
         line_edit = self._inference_model_edit = QLineEdit(None, None)
         add_enabled_state(lambda: self._inference_model_edit.setEnabled(self._inference_enabled_toggle.isChecked()))
         line_edit.setText(self._app_model.inference.model_location)
-        line_edit.textChanged.connect(self._inference_model_changed)
+        self._commit_inference_model = self._apply_when_edited(
+            line_edit, lambda: self._app_model.inference.model_location,
+            self._inference_model_changed)
         inference_model_layout.addWidget(self._inference_model_edit)
 
         button = self._select_model_button = QPushButton("Select...")
@@ -374,8 +383,11 @@ class PreferencesContent(QWidget):
         add_enabled_state(lambda: self._deliver_pellet_missing_seconds_spinbox.setEnabled(
             self._deliver_pellet_toggle.isEnabled() and self._deliver_pellet_toggle.isChecked()
         ))
-        spinbox.setValue(algo.pellet_missing_time)
+        # The range before the value, wide enough for the configured value:
+        # Qt clamps a value set first to the default 0-99.99 range.
         spinbox.setDecimals(2)
+        spinbox.setRange(0, max(99.99, algo.pellet_missing_time))
+        spinbox.setValue(algo.pellet_missing_time)
         spinbox.setSingleStep(0.05)
         def max_pellet_missing_seconds_changed(value):
             update_config(
@@ -415,10 +427,9 @@ class PreferencesContent(QWidget):
         add_enabled_state(lambda s=spinbox, t=self._pellet_cover_toggle:
             s.setEnabled(t.isChecked())
         )
-        spinbox.setValue(algo.pellet_uncover_y_dcs)
-        spinbox.setMinimum(-30)
-        spinbox.setMaximum(30)
         spinbox.setDecimals(1)
+        spinbox.setRange(min(-30, algo.pellet_uncover_y_dcs), max(30, algo.pellet_uncover_y_dcs))
+        spinbox.setValue(algo.pellet_uncover_y_dcs)
         spinbox.setSingleStep(0.5)
         def pellet_uncover_y_dcs_changed(value):
             update_config(
@@ -437,10 +448,9 @@ class PreferencesContent(QWidget):
         add_enabled_state(lambda s=spinbox, t=self._pellet_cover_toggle:
                           s.setEnabled(t.isChecked())
                           )
-        spinbox.setValue(algo.pellet_uncover_delay)
-        spinbox.setMinimum(0)
-        spinbox.setMaximum(5)
         spinbox.setDecimals(2)
+        spinbox.setRange(0, max(5, algo.pellet_uncover_delay))
+        spinbox.setValue(algo.pellet_uncover_delay)
         spinbox.setSingleStep(0.1)
         def pellet_uncover_delay_changed(value):
             update_config(
@@ -1140,7 +1150,9 @@ class PreferencesContent(QWidget):
 
         self._log_location_edit = QLineEdit(None, None)
         self._log_location_edit.setText(self._preferences.log_location)
-        self._log_location_edit.textChanged.connect(self._log_location_changed)
+        self._commit_log_location = self._apply_when_edited(
+            self._log_location_edit, lambda: self._preferences.log_location,
+            self._log_location_changed)
 
         form_layout = QFormLayout(None)
         form_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -1165,6 +1177,18 @@ class PreferencesContent(QWidget):
         tab.setLayout(form_layout)
 
         return tab
+
+    def _apply_when_edited(self, line_edit: QLineEdit, current, apply):
+        # Applied when editing finishes (Return, or focus leaving the field)
+        # and only when the value differs, never per keystroke: every prefix
+        # of a typed data location made its own project folder, log file and
+        # configuration save (audit B11-01).
+        def commit():
+            value = line_edit.text()
+            if value != current():
+                apply(value)
+        line_edit.editingFinished.connect(commit)
+        return commit
 
     def _device_id_changed(self, value: str):
         self._app_model.update_user_preference("serial_number", value)
@@ -1204,9 +1228,13 @@ class PreferencesContent(QWidget):
         if len(dirname) > 0:
             if which == "animal":
                 self._animal_location_edit.setText(dirname)
+                self._commit_animal_location()
             elif which == "data":
                 self._data_location_edit.setText(dirname)
+                self._commit_data_location()
             elif which == "inference_model":
                 self._inference_model_edit.setText(dirname)
+                self._commit_inference_model()
             else:
                 self._log_location_edit.setText(dirname)
+                self._commit_log_location()

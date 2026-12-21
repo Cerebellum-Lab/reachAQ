@@ -41,6 +41,22 @@ def test_a_failed_hand_off_is_caught_and_not_raised_again(call):
             "the handler raises again")
 
 
+def test_a_failed_recorder_put_still_hands_off_to_live_inference():
+    """A full recorder queue raised out of the Stop before the hand-off, so the
+    other cameras waited at the queue's barrier for this one until it broke
+    (audit B6-01). The recorder puts now sit in a try whose handler hands off
+    and raises again."""
+    guards = [node for node in ast.walk(_stop_recording())
+              if isinstance(node, ast.Try)
+              and any(source_contract.calls(statement, "rec_q_put") for statement in node.body)]
+
+    assert guards, "the recorder puts are not inside a try"
+    handler = guards[0].handlers[0]
+    assert any(source_contract.calls(statement, "hand_off_end_to_live_inference")
+               for statement in handler.body)
+    assert any(isinstance(node, ast.Raise) for node in ast.walk(handler))
+
+
 def test_the_recording_end_is_still_reported_after_the_hand_off():
     order = source_contract.call_order(
         _stop_recording(), ["put_frame_index_category", "_set_status"])

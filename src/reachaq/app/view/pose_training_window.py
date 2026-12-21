@@ -820,9 +820,9 @@ class PoseTrainingWindow(QMainWindow):
         self.deploy_button = QPushButton("Use as live model")
         self.deploy_button.clicked.connect(self._deploy)
         row.addWidget(self.deploy_button)
-        revert = QPushButton("Revert to previous live model")
-        revert.clicked.connect(self._revert)
-        row.addWidget(revert)
+        self.revert_button = QPushButton("Revert to previous live model")
+        self.revert_button.clicked.connect(self._revert)
+        row.addWidget(self.revert_button)
         export = QPushButton("Export…")
         export.clicked.connect(self._export)
         row.addWidget(export)
@@ -941,6 +941,13 @@ class PoseTrainingWindow(QMainWindow):
         self.statusBar().showMessage("Live model changed", 6000)
 
     def _revert(self) -> None:
+        # Asked like Use as live model: one click used to swap the live model.
+        if QMessageBox.question(
+                self, "Revert",
+                "Go back to the previous live pose model?\n\n"
+                "It is used from the next time live inference starts.") \
+                != QMessageBox.StandardButton.Yes:
+            return
         try:
             previous = self._app_model.revert_pose_model()
         except Exception as err:  # noqa: BLE001

@@ -102,6 +102,8 @@ def scan_gpus() -> HardwareScanEntry:
         return HardwareScanEntry("! NVIDIA driver utility not found", "warning")
     except subprocess.TimeoutExpired:
         return HardwareScanEntry("! NVIDIA GPU scan timed out", "error")
+    except OSError as error:
+        return HardwareScanEntry(f"! NVIDIA GPU scan failed\n→ {error}", "error")
     if completed.returncode != 0:
         detail = completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else "driver query failed"
         return HardwareScanEntry(f"! NVIDIA GPU unavailable\n→ {detail}", "error")

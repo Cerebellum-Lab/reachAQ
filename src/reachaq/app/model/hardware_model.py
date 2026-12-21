@@ -1071,6 +1071,10 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
                 )
                 raise ValueError(err_msg)
             new_value = prev_value + value
+        if not math.isfinite(new_value):
+            logger.error("Axis-%s: SET refused: the target is not a finite number (%s, absolute=%s)",
+                         coord.upper(), value, absolute)
+            return None
         if new_value < 0:
             value = 0 if absolute else -prev_value
             new_value = 0

@@ -391,15 +391,24 @@ def train_arrays(train_frames: numpy.ndarray, train_points: numpy.ndarray,
         if progress is not None:
             progress(epoch + 1, epochs, line)
 
-    torch.save(net.state_dict(), os.path.join(output, WEIGHTS))
+    weights_path = os.path.join(output, WEIGHTS)
+    sidecar_path = os.path.join(output, SIDECAR)
+    torch.save(net.state_dict(), weights_path + ".tmp")
     sidecar = {"weights": WEIGHTS, "imgsz": size, "network": net.config(),
                "bodyparts": list(bodyparts)}
     sidecar["training"] = {**(provenance or {}), "epochs": epochs, "seed": seed,
                            "train_frames": int(len(train_frames)),
                            "val_frames": int(len(val_frames)),
                            "torch": str(torch.__version__)}
-    with open(os.path.join(output, SIDECAR), "w", encoding="utf-8") as handle:
+    with open(sidecar_path + ".tmp", "w", encoding="utf-8") as handle:
         yaml.safe_dump(sidecar, handle, sort_keys=False)
+    # Into a folder that may hold an earlier model: the old sidecar goes first,
+    # so a crash in between leaves weights with no sidecar (refused on load),
+    # never new weights described by the old sidecar.
+    if os.path.exists(sidecar_path):
+        os.remove(sidecar_path)
+    os.replace(weights_path + ".tmp", weights_path)
+    os.replace(sidecar_path + ".tmp", sidecar_path)
     with open(os.path.join(output, HISTORY), "w", encoding="utf-8") as handle:
         json.dump(history, handle, indent=1)
     if os.path.exists(checkpoint_path):

@@ -876,7 +876,7 @@ def _parse_index(folder: Path) -> Optional[CalibrationIndex]:
         return None
     try:
         return _index_from_data(data)
-    except (KeyError, TypeError, ValueError) as error:
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise ValueError(f"{folder / INDEX_FILE} is corrupt: {type(error).__name__}: {error}") from error
 
 

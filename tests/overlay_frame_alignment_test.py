@@ -234,3 +234,19 @@ def test_the_history_keeps_the_newest(view):
     newest = POSE_HISTORY * 2 - 1
     assert newest in view._recent_points
     assert 0 not in view._recent_points
+
+
+def test_a_frame_whose_width_is_not_a_multiple_of_four_is_not_sheared(view):
+    # B12-10: the QImage was built without bytesPerLine, so Qt read 4-byte
+    # padded rows from a 5-byte-wide buffer and each row slid along.
+    frame = numpy.arange(15, dtype=numpy.uint8).reshape(3, 5) * 10
+    view._image_width, view._image_height = 5, 3
+    shown = {}
+    view._image.set_data = lambda image, **kwargs: shown.__setitem__("image", image.copy())
+
+    view.refresh_image(ImageData(frame, 5, 3, 1), 15.0)
+    view.update_image()
+
+    image = shown["image"]
+    rows = [[image.pixelColor(x, y).red() for x in range(5)] for y in range(3)]
+    assert rows == frame.tolist()

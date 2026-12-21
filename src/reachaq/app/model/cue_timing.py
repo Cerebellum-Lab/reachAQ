@@ -145,6 +145,7 @@ class CueTimingPolicy:
         self._configuration = configuration or CueTimingConfiguration()
         self._deadline: Optional[float] = None
         self._clear_since: Optional[float] = None
+        self._last_blocked_at: Optional[float] = None
         self._was_blocked = False
 
     @property
@@ -170,12 +171,14 @@ class CueTimingPolicy:
             raise ValueError("Cue interval must be positive")
         self._deadline = tone_1_perf_time + cue_interval_ms / 1000.0
         self._clear_since = None
+        self._last_blocked_at = None
         self._was_blocked = False
         return self._deadline
 
     def reset(self) -> None:
         self._deadline = None
         self._clear_since = None
+        self._last_blocked_at = None
         self._was_blocked = False
 
     def cancel(self, reason: CueCancelReason) -> CueTimingEvaluation:
@@ -209,11 +212,17 @@ class CueTimingPolicy:
             if self._clear_since is None:
                 # The clear run starts when the gate was observed clear, not
                 # when the observation was read, so evidence age does not
-                # silently extend the post-clear delay.
+                # silently extend the post-clear delay. observed_at is the
+                # oldest contributing observation, so it can predate the
+                # evaluation that last saw the block; the run cannot start
+                # before that evaluation (B5-13).
                 self._clear_since = float(gate.observed_at)
+                if self._last_blocked_at is not None:
+                    self._clear_since = max(self._clear_since, self._last_blocked_at)
         else:
             # A re-block restarts the unlocked post-clear delay.
             self._clear_since = None
+            self._last_blocked_at = now_perf_time
             self._was_blocked = True
 
         remaining = self._deadline - now_perf_time

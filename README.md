@@ -89,6 +89,8 @@ from the core logic of the applications for two reasons:
 * Pellet Delivery Test Application
   * Standalone UI for interfacing with the pellet delivery system
   * `python -m reachaq.pellet_delivery.gui`
+  * It has no STOP or ESTOP, and closing it disconnects without stopping a
+    move. Keep a hand on the stage power while it moves the stage.
 
 ## Scripts
 

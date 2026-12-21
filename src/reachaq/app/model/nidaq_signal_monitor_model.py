@@ -63,6 +63,10 @@ _WORKER_ERROR = "error"
 _WORKER_STOPPED = "stopped"
 _WORKER_LOG = "log"
 _DEFAULT_STARTUP_TIMEOUT_SECONDS = 10.0
+#: The worker's message queue. Its last places are kept for the worker's own
+#: ready, error and stopped messages: a log line is dropped rather than take one.
+_WORKER_QUEUE_SIZE = 16
+_WORKER_QUEUE_LOG_ROOM = _WORKER_QUEUE_SIZE - 4
 _PAUSED_STATUS = "NI-DAQ signal stream paused"
 #: How a stopped stream the application holds back says so (show_held_back).
 _HELD_BACK_STATUS = "NI-DAQ input stream held back"
@@ -72,6 +76,24 @@ def _put_worker_message(message_queue, message) -> None:
     """Best-effort child-to-parent delivery without letting a full queue hang NI cleanup."""
     try:
         message_queue.put(message, timeout=0.5)
+    except (BrokenPipeError, EOFError, OSError, queue.Full):
+        pass
+
+
+def _put_worker_log(message_queue, message) -> None:
+    """Relay a log line without waiting, and drop it when the queue is nearly full.
+
+    A log line that waited for room held the worker's read loop for up to 0.5 s,
+    long enough to read as a stall, and log lines could take the places the
+    worker's error and stopped messages need: a dropped error read as STOPPED.
+    """
+    try:
+        if message_queue.qsize() >= _WORKER_QUEUE_LOG_ROOM:
+            return
+    except NotImplementedError:  # macOS has no qsize; no rig runs there
+        pass
+    try:
+        message_queue.put_nowait(message)
     except (BrokenPipeError, EOFError, OSError, queue.Full):
         pass
 
@@ -91,7 +113,7 @@ class _NidaqWorkerLogHandler(logging.Handler):
                 self.format(record),
                 bool(getattr(record, ALWAYS_CONSOLE_LOG_ATTRIBUTE, False)),
             )
-            _put_worker_message(self._message_queue, (_WORKER_LOG, payload))
+            _put_worker_log(self._message_queue, (_WORKER_LOG, payload))
         except Exception:
             self.handleError(record)
 
@@ -497,6 +519,12 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
             # which the monitor's thread needs to end.
             self.stop()
         with self._lock:
+            stop_event = self._process_stop_event
+            if self._process is not None and stop_event is not None and stop_event.is_set():
+                # stop() has asked the worker to end and waits for it outside the lock:
+                # it is running or starting only until then, so this start starts nothing.
+                logger.warning("NI-DAQ signal stream not started: its worker is still stopping")
+                return False
             if self._is_running or self._is_starting:
                 return True
             configuration = dataclasses.replace(
@@ -576,7 +604,7 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                     )
                     self._set_timing_plan(timing_plan)
                 self._runtime_device_aliases = dict(aliases)
-                message_queue = self._mp_ctx.Queue(maxsize=16)
+                message_queue = self._mp_ctx.Queue(maxsize=_WORKER_QUEUE_SIZE)
                 stop_event = self._mp_ctx.Event()
                 sample_ring = self.sample_ring
                 sample_ring.reset()
@@ -596,6 +624,7 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                     daemon=True,
                 )
                 process.start()
+                launched = time.perf_counter()
             except Exception as exc:
                 logger.exception("Failed to launch NI-DAQ signal stream worker")
                 log_hardware_initialization(
@@ -618,16 +647,18 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
             self._message_queue = message_queue
             self._process_stop_event = stop_event
             self._stream_generation = generation
-            self._set_error("")
-            self._set_status("Starting NI-DAQ signal stream...")
-            self._set_starting(True)
+            # Made before anyone is told "starting": a subscriber may call stop().
             thread = threading.Thread(
                 target=self._run,
                 args=(process, message_queue, stop_event, started, generation),
+                kwargs=dict(launched=launched),
                 name="nidaq_signal_monitor",
                 daemon=True,
             )
             self._thread = thread
+            self._set_error("")
+            self._set_status("Starting NI-DAQ signal stream...")
+            self._set_starting(True)
             thread.start()
             return True
 
@@ -652,11 +683,19 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
             if was_starting and process.is_alive():
                 process.terminate()
 
-        if thread is not threading.current_thread():
+        # No thread yet, or one not started, when stop() is called from a subscriber
+        # told "starting" inside start().
+        if (thread is not None and thread is not threading.current_thread()
+                and thread.ident is not None):
             thread.join(timeout=2.0)
         if process.is_alive():
             logger.warning("NI-DAQ signal stream worker did not stop; terminating it")
             process.terminate()
+            process.join(timeout=0.5)
+        if process.is_alive():
+            # A worker that survives terminate would share the ring with its successor.
+            logger.warning("NI-DAQ signal stream worker survived terminate; killing it")
+            process.kill()
             process.join(timeout=0.5)
         self._finalize_worker(process)
 
@@ -707,7 +746,11 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
 
     def _run(
         self, process, message_queue, stop_event, started: float, generation: int,
+        *, launched: Optional[float] = None,
     ) -> None:
+        # The startup timeout counts from the worker's launch: discovery and the
+        # preflight before it have their own limits (10 s and 15 s).
+        launched = started if launched is None else launched
         worker_error = ""
         ready = False
         unexpected_exit = False
@@ -728,7 +771,7 @@ class NidaqSignalMonitorModel(ObservableObject, ProjectDependentProtocol):
                 if (
                     process.is_alive()
                     and not ready
-                    and time.perf_counter() - started >= self._startup_timeout_seconds
+                    and time.perf_counter() - launched >= self._startup_timeout_seconds
                 ):
                     worker_error = (
                         f"NI-DAQmx runtime did not become ready within "

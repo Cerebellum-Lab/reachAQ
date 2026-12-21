@@ -129,3 +129,14 @@ def test_evaluation_requires_started_session():
             protocol_complete=False,
             trial_active=False,
         )
+
+
+@pytest.mark.parametrize("changes", [
+    {"duration_seconds": float("nan")},
+    {"duration_seconds": float("inf")},
+    {"drain_timeout_seconds": float("nan")},
+])
+def test_non_finite_stop_settings_are_refused(changes):
+    # NaN passed the "<= 0" check and the limit never triggered (B5-32).
+    with pytest.raises(ValueError):
+        SessionStopConfiguration(**changes)

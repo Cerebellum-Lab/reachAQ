@@ -13,6 +13,7 @@ import pandas as pd
 from scipy.signal import savgol_coeffs, filtfilt
 
 from reachaq.core import get_verbose_logger, Offset3DTuple, ProjectInfo
+from reachaq.core.atomic_file import written_then_renamed
 from reachaq.core.reach_event import (
     ReachEvent,
     ReachEventOutcome,
@@ -93,7 +94,7 @@ def segment_reaches(
 
     coeffs = get_coeffs()
 
-    dist_p, Z_dist_p, dist_hvpp_R, pellet_events, pellet_home, frames_on_found = segment_reaches_f1(
+    dist_p, Z_dist_p, dist_hvpp_R, pellet_events, pellet_home, frames_on_found, search_starts = segment_reaches_f1(
         project=project_info,
         df_3d=df_3d,
         frame_rate=frame_rate,
@@ -118,11 +119,12 @@ def segment_reaches(
         Z_dist_p=Z_dist_p,
         frame_rate=frame_rate,
         frames_on_found=frames_on_found,
+        search_starts=search_starts,
         dist_hvpp_R=dist_hvpp_R,
         debug=debug,
     )
 
-    with open(save_file_path, 'wb') as f:
+    with written_then_renamed(save_file_path) as staged, open(staged, 'wb') as f:
         pickle.dump(reach_events, f)
 
     def save_reach_events_h5():
@@ -130,8 +132,6 @@ def segment_reaches(
         # could be done
         reach_event_h5_path = project_info.get_reach_event_path()
         reach_df = pd.DataFrame(reach_events, columns=['init', 'end', 'max', 'outcome', 'delay_since_presented'])
-        reach_df.to_hdf(reach_event_h5_path, key="reach", mode="w")  # use mode='w' for first write,
-        # subsequent writes to it will be with mode='a'
 
         column_names = (*df_lr, "3d")
         index_labels = ("x", "y", "z")
@@ -165,13 +165,17 @@ def segment_reaches(
             pellet_dfs = pd.DataFrame(columns=columns)
         else:
             pellet_dfs = pd.concat(pellet_dfs, ignore_index=True)
-        pellet_dfs.to_hdf(reach_event_h5_path, key="pellet", mode="a")
 
         if len(reaches_dfs) == 0:
             trajectory_dfs = pd.DataFrame(columns=columns)
         else:
             trajectory_dfs = pd.concat(OrderedDict((k, trj) for k, trj in enumerate(reaches_dfs)))
-        trajectory_dfs.to_hdf(reach_event_h5_path, key="trajectory", mode="a")
+        # All three keys go to a temporary file that is renamed when complete,
+        # so a failure part way never leaves a file holding only some of them.
+        with written_then_renamed(reach_event_h5_path) as staged:
+            reach_df.to_hdf(staged, key="reach", mode="w")
+            pellet_dfs.to_hdf(staged, key="pellet", mode="a")
+            trajectory_dfs.to_hdf(staged, key="trajectory", mode="a")
         logger.verbose("saved in %.1fs reach_events df to %s",
                        time.perf_counter() - p_before,
                        reach_event_h5_path)
@@ -254,6 +258,7 @@ def segment_reaches_f2(
     frame_rate,
     frames_on_found,
     dist_hvpp_R,
+    search_starts=None,
     debug,
 ) -> Tuple[int, int, int, int, List[Offset3DTuple], List[Dict]]:
     frm_ct = np.shape(df_3d)[0]
@@ -288,7 +293,12 @@ def segment_reaches_f2(
     if len(pellet_events) == 0:
         logger.warning("Pellet never found for %s", vid_name_base)
 
-    for pellet_event in pellet_events:
+    # Reach and drop windows start where they did before audit B9-01 (see
+    # segment_reaches_f11's search_starts), so the counts are unchanged.
+    if search_starts is None:
+        search_starts = frames_on_found
+
+    for pellet_event, search_start in zip(pellet_events, search_starts):
         lost = pellet_event['lost']
         if lost is not None and lost >= 0:
             end_search = lost + position_window
@@ -296,7 +306,7 @@ def segment_reaches_f2(
                 end_search = frm_ct - 1
             # print(np.round((Z_dist_p[pellet_event['placed']:end_search])))
             # print(pellet_event['placed'],end_search)
-            if np.nanmin(Z_dist_p[pellet_event['placed']:end_search]) <= pellet_drop_dist:
+            if np.nanmin(Z_dist_p[search_start:end_search]) <= pellet_drop_dist:
                 if debug >= 2:
                     logger.debug('DROP: Z dist at %s', get_ln())
                 pellet_event['outcome'] = ReachEventOutcome.DROPPED
@@ -331,7 +341,7 @@ def segment_reaches_f2(
     dist_list = []
     max_frm = 0
 
-    for frmindex, start_frame in enumerate(frames_on_found):
+    for frmindex, start_frame in enumerate(search_starts):
 
         # NB: pellet_events is same size/length than frames_on_found, actually both could be merged.
         # also use directly pellet_event instead of find_last_placement(..) below.
@@ -339,10 +349,10 @@ def segment_reaches_f2(
 
         search_status = 1
         food_was_dropped = False
-        frame = start_frame - 20 # in case reach begins prior to pellet placement
+        frame = max(0, start_frame - 20) # in case reach begins prior to pellet placement
         pellet_detected = False
         while frame < frm_ct - batch_frm:             # test if we reached the next pellet placement
-            if frmindex < len(frames_on_found)-1 and frame >= frames_on_found[frmindex+1]:
+            if frmindex < len(search_starts)-1 and frame >= search_starts[frmindex+1]:
                 if search_status == 1:
                     if debug >= 2:
                         if not pellet_detected:
@@ -366,9 +376,12 @@ def segment_reaches_f2(
                         if testA and testB:
                             if debug >= 2:
                                 logger.debug('reach began at frame %d!', frame)
+                            # The same reference as the other events' delays
+                            # (intersession_process): the presentation offset,
+                            # else the delivery offset, else 0, never NaN.
                             delay_since_presented = (
                                 frame / fps
-                                - project.first_pellet_presentation_offset
+                                - project.get_first_pellet_presentation_offset()
                             )
                             reach_dict = {
                                 'init': frame,
@@ -499,7 +512,7 @@ def segment_reaches_f2(
             frame += 1
 
     pellet_file_path = os.path.join(vid_dir, vid_name_base + '_pelletHistory.pickle')
-    with open(pellet_file_path, 'wb') as f:
+    with written_then_renamed(pellet_file_path) as staged, open(staged, 'wb') as f:
         pickle.dump(pellet_events, f)
     
     if debug >= 1:

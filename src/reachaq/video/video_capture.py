@@ -657,25 +657,11 @@ class VideoCapture(Process):
             if idx >= 0:
                 logger.debug("cutted record_q_list at %s, len=%s", idx, len(record_q_list))
                 del record_q_list[idx:]
-            final_frame_id = last_recorded_frame_id
-            final_frame_perf = last_recorded_frame_perf
-            if len(record_q_list) > 0:
-                final_frame_id = record_q_list[-1][0]
-                final_frame_perf = record_q_list[-1][3]
-                rec_q_put(record_q_list)
-                record_q_list = self._record_queue_list = []
-            if cam_frame_id <= synced_frame_idx:
-                # don't miss this one too
-                rec_q_put([(cam_frame_id, frame, when, frame_perf_c)])
-                final_frame_id = cam_frame_id
-                final_frame_perf = frame_perf_c
-            rec_q_put([])  # empty list is mark for EOR for recorder thread
-            logger.info("<%s> recorder backlog peak for this recording: %s/%s batches",
-                        self._name, record_backlog.take_peak(), record_q.maxsize)
 
-            synced_frame_idx = None  # don't forget now.
-
-            if net_q is not None:
+            def hand_off_end_to_live_inference():
+                nonlocal cnt_net_q_put
+                if net_q is None:
+                    return
                 # Live inference is told here that the recording has ended.
                 # Failing to tell it must not end this loop: the recording is
                 # complete, the report below has not been sent yet, and a dead
@@ -684,6 +670,8 @@ class VideoCapture(Process):
                 try:
                     # we might eventually have written some extra frame(s) vs the other camera(s) used in
                     # the net_q, so this pad_to_batch_size :
+                    # A False return (the other cameras did not all meet there)
+                    # is logged by the queue; the marker still goes in below.
                     net_q.pad_to_batch_size(net_q_idx, net_empty_frame, cnt_net_q_put, timeout=5)
                     # now
                     logger.info(
@@ -698,6 +686,34 @@ class VideoCapture(Process):
                 # required: must set back to 0 given will now be same in all cams,
                 # and also aligned with frames_per_camera_per_batch
                 cnt_net_q_put = 0
+
+            final_frame_id = last_recorded_frame_id
+            final_frame_perf = last_recorded_frame_perf
+            try:
+                if len(record_q_list) > 0:
+                    final_frame_id = record_q_list[-1][0]
+                    final_frame_perf = record_q_list[-1][3]
+                    rec_q_put(record_q_list)
+                    record_q_list = self._record_queue_list = []
+                if cam_frame_id <= synced_frame_idx:
+                    # don't miss this one too
+                    rec_q_put([(cam_frame_id, frame, when, frame_perf_c)])
+                    final_frame_id = cam_frame_id
+                    final_frame_perf = frame_perf_c
+                rec_q_put([])  # empty list is mark for EOR for recorder thread
+            except Exception:
+                # A full recorder queue (a slow data disk) raises here, after
+                # record_start_stop_frame_idx was cleared, so this Stop is never
+                # retried. The other live-inference cameras are already waiting
+                # for this one at the hand-off (audit B6-01): still hand off.
+                hand_off_end_to_live_inference()
+                raise
+            logger.info("<%s> recorder backlog peak for this recording: %s/%s batches",
+                        self._name, record_backlog.take_peak(), record_q.maxsize)
+
+            synced_frame_idx = None  # don't forget now.
+
+            hand_off_end_to_live_inference()
 
             self._set_status(CaptureProcessStatus.RUNNING)
 

@@ -212,6 +212,9 @@ class MainContent(ContentWidget):
         )
         self._closing_right_panel = False
         self._right_panel_host.state_changed.connect(self._remember_right_panel_state)
+        # The expanded panel ends above the hardware row, wherever the row is dragged to.
+        self._section_splitter.splitterMoved.connect(
+            lambda *_: self.update_right_panel_tracking())
         self._restore_right_panel_placement()
 
         self._frame_count = 0
@@ -261,10 +264,18 @@ class MainContent(ContentWidget):
         return self._right_panel_host
 
     def update_right_panel_tracking(self) -> None:
-        """Keep an expanded panel over this widget as the window moves."""
-        self._right_panel_host.track(
-            QRect(self.mapToGlobal(self.rect().topLeft()), self.rect().size())
-        )
+        """Keep an expanded panel over this widget as the window moves.
+
+        Over the rows above the hardware row only: expanded over all of it, the panel covered
+        STOP and the hardware status (audit B7-03).
+        """
+        size = self.rect().size()
+        end_row = self._end_stacked_widget
+        if end_row.isVisible():
+            top = end_row.mapTo(self, QPoint(0, 0)).y()
+            if top > 0:
+                size.setHeight(top)
+        self._right_panel_host.track(QRect(self.mapToGlobal(self.rect().topLeft()), size))
 
     def _remember_right_panel_state(self, state: str) -> None:
         # Teardown brings the panel home, which is not the operator choosing
@@ -452,7 +463,7 @@ class MainContent(ContentWidget):
         widget = QWidget()
         widget.setContentsMargins(4, 0, 4, 0)
 
-        end_layout = QVBoxLayout(widget)
+        end_layout = self._end_manual_layout = QVBoxLayout(widget)
         end_layout.setContentsMargins(4, 4, 4, 4)
         end_layout.setSpacing(0)
 
@@ -546,6 +557,9 @@ class MainContent(ContentWidget):
         left.addWidget(phase_content)
 
         layout.addLayout(left, stretch=1)
+        # The hardware panels (STOP, hardware status) join this page while a plan is
+        # selected: _update_training_plan moves them here (audit B7-01).
+        self._end_plan_layout = layout
 
         return widget
 
@@ -568,12 +582,17 @@ class MainContent(ContentWidget):
         if not self._protocol_ui_enabled:
             return
         logger.debug("setting plan to %s (%s)", plan, hex(id(plan)))
+        # The hardware panels go with whichever page is shown: the plan page alone had no
+        # STOP and no hardware status (audit B7-01).
         if plan is None:
+            self._end_manual_layout.addWidget(self._hardware_splitter)
             self._mid_stacked_layout.setCurrentWidget(self._mid_widget_manual)
             self._end_stacked_layout.setCurrentWidget(self._end_widget_manual)
         else:
+            self._end_plan_layout.addWidget(self._hardware_splitter, stretch=2)
             self._mid_stacked_layout.setCurrentWidget(self._protocol_phase_progress_widget)
             self._end_stacked_layout.setCurrentWidget(self._protocol_phase_end_widget)
+        self._hardware_splitter.show()
         self._training_phase_content.set_training_phase(
             None if plan is None else plan.current_phase,
             force_refresh=True,
@@ -585,6 +604,7 @@ class MainContent(ContentWidget):
         self._end_stacked_widget.update()
         self.updateGeometry()
         self.update()
+        self.update_right_panel_tracking()
 
     def close(self):
         # Bring the panel home first, so it is destroyed with its parent rather

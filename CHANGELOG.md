@@ -6,6 +6,310 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-21
+
+### Added
+
+- **An always-on-top STOP window.** The small **reachAQ STOP** window stays on top of every
+  reachAQ window, and its STOP takes clicks while any dialog is open, even when one dialog opens
+  another. Before, an open prompt silently dropped STOP clicks: Qt blocks every window behind an
+  application-modal dialog. The window cannot be closed while reachAQ runs. It reopens where it
+  was left, saved as `ui/stop_window_position` once it is moved. (Audit B7-02.)
+- **Stop laser in Laser Control.** It shows while a laser operation runs. A Run Pulse fired from
+  its press is cancelled on its own, and the laser stays connected. An external-mode Run Pulse,
+  a stim test or a calibration ramp is stopped as STOP stops the laser. (Audit B7-06.)
+
+### Changed
+
+- **STOP also puts the laser out.** Either STOP button now ESTOPs the pellet stage and then
+  closes the laser controller the way System Mode's Stop closes it: shutters closed, any pulse,
+  stim test or ramp cancelled, output at 0 V. LASER then reads Failed until Refresh Hardware or
+  the next Run reopens it. A recording in progress is told the laser is gone. `reachaq-ctl stage
+  stop` still stops the stage only. (Audit B7-06.)
+- **Manual pellet commands follow the app's state.** Home, Set, Load, Send, Retract, Release and
+  Cover are disabled, and refused by the local API, during 3D calibration and DCS, and while a
+  session arms, stops or aborts. They stay available during a recording. (Audit B7-04.)
+- **After STOP, or while an axis needs a home, the hardware panel's motion buttons are
+  disabled.** Set, Load, Send, Retract, Release and Cover say why in their tooltip; Home, STOP
+  and the position readout stay available. (Audit B7-07.)
+- **The unused Start/Stop action is gone.** It was never on a toolbar or menu, so its Ctrl+R
+  did nothing; System Mode is started from its combo box as before. (Audit B7-11.)
+- **Offline 3D centres on the DCS or recorded camera offsets.** The session's own Diamond
+  median replaced them; it is now used only for a session with no offsets recorded. Reach
+  counts are unchanged, as reach detection is translation-invariant; `_centered3D.h5`
+  coordinates move to the frame live 3D used. (Audit B9-03.)
+- **A simulation and the live app refuse each other.** A `--simulate` run takes the rig's
+  instance lock as well as its sim home's, and either one started while the other runs exits
+  with status 3. (Audit B10-10.)
+- **Starting System Mode closes the DAQ monitor**, releasing its lines and the paused NI input
+  stream before the acquisition opens them. (Audit B11-15.)
+- **Pulse trains.** A pulse as wide as its period, which made the whole train one continuous
+  level, is refused by the Pulse Builder, Run Pulse and Test stim. A train that pulses for more
+  than 5 s asks before it is saved, and before Run Pulse or Test stim first fires it; protocol
+  trials do not ask. (Audit B12-02.)
+- **An unknown delay preset in a cue interval profile is refused, naming it**, instead of
+  running the published 4 s preset. (Audit B6-13.)
+
+### Fixed
+
+- **Motor Configuration Save in the pellet delivery tool keeps the motor's settings.** Save
+  built a new configuration from the form, so it dropped the axis's travel limit and ack
+  timeout (the host's travel clamp fell back to 36.5 mm until the next connect), and a Save made
+  before the selected motor's settings were read back wrote the previous motor's values, or
+  zeros. Save now starts from the configuration read back for that motor and changes only the
+  fields edited in the form. It stays disabled until the read-back arrives, a late read-back for
+  another motor is ignored, and a zero velocity, acceleration, homing velocity, micro step or
+  steps/revolution value, or a servo minimum position not below its maximum, is refused with a
+  message instead of being sent. A micro step value the list does not offer, such as 128, is
+  shown and kept instead of making Save fail.
+  (Audit B12-01.)
+- **A refresh after animal metadata setup applies the new column mapping.** Running setup again
+  (to fix the RFID, tag or name column, or to toggle skipping animals without an RFID) and then
+  refreshing before the source file changed reported the cache as unchanged and kept the old
+  mapping's RFIDs. The refresh now compares the records it read with the cached ones, so a new
+  mapping replaces the cache; an unchanged file read through the same mapping is still skipped.
+  The cache format is unchanged. (Audit B8-01.)
+- **The pellet delivery tool updates its position and servo readouts on the GUI thread.** Board
+  status arrives on the CAN message thread, and the Pellet Control spin boxes and the Pellet
+  Status labels were set from there, which Qt does not allow and which can crash the tool or
+  overwrite a value being typed. They are now handed to the GUI thread, as the main app does.
+  (Audit B8-02.)
+- **Pose training holds out whole recordings again for cameras named camera1..N.** The
+  held-out split grouped frames by recording only for cameras named left, right or `…Cam`, so
+  with `camera1`/`camera2` one camera of a recording could be held out while the other trained.
+  The held-out median and detection rate were then optimistic. Frames are now grouped by
+  recording for numbered cameras too. A dataset saved with one session per camera is regrouped
+  when it is opened, and a held-out camera holds out its whole recording. Held-out scores of
+  new runs can therefore differ from earlier runs, and a paused run on such a dataset cannot be
+  resumed. Stored frames do not move, and the dataset files stay readable by earlier versions.
+  (Audit B9-02.)
+- **Reach segmentation reports when each pellet was really placed.** A pellet's `placed` frame
+  was 0 for the first pellet and the previous pellet's loss frame for every later one. It is now
+  the first frame of the placement. This changes `placed` in the session's `_pelletHistory.pickle`,
+  plus `init` and `delay_since_presented` of the pellet events that are not reaches (the
+  intersession `other_events`). The reach search and the drop check still use the windows they
+  used before, so counts and reach events are unchanged. The one exception: the first pellet's
+  reach search no longer starts at frame -20, which read the session's last frames. On 31
+  recorded sessions this added reaches in 2 sessions and changed 1 consumed pellet. Earlier
+  sessions can be re-segmented to get the corrected frames. (Audit B9-01.)
+- **Session validation no longer fails a session with a retried trial.** `trials.lifecycle`
+  counted one pellet presented per acknowledged attempt, while the recorded trial summary counts
+  each trial once and leaves out attempts that ended in a hardware error. A session with a
+  pellet-missing retry, or a hardware error after a pellet was presented, failed FAST and FULL
+  validation although it was recorded correctly. The rule now counts as the summary does, and a
+  summary that disagrees still fails. Re-validating such a session clears it. (Audit B10-01.)
+- **Preferences applies a typed path when you finish editing it.** The data location, alternate
+  device id, animal location, inference model and log location were applied on every keystroke:
+  typing a data location made a project folder and a log file for every partial path, moved the
+  app log each time and saved the configuration each time. They now apply on Return, when the
+  field loses focus, or when a folder is picked with Select..., and only if the value changed.
+  (Audit B11-01.)
+- **Closing the detached Laser Control and Protocol window docks the panel.** Its close button
+  only hid the window, and with it the Expand and Detach buttons, so the laser controls and the
+  protocol editor were out of reach until a restart, which reopened the window detached. Closing
+  the window now puts the panel back in the main window and remembers it as docked. (Audit
+  B11-02.)
+- **One camera late to a Stop no longer ends live inference's view of later recordings.** A
+  live-inference camera reaching the end-of-recording hand-off more than 5 s after the others
+  left the hand-off broken for the rest of the System Mode run: no later recording told live
+  inference it had ended, so its live pose files were left open and those sessions saved
+  incomplete. The other cameras now give up on the late one, log which camera it was
+  (`camera N late to the end-of-recording hand-off`) and end the recording for live inference;
+  the late camera hands off as soon as it arrives, and the next Stop works as before. A full
+  recorder queue at Stop (a slow data disk) no longer skips that camera's hand-off.
+- **Every watchdog timeout is handled.** With one watchdog already timed out, a second one -
+  another camera, or the CAN reader or writer - was never handled: the camera was not stopped
+  or marked failed, and no CAN recovery started. Each timeout is now handled when it happens.
+- **The system configuration can no longer be left cut off by a failed save.** A full disk, a
+  crash or a power cut during a save emptied `system_configuration.yaml`, and the next start ran
+  unconfigured. Saves now write a temporary file, check it loads and then replace the file, so
+  a failed save leaves the previous file. Each start also keeps a copy of the file it loaded as
+  `system_configuration.yaml.bak`. The file's content is unchanged, so v4.4.0 and v4.3.2 still
+  read it.
+- **A bad pellet message no longer stops all later ones, and closing the app no longer hangs
+  on it.** An error while handling a pellet ACK, refusal or firmware-version message ended the
+  thread that delivers pellet messages: later positions, ACKs and refusals were dropped for the
+  rest of the run, and closing the app then hung before it saved the preferences and
+  configuration. The error is now logged and the next message handled, and closing waits at
+  most 3 s for that thread.
+- **Sessions recorded since v4.2.0 pass the validator's schema check.** The app writes
+  `metadataSchemaVersion: 4`, but the session validator accepted only 2 and 3, so every new
+  session failed `session.schema` ("Unsupported pre-release session schema"). It now accepts 4.
+- **An unreadable `stimulus_profiles.json` is no longer overwritten by the next profile edit.**
+  A file from a newer version (after a rollback), with an unknown field, or cut off, left the
+  defaults in memory, and the first tone, laser or automatic-shift edit saved them over every
+  stored profile. Edits are now refused while the file cannot be read, the Protocol tab shows
+  the error, and a copy is kept as `stimulus_profiles.unreadable-<date>.json`.
+- **`Sliding last X` automatic shift settles instead of oscillating.** Reaches made before a
+  shift were applied again on top of it; each reach is now kept as an absolute hand position,
+  using the target its trial ran at. `Legacy batch` results are unchanged.
+- **Each pellet lane has its own automatic-shift history.** Left and right reach-derived rows
+  sharing a policy shared one target, so a row could be presented at the other lane's position.
+- **A camera whose video, writer and timestamp counts disagree is incomplete.** It was saved
+  complete with a warning. The session is now incomplete and the operator sees **Camera
+  recording incomplete**. No christielab10 recording since 2026-11-01 had a mismatch.
+- **The automatic quick validation waits for a running manual validation** instead of being
+  skipped with a log line; the session then gets its `validation/quick.json`. The validation
+  state gains `queued_session_path`.
+- **A firmware version with a build suffix is not the qualified release.** `2.4.0-dirty`,
+  `-rc1` or `v2.4.0-3-g...` passed as `2.4.0`; they are now refused and shown as reported.
+  Boards report three numbers, so released firmware is unaffected.
+- **Compiling an experiment never replaces a protocol it did not make.** Creating or compiling
+  an experiment whose identifier is taken by a hand-built protocol is refused.
+- **One failing notification observer no longer stops the others.** A camera whose command
+  queue had closed kept every later camera from getting ENABLE or DISABLE_RECORDING. An
+  observer may now also add or remove observers, or post, without deadlocking.
+- **"Frames acquired" and "% inferenced" follow the posed cameras**, not the 900 Hz stimCam in
+  stimulation mode. Its dropped frames still count.
+- **The bench stim test is refused unless the session is Ready.** It could fire while a
+  session armed, stopped, analyzed or aborted.
+- **A selected training plan hid STOP** and the hardware status. Hardware Control and Hardware
+  Status now sit beside the plan's panels. (Audit B7-01.)
+- **The expanded Laser and Protocol panel covered STOP.** It now ends above the hardware row.
+  (Audit B7-03.)
+- **A double-click on Send sent two pellets.** After a click, the manual commands stay disabled
+  until the command shows as in progress, or for 1 s if it was refused. (Audit B7-05.)
+- **Non-finite numbers are refused where they used to be taken.** A NaN or infinite stage
+  target, laser voltage or pulse-train field, saved training-plan progress, stimulus trigger
+  offset, recording duration limit or stop drain timeout is refused with an error instead of
+  moving, firing or never triggering. A hand-edited stimulus trigger category whose `enabled` is
+  not `true` or `false` (`"false"` counted as enabled), an automatic-shift `window_size` that is
+  not a whole number, and a fractional `capture_binning`, `hbin` or `vbin` are refused rather
+  than coerced. Files the app writes are unaffected. (Audit B2-06, B2-07, B2-11, B2-12, B5-14,
+  B5-15, B5-32, B5-33, B5-35.)
+- **An empty motor configuration file is refused with a clear error** instead of an unrelated
+  one. (Audit B2-10.)
+- **Pellet ACKs nobody is waiting for are passed on** to the other listeners instead of being
+  swallowed while a command waits for its own. (Audit B2-05.)
+- **An intertrial detection that cannot start ends that trial's analysis as failed** instead of
+  leaving it waiting. (Audit B2-08.)
+- **The NI-DAQ signal stream starts and stops cleanly.** A start while the worker is still
+  stopping is refused with a warning (`... still stopping`); the startup timeout counts from the
+  worker's launch; a worker that survives terminate is killed; worker log lines never block it.
+  The level poll no longer opens the device while a stream is starting, the wiring test also
+  stops a stream that is still starting, and a test tone that fails is reported instead of
+  raised. (Audit B3-06, B3-11, B3-12, B3-13, B3-15,
+  B3-16, B3-17.)
+- **Turning a second laser trace on no longer replays samples into the first.** (Audit B3-07.)
+- **`validate_laser_hardware` refuses to run beside the application**, as other hardware tools
+  do. (Audit B3-18.)
+- **NI-DAQ discovery and the channel plan.** A probe that cannot be started is a discovery error;
+  a trigger readback on an output terminal is refused however its name is spelled (`/Dev1/...`
+  or `dev1/...`); the monitor survey notes digital lines on ports it does not show. (Audit
+  B3-19, B3-21, B3-22.)
+- **Live pose.** A live pose older than the last one delivered is dropped instead of being
+  passed on after the newer one. Setting the project no longer waits forever for a pose
+  result process that died; it gives up after 10 s. A body part the pose model lacks is missing
+  in live 3D instead of taking the last part's position. (Audit B4-05, B4-07, B4-10.)
+- **A 3D calibration index with a field of the wrong type is skipped** like any damaged index,
+  instead of stopping the search through the remaining ones. (Audit B4-08.)
+- **Hardware status.** A GPU query that cannot be started shows as an error entry instead of
+  escaping the hardware scan. (Audit B4-17.)
+- **Tone 2's post-clear delay can no longer start before the block it follows** in unlocked cue
+  timing, so Tone 2 could come up to 0.5 s early. (Audit B5-13.)
+- **One unreadable posed-frames file loses only its own camera's count** in the session's exact
+  counts. (Audit B5-16.)
+- **A compiled experiment protocol names the experiment revision the compile saved**, the only
+  one kept, not the one before it. (Audit B5-18.)
+- **3D calibration capture.** A reference capture that fails part way leaves no reference
+  images, so the calibration no longer ships one camera's while the log says there are none.
+  Every capture teardown step runs and the cameras' configurations are always restored, and an
+  error there no longer hides the capture's own. (Audit B5-19, B5-20.)
+- **A physical pellet board reporting wire schema 0 is refused.** 0 is what an unanswered or
+  undecoded capabilities report reads as; qualified boards report 1. The emulator is unaffected.
+  A malformed firmware policy file is a clear error. (Audit B5-22, B5-36.)
+- **The diamond coordinate check.** A NaN diamond position counts as invalid, and the "Could not
+  ensure valid diamond position" check counts from the start of inference rather than firing on
+  the first bad sample. (Audit B5-26.)
+- **Session files on Windows.** Atomic session writes failed on Windows (`os.fsync` on a
+  read-only handle). An interrupted write no longer leaves a hidden `.tmp` beside the file, and a
+  directory sync that fails after the file is in place is a warning, not a failed write. (Audit
+  B5-27, B5-28.)
+- **A cut-off last line of a camera timestamp file is not counted as a row**, so the camera's
+  counts disagree and the camera is recording incomplete, as for any other missing row. (Audit
+  B5-30.)
+- **A numbered video's processed-frames file carries its number** (`_processed_frames_1.txt`),
+  as its timestamps file does. Recordings that overwrite, the normal case, are unchanged. (Audit
+  B5-36.)
+- **Local API.** A nonce still waiting for its reply is refused for a second request, and a
+  reply that cannot be encoded is reported instead of dropped. The client keeps reading after a
+  line that is not a JSON object and releases a finished nonce's queue. A coalesced repeat event
+  is not sent to API clients twice. API discovery ignores records of another account and
+  records without a start time. (Audit B6-05, B6-06, B6-20, B6-24, B6-25.)
+- **Configuration.** An unknown setting names its section and key; nested keys load as
+  written. Hardware switches must be `true` or `false`. Laser command limits and scales must be
+  finite, and two lasers cannot share an output line. (Audit B6-07, B6-08, B6-09, B6-10, B6-21.)
+- **An infinite cue interval is refused**, and an infinite delay tau falls back to the default.
+  (Audit B6-13.)
+- **A stopped pellet monitor keeps no pose samples.** (Audit B6-12.)
+- **DCS and animal files are written atomically** and keep their permissions. (Audit B6-14.)
+- **Logging and events.** A record never reaches a file handler that is being closed. An event
+  posted while the event log closes is queued before the stop marker, goes to the hour file of
+  its own time, and the CSV is opened with `newline=''`. (Audit B6-15, B6-17, B6-18, B6-19.)
+- **Live queue.** A put without an index clears the slot's category; a shift target is dumped
+  as an offset. (Audit B6-22, B6-23.)
+- **Hardware panel and laser panel.** Motor feedback says STOPPED or NEEDS HOME and shows the
+  real position. The laser footer says when a pulse leaves the shutter open. (Audit B7-08,
+  B7-09.)
+- **A stale Next or Previous phase action at the end of a plan does nothing.** (Audit B7-10.)
+- **A malformed moved-camera settings file reverts the control** like an unwritable one.
+  (Audit B7-14.)
+- **Pose labelling follows the frame's width** as well as its height. (Audit B7-15.)
+- **Latency analysis finds each CAN ack by binary search**, not a scan of every ack. The
+  rebuild tool's help says the delivery override does not supply a missing exposure. (Audit
+  B8-03, B8-06.)
+- **Animal metadata.** A locked or busy registry cache is no longer moved aside as corrupt. A
+  server database query that writes or holds a second statement is refused. The docs and the
+  refresh command's help say a refresh replaces the cache a running app reads. (Audit B8-05,
+  B8-07, B8-09.)
+- **The pellet delivery test tool.** Disconnect clears a command whose ack never came; a motor
+  configuration that cannot be loaded closes the connection; an unused import that failed on
+  Windows is gone. The README says the tool has no STOP. (Audit B8-11, B8-12, B8-13, B8-14.)
+- **The NI-DAQ wiring check** uses the app's CAN transport settings, and a failed read lowers
+  the output it holds. The monitor's wiring button is disabled only when the check starts.
+  (Audit B8-15, B8-18, B11-08.)
+- **Reach segmentation and 3D preparation.** A reach's `delay_since_presented` counts from the
+  first pellet presentation offset. Offline 3D warns when it pairs cameras by row because a
+  file has no frame index, and when a camera has no recorded frame rate. A recorded-offsets file
+  whose checksum does not match no longer stops the search for one that does. The reach-event,
+  pellet-history and 3D files are written to a temporary file and renamed. (Audit B9-04, B9-07,
+  B9-10, B9-14.)
+- **Pose training.** The final weights and their sidecar are written to temporary files and
+  renamed, so an interrupted save leaves the previous pair. A labelled image removed from the
+  dataset is deleted when the dataset is saved, not at once, and adding it again keeps it. Revert
+  asks before it discards the labels. (Audit B9-08, B9-09, B11-07.)
+- **The multi-resolution calibration report says when stereo checks were not possible.**
+  (Audit B10-04.)
+- **An `inf` camera setting no longer stops the configuration save**; it is kept as written, as
+  `nan` is. (Audit B10-07.)
+- **Simulation.** `--simulate` help says that a `-c` configuration keeps its own cameras and data folder, and a simulation refuses to run in the
+  rig's own configuration folder. (Audit B10-09, B10-11.)
+- **SoftMouse over HTTPS.** The login follows redirects only to the same scheme and host, at
+  most 10, and a 301-303 is followed with a GET without the password. (Audit B10-12, B10-13.)
+- **DAQ ports.** A save keeps each board's breakout, independent mode can be saved, and a
+  refused save says why. (Audit B11-03, B11-04.)
+- **Settings dialogs.** Animal metadata setup reports a preferences save that fails. The
+  behavior page's intertrial analysis switch can be changed only when Ready and is put back
+  when the change is refused. Preferences shows a configured value outside the usual range
+  instead of clamping it. A protocol library action that fails on disk is reported. (Audit
+  B11-06, B11-09, B11-10, B11-12.)
+- **NI delivery calibration.** The tool refuses any output the laser configuration drives
+  (auxiliary and PMT shutter outputs too), however the name is spelled, and the jumper check
+  returns its output to 0 V when a read fails. (Audit B12-03, B12-04.)
+- **A laser kill test victim whose orchestrator died closes the output** in the sigterm and
+  sigkill modes too, not after an hour. (Audit B12-05.)
+- **Live overlay.** A part reported without a position this frame is hidden, not left at its
+  last position, and a part outside the colour table keeps its colour across restarts. A
+  camera frame whose width is not a multiple of 4 is no longer drawn sheared. (Audit B12-07,
+  B12-08, B12-10.)
+- **The training plan card is rebuilt when a plan reloads with other phases.** (Audit B12-09.)
+- **Playback cameras loop at the end of the file** even when OpenCV's frame count estimate is
+  wrong, and the frame rate estimate no longer divides by zero. (Audit B12-11.)
+- **A numeric new-animal name cell reads as the ID does**: a whole number is `7`, not `7.0`.
+  Numeric external ID cells keep importing as text. (Audit B8-10.)
+- **The licence check parses SPDX AND/OR**, so an expression that ANDs in a GPL licence fails
+  while an OR with an allowed option, such as PySide6's, passes. (Audit B12-12.)
+
 ## [4.4.0] - 2026-12-17
 
 ### Added

@@ -32,6 +32,22 @@ the STOP.
 | 11 | As check 9, but press STOP as soon as the panel shows DISCONNECTED, before the stage homes. | **No home.** The alert reads `STOP registered, but not sent to the pellet board`, or that the operator stopped the stage once the recovery has written it. Refresh Hardware homes it. |
 | 12 | Turn the setting off (while idle), and repeat check 9. | **No home.** The log has `CAN recovery stopped`. Refresh Hardware homes it. Turn the setting back on if wanted. |
 
+### The STOP window and the laser
+
+These checks need the rig's real display. The tests cover the same behaviour on the offscreen
+platform only. Use the laser with the beam blocked or the fibre into a power meter, and check the
+output on the NI recording or a scope.
+
+| # | Do | Expect |
+|---|---|---|
+| 13 | Start reachAQ. | The small **reachAQ STOP** window opens in the bottom-right corner, above the main window, with no close button. Alt+F4 on it does nothing. |
+| 14 | Open Preferences (a modal dialog). Press Load, then the STOP window's STOP while an axis moves. | The stage stops, as in check 2. The Preferences dialog stays open. |
+| 15 | Select a training plan. | STOP and Hardware Status are still shown in the bottom row, beside the plan's panels. |
+| 16 | Expand the Laser and Protocol panel. | It ends above the hardware row: STOP and Hardware Status stay visible. The STOP window stays on top of it. |
+| 17 | System Mode running, laser connected. Run a 5 s Run Pulse (internal mode), and press STOP during it. | The output drops to 0 V and the shutter closes within about a second. The stage stops. LASER reads Failed *laser closed by STOP*. Refresh Hardware brings LASER back to Ready. |
+| 18 | Run a 5 s Run Pulse and press **Stop laser** on the Laser Control status line. | The pulse stops, the shutter closes, and LASER stays Ready. |
+| 19 | Drag the STOP window somewhere else, then restart reachAQ. | It reopens where it was left. |
+
 ## If a check fails
 
 Cut the stage power, keep the app log and the session folder, and go back to the previous release.

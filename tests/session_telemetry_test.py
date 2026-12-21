@@ -594,3 +594,37 @@ def test_no_exact_counts_when_the_timeline_could_not_be_aligned():
     }
 
     assert exact_session_capture(failed, {}) is None
+
+
+def test_an_unposed_stim_camera_is_not_the_acquired_count(telemetry):
+    # B5-09: the max took the 900 Hz stim camera, so 1,500 posed frames
+    # read as 9,000 acquired and 16.7% inferenced.
+    telemetry.record_capture(0, acquired=1500, dropped=0)
+    telemetry.record_capture(1, acquired=1500, dropped=0)
+    telemetry.record_capture(2, acquired=9000, dropped=4, posed=False)
+    telemetry.record_inference(count=1500, mean_ms=4.0, max_ms=9.0)
+
+    assert telemetry.frames_acquired == 1500
+    assert telemetry.inferenced_percent == pytest.approx(100.0)
+    # Its drops are still holes in its recording.
+    assert telemetry.dropped_frames == 4
+
+
+def test_one_unreadable_posed_frames_file_loses_only_that_cameras_count(tmp_path):
+    # A bad line in one camera's file used to drop every camera's counts (B5-16).
+    from reachaq.app.model.session_telemetry import exact_session_capture
+
+    left = tmp_path / "left_processed_frames.txt"
+    right = tmp_path / "right_processed_frames.txt"
+    left.write_text("0\n1\n2\n", encoding="utf-8")
+    right.write_text("0\n1\ngarbage\n", encoding="utf-8")
+
+    exact = exact_session_capture(
+        _alignment(4, {"left": 4, "right": 4}),
+        {"left": left, "right": right},
+    )
+
+    assert exact["cameras"]["left"]["framesPosed"] == 3
+    assert exact["cameras"]["right"] == {
+        "framesDropped": 0, "framesPosed": None, "posedPercent": None,
+    }

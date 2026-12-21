@@ -76,10 +76,14 @@ class FirmwareCompatibilityPolicy:
         path = Path(path) if path else Path(__file__).with_name(POLICY_FILE)
         with path.open("r", encoding="utf-8") as stream:
             record = yaml.safe_load(stream) or {}
+        if not isinstance(record, dict):
+            raise ValueError("Pellet firmware compatibility policy must be a mapping")
         if record.get("schema_version") != 1:
             raise ValueError("Unsupported pellet firmware compatibility schema")
         entries = {}
         for item in record.get("versions", ()):
+            if not isinstance(item, dict):
+                raise ValueError("Pellet firmware compatibility policy versions must be mappings")
             version = str(item.get("version", "")).strip()
             if not version or version in entries:
                 raise ValueError("Firmware policy versions must be nonempty and unique")
@@ -103,8 +107,24 @@ class FirmwareCompatibilityPolicy:
         emulation: bool = False,
     ) -> FirmwareCompatibility:
         reported_version = str(version or "").strip()
-        match = re.search(r"(?<!\d)(\d+\.\d+\.\d+)(?!\d)", reported_version)
+        # Boards send three integers (MCUboot), which the host formats as
+        # "Pellet: X.Y.Z"; the emulator says "Pellet Emulator vX.Y.Z". Only a
+        # plain release after an optional name matches: a build suffix
+        # (-dirty, -rc1, -3-gabc) is not the listed release (B5-06).
+        match = re.fullmatch(
+            r"(?:[A-Za-z][A-Za-z ]*:?\s*)?[vV]?(\d+\.\d+\.\d+)",
+            reported_version,
+        )
         version = match.group(1) if match else reported_version
+        if reported_version and match is None:
+            return FirmwareCompatibility(
+                version=version,
+                supported=False,
+                reason=(
+                    f"Firmware version {reported_version!r} is not a release "
+                    "version (X.Y.Z)"
+                ),
+            )
         entry = self._entries.get(version)
         if entry is None:
             return FirmwareCompatibility(
@@ -129,7 +149,9 @@ class FirmwareCompatibilityPolicy:
         required = tuple(entry.get("required_capabilities", ()))
         missing = tuple(name for name in required if name not in reported)
         expected_wire = int(entry.get("wire_schema_version", 0))
-        if wire_schema_version not in (None, 0, expected_wire):
+        # Only an unreported schema passes unchecked: 0 is the decoder's default,
+        # not a schema a physical board qualified with (B5-22).
+        if wire_schema_version is not None and wire_schema_version != expected_wire:
             return FirmwareCompatibility(
                 version=version,
                 supported=False,
@@ -188,6 +210,8 @@ class IoModuleCompatibilityPolicy:
         path = Path(path) if path else Path(__file__).resolve().with_name(IO_MODULE_POLICY_FILE)
         with path.open("r", encoding="utf-8") as stream:
             record = yaml.safe_load(stream) or {}
+        if not isinstance(record, dict):
+            raise ValueError("IO module firmware compatibility policy must be a mapping")
         if record.get("schema_version") != 1:
             raise ValueError("Unsupported IO module firmware compatibility schema")
         if record.get("board_type") != "io_module":
@@ -195,6 +219,8 @@ class IoModuleCompatibilityPolicy:
         images = []
         names = set()
         for item in record.get("images") or ():
+            if not isinstance(item, dict):
+                raise ValueError("IO module firmware policy images must be mappings")
             name = str(item.get("image", "")).strip()
             if not name or name in names:
                 raise ValueError("IO module firmware policy images must be nonempty and unique")

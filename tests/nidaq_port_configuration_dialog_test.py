@@ -922,3 +922,53 @@ def test_analysis_offers_no_box_for_an_input_a_bad_ni_line_holds_back(
     finally:
         content.on_close()
         content.deleteLater()
+
+
+def test_a_save_keeps_each_boards_breakout(qapp):
+    # B11-03: the dialog does not edit the breakout; a save must not erase it.
+    config = SystemConfiguration()
+    config.nidaq_ports = NidaqPortConfiguration(
+        cam_frames="Acquire/port0/line0",
+        tone1="Confirm/port0/line0",
+        device_identities=(
+            NidaqDeviceIdentity(logical_name="Acquire", runtime_name="Acquire",
+                                product_type="InputModel", serial_number=100, breakout="BNC-2090A"),
+            NidaqDeviceIdentity(logical_name="Confirm", runtime_name="Confirm",
+                                product_type="OtherModel", serial_number=200),
+        ),
+    )
+    devices = (
+        NidaqDevicePorts(name="Acquire", product_type="InputModel", serial_number=100,
+                         digital_inputs=("Acquire/port0/line0",)),
+        NidaqDevicePorts(name="Confirm", product_type="OtherModel", serial_number=200,
+                         digital_inputs=("Confirm/port0/line0",)),
+    )
+    dialog = NidaqPortConfigurationDialog(config, devices=devices)
+    ports = dialog._build_nidaq_port_configuration("Acquire")
+    assert {i.serial_number: i.breakout for i in ports.device_identities} == {100: "BNC-2090A", 200: None}
+
+
+def test_independent_sync_mode_can_be_built(qapp):
+    # B11-04: independent mode no longer asks for hardware synchronization too.
+    device = NidaqDevicePorts(name="Dev1", analog_inputs=("Dev1/ai0",))
+    dialog = NidaqPortConfigurationDialog(SystemConfiguration(), devices=(device,))
+    _set_combo_value(dialog._sync_mode_combo, "independent")
+    built = dialog._build_timing_configuration()
+    assert built.sync_mode == "independent"
+    assert built.require_hardware_synchronization is False
+    _set_combo_value(dialog._sync_mode_combo, "auto")
+    assert dialog._build_timing_configuration().require_hardware_synchronization is True
+
+
+def test_a_refused_save_says_why_in_the_dialog(qapp, monkeypatch):
+    # B11-04: a refusal used to be logged only, with the dialog left as it was.
+    device = NidaqDevicePorts(name="Dev1", analog_inputs=("Dev1/ai0",))
+    dialog = NidaqPortConfigurationDialog(SystemConfiguration(), devices=(device,))
+
+    def refuse():
+        raise ValueError("timing refused for this test")
+
+    monkeypatch.setattr(dialog, "_build_timing_configuration", refuse)
+    dialog.accept()
+    assert dialog.result() != QDialog.Accepted
+    assert "timing refused for this test" in dialog._status_label.text()

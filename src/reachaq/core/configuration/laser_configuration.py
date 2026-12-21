@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import math
 import re
 from typing import ClassVar, Iterable, Optional, Tuple, Union
 
@@ -194,6 +195,10 @@ class LaserChannelConfiguration:
         for name in ("analog_output", "diode_input", "shutter_output"):
             if not getattr(self, name):
                 raise ValueError(f"{name} must be provided")
+        for name in ("minimum_command_volts", "maximum_command_volts",
+                     "feedback_scale", "command_copy_scale"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"{name} must be a finite number")
         if self.maximum_command_volts <= self.minimum_command_volts:
             raise ValueError("maximum_command_volts must be greater than minimum_command_volts")
         if self.feedback_scale <= 0:
@@ -265,6 +270,21 @@ class LaserSystemConfiguration:
             raise ValueError("hardware_timed laser output requires sample_rate_hz")
         if any(not value for value in self.trigger_listener_inputs):
             raise ValueError("trigger_listener_inputs cannot contain empty channel names")
+        # One output line drives one thing: commanding laser 2 must never move
+        # laser 1's line. Names compare as DAQmx does (case, a leading slash).
+        outputs = {}
+        for channel in self.channels:
+            for name in ("analog_output", "auxiliary_output", "shutter_output"):
+                value = getattr(channel, name)
+                if not value:
+                    continue
+                key = value.strip().lstrip("/").casefold()
+                if key in outputs:
+                    raise ValueError(
+                        f"laser {int(channel.channel_id)} {name} {value} is already "
+                        f"laser {int(outputs[key][0])} {outputs[key][1]}; each output line "
+                        "drives one laser")
+                outputs[key] = (channel.channel_id, name)
         clashes = clock_line_clashes(
             self.backplane_clock_line, self.pulse_clock_line, self.channels,
             self.trigger_listener_inputs)

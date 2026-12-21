@@ -145,3 +145,13 @@ def test_a_survey_with_nothing_to_stream_is_disabled_rather_than_empty():
                                    digital_input_max_rate=None)])
 
     assert not survey_stream_configuration(survey).is_enabled
+
+
+
+def test_digital_lines_on_other_ports_of_a_clocking_board_are_noted_as_not_shown():
+    # B3-22: lines on ports other than 0 to 2 were left out with no note.
+    survey = build_survey([_device(digital_ports=("port0", "port1", "port2", "port3"))])
+
+    assert not [line for line in survey.lines if "port3" in line.terminal]
+    notes = " ".join(survey.notes_for("PXI1Slot5"))
+    assert "PXI1Slot5/port3/line0" in notes and "not shown" in notes

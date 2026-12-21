@@ -408,6 +408,84 @@ def test_protocol_automatic_shift_updates_future_absolute_target(app_model, tmp_
     assert controller.accepted_target == (11.0, 20.0, 30.0)
 
 
+def test_protocol_automatic_shift_keeps_each_lane_to_its_own_target(app_model, tmp_path):
+    # B5-03: one controller served every lane, so a right-lane row was
+    # compiled at the left lane's target.
+    app_model._trial_protocol_repository = TrialProtocolRepository(tmp_path)
+    app_model.save_ordered_protocol(TrialProtocolDocument(
+        protocol_id="automatic",
+        name="Automatic",
+        trial_count=2,
+        defaults=ProtocolPatch.from_mapping({
+            "enabled": True,
+            "position_mode": "reach_derived_automatic",
+            "automatic_window_size": 1,
+        }),
+    ))
+    app_model._selected_animal = SimpleNamespace(
+        pellet_x=0.0, pellet_y=0.0, pellet_z=0.0, target_y_limit=None,
+    )
+    delivery = app_model.behavior.algorithm.active_config.pellet_delivery
+    delivery.lane_left_offset_dcs = (-4.0, 0.0, 0.0)
+    delivery.lane_right_offset_dcs = (4.0, 0.0, 0.0)
+    left = app_model._trial_protocol_schedule.row(1).from_record({
+        **app_model._trial_protocol_schedule.row(1).to_record(),
+        "position_lane": "left",
+    })
+    right = app_model._trial_protocol_schedule.row(2).from_record({
+        **app_model._trial_protocol_schedule.row(2).to_record(),
+        "position_lane": "right",
+    })
+    on_target = SimpleNamespace(reaches=(ReachTrajectory(
+        start_perf=1.0, closest_perf=1.1, end_perf=1.2,
+        closest_offset=(1.5, -3.0, 1.0), consumed=False,
+    ),))
+
+    assert app_model._update_protocol_automatic_shift(on_target, SimpleNamespace(
+        trial_id=1, attempt_label="1.1",
+        protocol_context={"trial_row": left.to_record()},
+    ))
+
+    assert app_model._automatic_shift_controller(left).accepted_target == (
+        -4.0, 0.0, 0.0)
+    assert app_model._automatic_shift_controller(right).latest is None
+
+
+def test_protocol_automatic_shift_reads_the_target_the_trial_ran_at(app_model, tmp_path):
+    app_model._trial_protocol_repository = TrialProtocolRepository(tmp_path)
+    app_model.save_ordered_protocol(TrialProtocolDocument(
+        protocol_id="automatic",
+        name="Automatic",
+        trial_count=2,
+        defaults=ProtocolPatch.from_mapping({
+            "enabled": True,
+            "position_mode": "reach_derived_automatic",
+            "automatic_window_size": 1,
+        }),
+    ))
+    app_model._selected_animal = SimpleNamespace(
+        pellet_x=10.0, pellet_y=20.0, pellet_z=30.0, target_y_limit=None,
+    )
+    row = app_model._trial_protocol_schedule.row(1)
+    finalized = SimpleNamespace(
+        trial_id=1,
+        attempt_label="1.1",
+        protocol_context={
+            "trial_row": row.to_record(),
+            "compiled_recipe": {"resolved_dcs_target": [11.0, 20.0, 30.0]},
+        },
+    )
+    result = SimpleNamespace(reaches=(ReachTrajectory(
+        start_perf=1.0, closest_perf=1.1, end_perf=1.2,
+        closest_offset=(1.5, -3.0, 1.0), consumed=False,
+    ),))
+
+    assert app_model._update_protocol_automatic_shift(result, finalized)
+    controller = app_model._automatic_shift_controller(row)
+    # The hand was on target relative to the pellet at x = 11.
+    assert controller.accepted_target == (11.0, 20.0, 30.0)
+
+
 def test_scored_trial_limit_is_available_with_live_intertrial_scoring(app_model):
     control = app_model.behavior.algorithm.active_config.session_control
     control.trial_limit = 5
@@ -1556,6 +1634,20 @@ def test_the_recording_end_bounds_the_nidaq_copies(app_model):
 
     assert app_model._recording_session.pending_end_perf == 12.5
     end.assert_called_once_with(12.5)
+
+
+def test_frame_stats_of_the_stimulation_stim_camera_are_not_posed_frames(app_model):
+    # B5-09: the 900 Hz stimCam set "frames acquired" for the session.
+    stim = app_model._cameras[0]
+    with mock.patch.object(app_model._session_telemetry, "record_capture") as record, \
+            mock.patch.object(type(app_model), "_is_independent_stim_camera",
+                              staticmethod(lambda camera: camera is stim)):
+        app_model._handle_proc_msg(
+            (SystemStatusMessageKind.CAMERA_FRAME_STATS,
+             (stim.camera_index, 9000, 0)),
+            cams_closed_finished={},
+        )
+    record.assert_called_once_with(stim.camera_index, acquired=9000, dropped=0, posed=False)
 
 
 def test_stop_finishes_auxiliary_data_after_raw_writers_close(app_model):

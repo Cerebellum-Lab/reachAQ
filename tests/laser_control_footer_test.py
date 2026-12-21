@@ -262,3 +262,15 @@ def test_a_profile_gone_across_a_rebuild_is_left_on_the_footer(panel, listed, ca
     refusal = "Laser 1: profile 'short' is no longer saved; pick a profile"
     assert _shows_error(panel, refusal), _footer(panel).text()
     assert len(_logged(caplog, refusal)) == 1
+
+
+def test_the_footer_says_when_a_pulse_leaves_the_shutter_open():
+    # B7-09: with "Close shutter" unticked the footer still said only "Pulse complete".
+    from types import SimpleNamespace
+    from reachaq.app.view.laser_control_content import pulse_complete_text
+    assert pulse_complete_text(1, SimpleNamespace(open_shutter=True, close_shutter=True)) == (
+        "Pulse complete: laser 1")
+    assert pulse_complete_text(2, SimpleNamespace(open_shutter=True, close_shutter=False)) == (
+        "Pulse complete: laser 2; shutter left open")
+    assert pulse_complete_text(1, SimpleNamespace(open_shutter=False, close_shutter=False)) == (
+        "Pulse complete: laser 1")

@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -59,7 +60,11 @@ from reachaq.app.view.compact_panel import (
     field_grid,
     form_label,
 )
-from reachaq.app.view.pulse_builder_tab import DRAFT_PROFILE_ID, PulseBuilderTab
+from reachaq.app.view.pulse_builder_tab import (
+    DRAFT_PROFILE_ID,
+    PulseBuilderTab,
+    long_train_warning,
+)
 from reachaq.app.view.stream_graph_style import (
     StreamGraphLegend,
     color_code_checkbox,
@@ -106,6 +111,11 @@ _TRIGGER_INPUT_KINDS = (
 #: on the footer is drawn in it.
 _ERROR_STATUS_COLOR = "#b00020"
 _ERROR_STATUS_STYLE = f"color: {_ERROR_STATUS_COLOR};"
+_STOP_LASER_TOOLTIP = (
+    "Cancel the running laser operation and put the laser out.\n"
+    "A Run Pulse fired from its press is cancelled alone. An external-mode Run Pulse, a stim "
+    "test or a calibration ramp stops as STOP stops the laser: the controller closes "
+    "(shutters closed, output to 0 V), and Refresh Hardware reopens it.")
 #: How long a press of Run Pulse keeps its pulse armed, its shutter open,
 #: before it is let go unfired (Ben, 2026-10-02): the arm's own start wait,
 #: so the controller lets it go whatever happens to the window.
@@ -129,6 +139,15 @@ def _failure_line(text: str, maximum_length: int) -> str:
         return line
     code = f" (DAQmx {match.group(1)})"
     return first_line(text, maximum_length - len(code)) + code
+
+
+def pulse_complete_text(laser_number: int, pulse_train) -> str:
+    """The footer's line for a finished Run Pulse. With "Close shutter" unticked
+    the shutter stays open after it, and the line says so (audit B7-09)."""
+    text = f"Pulse complete: laser {laser_number}"
+    if getattr(pulse_train, "open_shutter", False) and not getattr(pulse_train, "close_shutter", True):
+        text += "; shutter left open"
+    return text
 
 
 class _LaserOperationWorker(QObject):
@@ -181,12 +200,16 @@ class _RunPulsePress:
     _RUN_PULSE_ARM_CAP_S.
     """
 
-    def __init__(self, pulse_train=None, manual_context=None, refusal: str = ""):
+    def __init__(self, pulse_train=None, manual_context=None, refusal: str = "",
+                 confirm: bool = False):
         self.pulse_train = pulse_train
         self.manual_context = manual_context
         #: Why no pulse could be made of the pick; shown at the click, as
         #: before Run Pulse armed on its press.
         self.refusal = refusal
+        #: A long train not confirmed yet: the press arms nothing, and the click
+        #: asks before it fires (B12-02).
+        self.confirm = confirm
         self._lock = threading.Lock()
         #: The ArmedManualPulse, once armed.
         self._handle = None
@@ -202,7 +225,7 @@ class _RunPulsePress:
     def is_live(self) -> bool:
         """Arming or armed, and neither clicked nor let go of."""
         with self._lock:
-            return not (self.refusal or self._ended or self._let_go
+            return not (self.refusal or self.confirm or self._ended or self._let_go
                         or self._clicked_at is not None)
 
     def click(self):
@@ -223,6 +246,12 @@ class _RunPulsePress:
             if self._handle is None:
                 return "armed later", None
             return "fire", self._handle
+
+    @property
+    def handle(self):
+        """The ArmedManualPulse once armed, else None."""
+        with self._lock:
+            return self._handle
 
     @property
     def clicked_at(self) -> Optional[float]:
@@ -310,7 +339,7 @@ class _RunPulsePress:
                     "Laser %s: Run Pulse was clicked before its arm was ready; "
                     "fired once armed, its start asked for %.1f ms after the click",
                     laser_number, fallback_ms)
-            return f"Pulse complete: laser {laser_number}"
+            return pulse_complete_text(laser_number, self.pulse_train)
         return self._ended_unfired(
             laser_number,
             f"was held over {_RUN_PULSE_ARM_CAP_S:g} s" if timed_out
@@ -377,6 +406,11 @@ class _LaserChannelTab(QWidget):
         self._refresh_controls = refresh_controls
         #: Run Pulse's press in internal mode, until its click or release.
         self._press: Optional[_RunPulsePress] = None
+        #: The press whose pulse is the panel's running operation, until it ends: what
+        #: Stop laser cancels (cancel_running_pulse).
+        self._operation_press: Optional[_RunPulsePress] = None
+        #: The last long train the operator confirmed, fired again unasked (B12-02).
+        self._confirmed_long_train = None
         self._controls_can_edit = True
         self._trace_streaming = False
         #: What the latest pulse, ramp or Clear did, shown after the stream state.
@@ -1214,6 +1248,10 @@ class _LaserChannelTab(QWidget):
         except Exception as exc:
             self._press = _RunPulsePress(refusal=str(exc) or exc.__class__.__name__)
             return
+        if self._long_train_unconfirmed(self._selected_profile()):
+            # Nothing is armed: a dialog mid-press would end the press. The click asks.
+            self._press = _RunPulsePress(confirm=True)
+            return
         press = _RunPulsePress(pulse_train, manual_context)
         self._press = press
         laser = self._app_model.laser
@@ -1227,6 +1265,8 @@ class _LaserChannelTab(QWidget):
             lambda: press.run(laser, laser_number))
         if started is False:
             press.not_armed()
+        else:
+            self._operation_press = press
 
     def _on_run_pulse_released(self) -> None:
         # Qt emits released before clicked. A press that ends with no click
@@ -1246,6 +1286,11 @@ class _LaserChannelTab(QWidget):
             return
         if press.refusal:
             self._set_parent_status(press.refusal, True)
+            return
+        if press.confirm:
+            # Released: the question is safe to ask now, and Run Pulse then arms
+            # and starts at once, as in external mode.
+            self._run_pulse()
             return
         action, value = press.click()
         if action == "fire":
@@ -1289,6 +1334,26 @@ class _LaserChannelTab(QWidget):
         if self._refresh_controls is not None:
             self._refresh_controls()
 
+    def cancel_running_pulse(self) -> bool:
+        """Cancel this tab's running Run Pulse, if it is the panel's operation; whether it was.
+
+        Its operation's own cancel, the one a disarm or a close makes: its shutter closed,
+        then its output aborted; its thread then resets the output to its minimum. Made off
+        the Qt thread, as finish() makes a disarm's: the cancel waits on the driver.
+        """
+        press = self._operation_press
+        handle = None if press is None else press.handle
+        if handle is None:
+            return False
+        logger.warning("Laser %s: Stop laser cancels its Run Pulse", self._channel.channel_id.value)
+        threading.Thread(
+            target=handle.operation.cancel, name="laser_pulse_cancel", daemon=True).start()
+        return True
+
+    def forget_operation(self) -> None:
+        """The panel's operation ended: Stop laser has no pulse of this tab's to cancel."""
+        self._operation_press = None
+
     def _on_mode_tab_changed(self, _index: int) -> None:
         # The Pulse page, and Run Pulse with it, hidden mid-press: the
         # button can stay down, with no release to come.
@@ -1305,11 +1370,13 @@ class _LaserChannelTab(QWidget):
         except Exception as exc:
             self._set_parent_status(str(exc) or exc.__class__.__name__, True)
             return
+        if not self._long_train_confirmed(self._selected_profile()):
+            return
 
         def operation():
             self._app_model.laser.run_pulse_train(
                 pulse_train, manual_context=manual_context)
-            return f"Pulse complete: laser {self._channel.channel_id.value}"
+            return pulse_complete_text(self._channel.channel_id.value, pulse_train)
 
         self._start_operation(f"Running laser {self._channel.channel_id.value} pulse train", operation)
 
@@ -1453,10 +1520,34 @@ class _LaserChannelTab(QWidget):
             return None if self._draft_provider is None else self._draft_provider()
         return self._app_model.laser_profile(profile_id) if profile_id else None
 
+    def _long_train_unconfirmed(self, profile) -> bool:
+        """A train past LONG_TRAIN_CONFIRM_SECONDS that the operator has not confirmed."""
+        return bool(long_train_warning(profile)) and profile != self._confirmed_long_train
+
+    def _ask_long_train(self, warning: str) -> bool:
+        answer = QMessageBox.question(
+            self, "Long pulse train", f"{warning}\n\nFire it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _long_train_confirmed(self, profile) -> bool:
+        """Whether `profile` may fire: short, already confirmed, or confirmed now (B12-02)."""
+        if not self._long_train_unconfirmed(profile):
+            return True
+        if not self._ask_long_train(long_train_warning(profile)):
+            self._set_parent_status(
+                f"Laser {self._channel.channel_id.value}: long pulse train not fired", True)
+            return False
+        self._confirmed_long_train = profile
+        return True
+
     def _run_stim_test(self) -> None:
         profile = self._selected_profile()
         if profile is None:
             self._set_parent_status(self._profile_refusal(), True)
+            return
+        if not self._long_train_confirmed(profile):
             return
         channel_id = int(self._channel.channel_id.value)
         route = self._stim_route.currentData()
@@ -1585,10 +1676,11 @@ class _LaserChannelTab(QWidget):
             )
         if pulse_train.pulse_count > 1:
             period_ms = 1000.0 / pulse_train.frequency_hz
-            if pulse_train.duration_ms > period_ms:
+            # As wide as its period, the train is one continuous level (B12-02).
+            if pulse_train.duration_ms >= period_ms:
                 raise ValueError(
-                    f"laser pulse duration {pulse_train.duration_ms:g} ms exceeds pulse period "
-                    f"{period_ms:g} ms at {pulse_train.frequency_hz:g} Hz"
+                    f"laser pulse duration {pulse_train.duration_ms:g} ms must be shorter than "
+                    f"the {period_ms:g} ms pulse period at {pulse_train.frequency_hz:g} Hz"
                 )
 
 
@@ -1682,7 +1774,16 @@ class LaserControlContent(ContentWidget):
         self._progress.setVisible(False)
         self._status_label = ElidedLabel("Laser controller not configured")
         self._status_label.setObjectName("LaserStatus")
+        # Shown while a laser operation runs (audit B7-06).
+        self._stop_laser_button = QPushButton("Stop laser")
+        self._stop_laser_button.setObjectName("stopLaserButton")
+        self._stop_laser_button.setToolTip(_STOP_LASER_TOOLTIP)
+        self._stop_laser_button.setStyleSheet(
+            "QPushButton { color: white; background-color: #b42318; font-weight: bold; }")
+        self._stop_laser_button.setVisible(False)
+        self._stop_laser_button.clicked.connect(self._stop_laser)
         footer_layout.addWidget(self._progress)
+        footer_layout.addWidget(self._stop_laser_button)
         footer_layout.addWidget(self._status_label, stretch=1)
         self._card_widget.footer.setContent(footer)
 
@@ -2119,8 +2220,40 @@ class LaserControlContent(ContentWidget):
     def _operation_thread_finished(self) -> None:
         self._operation_thread = None
         self._operation_worker = None
+        for tab in self._channel_tabs:
+            tab.forget_operation()
         self._progress.setVisible(False)
         self._set_running(False)
+
+    def _stop_laser(self) -> None:
+        """Stop laser: cancel the running laser operation and put the light out (B7-06).
+
+        A Run Pulse fired from its press is cancelled by its own operation's cancel, and the
+        laser stays connected. Anything else, an external-mode Run Pulse, a stim test or a
+        calibration ramp, is stopped as STOP stops the laser: its controller closed (shutters
+        closed, output to its minimum), and Refresh Hardware reopens it.
+        """
+        for tab in self._channel_tabs:
+            if tab.cancel_running_pulse():
+                self._set_status(
+                    "Stop laser: cancelling the pulse (shutter closed, output to its minimum)",
+                    is_error=False)
+                return
+        stop_laser = getattr(self._app_model, "stop_laser_for_operator_stop", None)
+        if stop_laser is None:
+            return
+        logger.warning("Stop laser pressed: closing the laser controller")
+
+        def run():
+            try:
+                stop_laser()
+            except Exception:
+                logger.exception("Stop laser failed; make the laser safe by hand")
+
+        threading.Thread(target=run, name="laser_stop", daemon=True).start()
+        self._set_status(
+            "Stop laser: closing the laser controller (shutters closed, output to 0 V); "
+            "Refresh Hardware reopens it", is_error=False)
 
     def _set_status(self, message: str, *, is_error: bool) -> None:
         if is_error:
@@ -2143,6 +2276,7 @@ class LaserControlContent(ContentWidget):
         self._status_label.setStyleSheet(_ERROR_STATUS_STYLE if is_error else "")
 
     def _set_running(self, is_running: bool) -> None:
+        self._stop_laser_button.setVisible(is_running)
         self._update_enabled_state(is_running=is_running)
 
     def _ramp_refusal(self, *, is_running: bool) -> str:

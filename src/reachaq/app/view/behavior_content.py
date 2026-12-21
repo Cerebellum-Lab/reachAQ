@@ -220,9 +220,12 @@ class BehaviorContent(ContentWidget):
         self._inference_status.setText(
             f"Inference: {inference_status_display(inference_model.status)}"
         )
+        # Signals blocked: showing the stored value is not an operator change.
+        self._intersession_toggle.blockSignals(True)
         self._intersession_toggle.setChecked(
             behavior_model.algorithm.active_config.session_control.intertrial_analysis_enabled
         )
+        self._intersession_toggle.blockSignals(False)
 
         self._inference_model_property_changed("model_location", inference_model.model_location, None)
         #
@@ -276,6 +279,8 @@ class BehaviorContent(ContentWidget):
             if not blockers
             else "Record unavailable:\n" + "\n".join(blockers)
         )
+        # The model changes it only while READY; elsewhere a click would be refused.
+        self._intersession_toggle.setEnabled(status == SessionRecordingStatus.READY)
         self._stop_button.setEnabled(status == SessionRecordingStatus.RECORDING)
         self._abort_button.setEnabled(status in {
             SessionRecordingStatus.ARMING,
@@ -336,7 +341,17 @@ class BehaviorContent(ContentWidget):
         )
 
     def _intersession_toggle_state_changed(self, x: int):
-        self._app_model.set_intertrial_analysis_enabled(x != 0)
+        try:
+            self._app_model.set_intertrial_analysis_enabled(x != 0)
+        except RuntimeError as err:
+            # Refused (not READY): the switch goes back to what the model holds.
+            control = self._behavior_model.algorithm.active_config.session_control
+            self._intersession_toggle.blockSignals(True)
+            self._intersession_toggle.setChecked(control.intertrial_analysis_enabled)
+            self._intersession_toggle.blockSignals(False)
+            window = self.window()
+            if hasattr(window, "statusBar"):
+                window.statusBar().showMessage(str(err), 10000)
 
     @invoke_method
     def _algorithm_property_changed(self, name, value, _):

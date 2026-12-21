@@ -94,7 +94,13 @@ class IntersessionMachine(StateMachine):
         )
         detection_config.complete = partial(self._detection_complete, detection_config=detection_config)
         res = self._inference.perform_detection(detection_config)
-        if res is not None:
+        if res is None:
+            # As a segmentation that does not start: end the analysis, or the machine
+            # stays in detection and the system in intersession, where loads are refused.
+            logger.error("perform detection didn't start")
+            with self._algorithm.set_allow_reentrant(True):
+                self.end_analysis(segment_config.project, False)
+        else:
             self._detection_configuration = detection_config
             self.post_event_content(ApiEventKind.intertrialDetectionBegin,
                                     data=dict(trial_id=segment_config.project.session))

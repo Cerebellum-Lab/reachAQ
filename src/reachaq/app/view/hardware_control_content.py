@@ -2,7 +2,7 @@ import math
 from typing import Optional, Callable
 from functools import partial
 
-from PySide6.QtCore import Signal, Qt
+from PySide6.QtCore import Signal, Qt, QTimer
 from PySide6.QtWidgets import (QLabel, QSpinBox, QWidget, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
                                QDoubleSpinBox)
 
@@ -15,8 +15,8 @@ from reachaq.pyside.StackedContent import StackedLayout
 from reachaq.pyside.content_widget import ContentWidget, invoke_method
 from reachaq.app.model.app_model import AppModel
 
-from reachaq.app.model.hardware_model import HardwareModel, OPERATOR_STOP_REASON
-from reachaq.app.model.operator_actions import stage_home
+from reachaq.app.model.hardware_model import HardwareModel
+from reachaq.app.model.operator_actions import manual_command_state_refusal, operator_stop, stage_home
 
 
 logger = get_verbose_logger(__name__)
@@ -24,6 +24,11 @@ logger = get_verbose_logger(__name__)
 
 _UI_POSITION_MIN = 0.0
 _UI_POSITION_MAX = 35.0
+
+#: How long a click keeps every manual command disabled when no command shows up for it,
+#: as when the pellet machine refuses it: a second click, a double-click's, sent nothing
+#: (audit B7-05). A command that shows up ends the hold at once.
+COMMAND_CLICK_HOLD_MS = 1000
 
 
 def _format_motor_feedback_value(value: float) -> str:
@@ -87,10 +92,27 @@ class HardwareControlContent(ContentWidget):
 
         self._commands_widgets = []
         add_cmd_widget = self._commands_widgets.append
+        #: The command widgets that move the stage or a servo. After a STOP, or with an
+        #: axis needing a home, only these disable: Home clears either state (B7-07).
+        self._motion_widgets = []
+
+        def add_motion_widget(widget):
+            add_cmd_widget(widget)
+            self._motion_widgets.append(widget)
+        #: Set by a command's click until its command shows up (pending), or
+        #: COMMAND_CLICK_HOLD_MS pass: the commands stay disabled meanwhile (B7-05).
+        self._click_held = False
+        self._click_hold_timer = QTimer(self)
+        self._click_hold_timer.setSingleShot(True)
+        self._click_hold_timer.setInterval(COMMAND_CLICK_HOLD_MS)
+        self._click_hold_timer.timeout.connect(self._end_click_hold)
 
         def log_hardware_cmd(cmd: Callable):
             orig_func = getattr(cmd, "_orig_func_qualname", cmd)
             logger.verbose("User-control: Executing %s", orig_func)
+            # Disabled before the command is asked for: its token is made later, on the
+            # behaviour thread, and a double-click's second click came in between.
+            self._begin_click_hold()
             return cmd()
 
         # Header
@@ -123,6 +145,7 @@ class HardwareControlContent(ContentWidget):
         def set_xyz(coord: str):
             value = getattr(self, f"_{coord}_pos").value()
             meth = getattr(self._hardware_model, f"set_{coord}")
+            self._begin_click_hold()
             meth(value, sender="UI-Set-Button")
 
         sub_layout = QGridLayout()
@@ -150,7 +173,7 @@ class HardwareControlContent(ContentWidget):
                 f"[ {_UI_POSITION_MIN:>5.1f} : {_UI_POSITION_MAX:<5.1f}]"
             )
             set_button = QPushButton("Set")
-            add_cmd_widget(set_button)
+            add_motion_widget(set_button)
             set_button.clicked.connect(partial(set_xyz, coord))
             sub_layout.addWidget(QLabel(f"{coord.upper()} :"), row, col)
             sub_layout.addWidget(pos, row, col + 1)
@@ -186,11 +209,13 @@ class HardwareControlContent(ContentWidget):
         button_layout.setSpacing(4)
         #
         # STOP is not a command widget: it stays enabled while a command runs, and goes
-        # to the hardware model directly, never through the pellet machine.
+        # to the hardware model directly, never through the pellet machine. The STOP
+        # window does the same (operator_stop), wherever this panel is.
         self._stop_button = QPushButton("STOP")
         self._stop_button.setObjectName("pelletStopButton")
         self._stop_button.setToolTip(
-            "Stop every pellet axis now (ESTOP). Home before continuing.\n"
+            "Stop every pellet axis now (ESTOP), and put the laser out (shutters closed, "
+            "output to 0 V). Home before continuing; Refresh Hardware reopens the laser.\n"
             "With the board disconnected nothing can be sent, but the app then does not home the "
             "stage until Refresh Hardware.")
         self._stop_button.setStyleSheet("QPushButton { color: white; background-color: #b42318; font-weight: bold; }")
@@ -207,31 +232,31 @@ class HardwareControlContent(ContentWidget):
         button_layout.addWidget(button)
         #
         button = QPushButton("Load")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(
             lambda: log_hardware_cmd(partial(pellet_machine.load_pellet, force=True, reason="manual_button")))
         button_layout.addWidget(button)
         #
         button = QPushButton("Send")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(
             lambda: log_hardware_cmd(partial(app_model.request_pellet_send, force=True))
         )
         button_layout.addWidget(button)
         #
         button = QPushButton("Retract")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(lambda: log_hardware_cmd(partial(pellet_machine.move_retract, force=True)))
         button_layout.addWidget(button)
         #
         button = QPushButton("Release")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(
             lambda: log_hardware_cmd(partial(pellet_machine.release_pellet, force=True)))
         button_layout.addWidget(button)
         #
         button = QPushButton("Cover")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(
             lambda: log_hardware_cmd(partial(pellet_machine.cover_pellet, force=True)))
         button_layout.addWidget(button)
@@ -316,10 +341,11 @@ class HardwareControlContent(ContentWidget):
         self.update()
 
     def _update_motor_feedback(self):
+        # The reported position as it is: clamping it to the 0-35 mm editor range
+        # showed a position past travel as 35 (audit B7-08).
         position = self._hardware_model.last_position
         if position is None:
             position = Offset3DTuple(math.nan, math.nan, math.nan)
-        position = _motor_to_ui_position(position)
         set_position = _motor_to_ui_position(
             self._hardware_model.motor_send_coordinates
         )
@@ -329,6 +355,12 @@ class HardwareControlContent(ContentWidget):
             color = "#6b7280"
         elif self._hardware_model.pellet_status_timeout_engaged:
             status = "STALE"
+            color = "#9a6700"
+        elif self._hardware_model.pellet_estop is not None:
+            status = "STOPPED"
+            color = "#b42318"
+        elif self._hardware_model.pellet_axes_needing_home:
+            status = "NEEDS HOME"
             color = "#9a6700"
         elif all(math.isfinite(value) for value in position):
             status = "LIVE"
@@ -358,8 +390,18 @@ class HardwareControlContent(ContentWidget):
             widget.setEnabled(enabled)
 
     def _on_stop_clicked(self) -> None:
-        logger.notice("User-control: STOP pressed")
-        self._hardware_model.estop(OPERATOR_STOP_REASON)
+        operator_stop(self._app_model)
+
+    def _begin_click_hold(self) -> None:
+        self._click_held = True
+        self._click_hold_timer.start()
+        self._refresh_enabled_state()
+
+    def _end_click_hold(self) -> None:
+        self._click_hold_timer.stop()
+        if self._click_held:
+            self._click_held = False
+            self._refresh_enabled_state()
 
     def _refresh_enabled_state(self) -> None:
         connected = bool(self._hardware_model.pellet_version)
@@ -368,10 +410,15 @@ class HardwareControlContent(ContentWidget):
         # version and compatibility are known before the connect has written the motion
         # configuration and homed, and nothing may interleave with that. The ESTOP,
         # travel and needs-home gates are the hardware model's and apply whatever the mode.
+        # Nor while 3D calibration or DCS moves the stage, or a session arms, stops or
+        # aborts: the model refuses them there too (manual_command_state_refusal, B7-04).
+        state_refusal = manual_command_state_refusal(self._app_model)
         commands_enabled = (
             connected
             and self._hardware_model.pellet_ready
             and self._hardware_model.pellet_commands_allowed
+            and state_refusal is None
+            and not self._click_held
         )
         # STOP stays enabled whenever the pellet board is in use: with a command running, with a
         # firmware the commands refuse, and with no connection, also while the app reconnects,
@@ -383,11 +430,26 @@ class HardwareControlContent(ContentWidget):
         self.set_commands_enabled(
             commands_enabled and not self._hardware_model.pending_tokens
         )
+        for widget in self._commands_widgets:
+            widget.setToolTip(state_refusal or "")
+        # The model refuses motion after a STOP and while an axis needs a home; say so on
+        # the buttons rather than let a click be refused. Home and STOP stay as set above.
+        if self._hardware_model.pellet_estop is not None:
+            motion_refusal = "The stage was stopped: Home before moving it again."
+        elif self._hardware_model.pellet_axes_needing_home:
+            axes = ", ".join(self._hardware_model.pellet_axes_needing_home)
+            motion_refusal = f"Axis {axes} needs a home: Home before moving the stage."
+        else:
+            motion_refusal = None
+        if motion_refusal is not None:
+            for widget in self._motion_widgets:
+                widget.setEnabled(False)
+                widget.setToolTip(motion_refusal)
 
     @invoke_method
     def _on_app_model_property_changed(self, name, value, _):
         app_model = self._app_model
-        if name == app_model.Props.STATUS:
+        if name in (app_model.Props.STATUS, app_model.Props.SESSION_RECORDING_STATUS):
             self._refresh_enabled_state()
 
     @invoke_method
@@ -419,11 +481,22 @@ class HardwareControlContent(ContentWidget):
         }:
             self._update_motor_feedback()
 
+        elif property_name in {
+            HardwareModel.PELLET_ESTOP_PROPERTY,
+            HardwareModel.PELLET_NEEDS_HOME_PROPERTY,
+        }:
+            self._update_motor_feedback()
+            self._refresh_enabled_state()
+
         elif property_name == HardwareModel.PENDING_COMMAND_PROPERTY:
             if value is not None:
                 self.command_changed.emit(value)
             else:
                 self.command_changed.emit("None")
+            # The command a click asked for showed up: pending_tokens holds the commands
+            # from here.
+            self._click_hold_timer.stop()
+            self._click_held = False
             self._refresh_enabled_state()
 
     @invoke_method

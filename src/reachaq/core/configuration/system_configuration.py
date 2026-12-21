@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Union, ClassVar, TextIO, Type, Any
+from typing import List, Dict, Optional, Tuple, Union, ClassVar, TextIO, Type, Any, Callable
+from uuid import uuid4
 from typing_extensions import Self
 import yaml
 
@@ -22,8 +24,10 @@ from .nidaq_port_configuration import NidaqPortConfiguration
 from .nidaq_stream_configuration import NidaqSignalChannelConfiguration, NidaqSignalStreamConfiguration, \
     nidaq_stream_configuration_representer
 from .persistence_configuration import PersistenceConfiguration
+from ..atomic_file import write_atomically as _write_atomically
 
 logger = get_verbose_logger(__name__)
+
 
 #
 
@@ -79,11 +83,27 @@ class SystemConfiguration:
         return loaded
 
     @classmethod
+    def backup_path(cls, path: Union[Path, str]) -> Path:
+        """Where load_yaml_file(save_backup=True) keeps a copy of the last file that loaded."""
+        path = Path(path)
+        return path.with_name(f"{path.name}.bak")
+
+    @classmethod
     def load_yaml_file(cls: Type[Self], path: Union[Path, str], *, save_backup: bool = False) -> Self:
+        """Load `path`. With save_backup, a copy of the file is kept at backup_path(path)
+        once it has loaded; a file that fails to load leaves the last copy alone."""
         path: Path = Path(path)
         logger.debug("loading configuration from %r", path)
         with path.open() as fh:
-            return cls.load_yaml(fh, file_path=path if save_backup else None)
+            loaded = cls.load_yaml(fh, file_path=path if save_backup else None)
+        if save_backup:
+            backup = cls.backup_path(path)
+            try:
+                _write_atomically(backup, path.read_bytes())
+            except OSError as err:
+                # The configuration has loaded; a missing backup is not a reason to refuse it.
+                logger.warning("could not keep a backup of %s at %s: %s", path, backup, err)
+        return loaded
 
     @classmethod
     def make_default_yaml_config_path(cls, dir_path: Path) -> Path:
@@ -117,15 +137,14 @@ class SystemConfiguration:
             logger.notice("Writing to %r as json", p.as_posix())
             content = json.dumps(asdict(self))
             # dump before writing to file, to prevent empty file on dump issue
-            with p.open("w") as file:
-                file.write(content)
+            _write_atomically(p, content)
         if as_yaml:
             p = path.with_suffix(".yaml")
             logger.notice("Writing to %r as yaml", p.as_posix())
             content = self.dump_yaml()
-            # dump before writing to file, to prevent empty file on dump issue
-            with p.open("w") as file:
-                file.write(content)
+            # dump before writing to file, to prevent empty file on dump issue; written
+            # beside it and checked to load before it replaces the file (audit B6-03)
+            _write_atomically(p, content, validate=self.load_yaml_file)
 
     def get_camera(self, camera_id: CameraId) -> Optional[CameraConfiguration]:
         if len(self._camera_map) == 0 or camera_id not in self._camera_map:

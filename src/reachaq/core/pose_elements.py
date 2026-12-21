@@ -126,6 +126,9 @@ class ScenePartsPresenceContext:
         presence_p = self.present_last_perf_c.get(part, None)
         if presence_p is None:
             return -math.inf
+        absence_p = self.missing_last_perf_c.get(part, None)
+        if absence_p is not None and absence_p >= presence_p:
+            return -math.inf  # missing since its last onset (B5-25)
         return perf_now - presence_p
 
     def get_absence_age(self, part: str, *, perf_now: Optional[float] = None) -> float:

@@ -52,6 +52,11 @@ class AnimalRegistry:
             self._initialize()
         except RegistrySchemaError:
             raise
+        except sqlite3.OperationalError:
+            # Locked, busy or unable to open: the file is not corrupt (that is
+            # a plain DatabaseError), so it must not be moved aside, and a
+            # writer holding it would otherwise commit into the backup.
+            raise
         except sqlite3.DatabaseError:
             if not self.path.exists():
                 raise
@@ -193,6 +198,7 @@ class AnimalRegistry:
                 if latest is not None
                 and latest["provider"] == batch.provider
                 and latest["source_file_sha256"] == batch.source_file_sha256
+                and self._current_records_match(db, batch)
                 else None
             )
             if existing is not None:
@@ -309,6 +315,26 @@ class AnimalRegistry:
         return RegistryImportResult(
             batch.import_id, batch.source_file_sha256, len(batch.records)
         )
+
+    def _current_records_match(
+        self, db: sqlite3.Connection, batch: NormalizedAnimalBatch
+    ) -> bool:
+        # The same source file read through a different column mapping (setup
+        # run again) gives different records, so the file hash alone cannot
+        # say the cache is unchanged. Compare the stored records themselves.
+        stored = {
+            (row["subject_id_kind"], row["subject_id"]): row["record_json"]
+            for row in db.execute(
+                "SELECT subject_id_kind, subject_id, record_json FROM external_animals "
+                "WHERE provider=? AND current=1",
+                (batch.provider,),
+            )
+        }
+        incoming = {
+            record.identity.key[1:]: json.dumps(self._record_to_dict(record), sort_keys=True)
+            for record in batch.records
+        }
+        return stored == incoming
 
     def resolve_rfid(self, rfid: str) -> Optional[ExternalAnimalRecord]:
         normalized = normalize_rfid(rfid)

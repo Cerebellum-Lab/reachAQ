@@ -52,9 +52,12 @@ class CoordinateModel:
         difference = location - configuration.diamond_coord
         raw_difference = raw_location - configuration.raw_diamond_coord
         now = time.perf_counter() if perf_now is None else float(perf_now)
-        if (
-            difference.distance > maximum_distance
-            or raw_difference.distance > maximum_distance
+        distances = (difference.distance, raw_difference.distance)
+        # A NaN distance compares False against the limit: it is not a valid
+        # diamond (B5-26).
+        if not all(
+            math.isfinite(distance) and distance <= maximum_distance
+            for distance in distances
         ):
             if not self.warned_bad:
                 logger.warning(
@@ -70,9 +73,12 @@ class CoordinateModel:
             self.warned_bad = False
             self.triggered_bad = False
 
+        # With no valid diamond since inference started, the invalid time
+        # counts from that start, not from -inf (B5-26).
+        valid_since = max(self.previous_valid_perf, inference_started_perf)
         if (
             now - inference_started_perf > inference_warmup_duration
-            and now - self.previous_valid_perf > minimum_invalid_duration
+            and now - valid_since > minimum_invalid_duration
             and not self.triggered_bad
         ):
             self.triggered_bad = True

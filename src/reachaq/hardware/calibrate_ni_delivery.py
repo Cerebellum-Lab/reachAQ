@@ -345,6 +345,21 @@ def convert_offset(ai: str, scan: Sequence[str], terminal: str, rate: float) -> 
             "scanPosition": position, "offsetSeconds": delay_seconds + position / conv}
 
 
+def _terminal_key(name) -> str:
+    """A DAQmx channel name as DAQmx compares it: case-insensitive, leading slash optional."""
+    return str(name).strip().lstrip("/").casefold()
+
+
+def configured_outputs(live) -> set:
+    """Every output line the live laser configuration drives, as _terminal_key gives them."""
+    laser = getattr(live, "laser", None)
+    names = [getattr(laser, "pmt_shutter_output", None)]
+    for channel in getattr(laser, "channels", ()):
+        names += [channel.analog_output, getattr(channel, "auxiliary_output", None),
+                  getattr(channel, "shutter_output", None)]
+    return {_terminal_key(name) for name in names if name}
+
+
 def jumper_check(ao: str, ai: str, terminal: str) -> dict:
     """Step the output through 0, HIGH/2 and HIGH and read the input: does it follow?"""
     import nidaqmx
@@ -360,12 +375,16 @@ def jumper_check(ao: str, ai: str, terminal: str) -> dict:
             min_val=-2 * HIGH, max_val=2 * HIGH)
         writer = AnalogSingleChannelWriter(out.out_stream, auto_start=False)
         out.start()
-        inp.start()
-        for level in levels:
-            writer.write_one_sample(level)
-            time.sleep(0.05)
-            readings.append(float(numpy.mean([inp.read() for _ in range(50)])))
-        writer.write_one_sample(0.0)
+        try:
+            inp.start()
+            for level in levels:
+                writer.write_one_sample(level)
+                time.sleep(0.05)
+                readings.append(float(numpy.mean([inp.read() for _ in range(50)])))
+        finally:
+            # The 6713 holds its last level after the task is cleared: back to
+            # 0 V even when a read fails part way, as _edge_writer does.
+            writer.write_one_sample(0.0)
     # Within a twentieth of the step: a floating input sits at a rail or wanders.
     follows = all(abs(r - level) < HIGH / 20 for r, level in zip(readings, levels))
     return {"levels": list(levels), "readings": readings, "follows": follows}
@@ -667,7 +686,7 @@ def main(argv=None) -> int:
     used = {c.physical_channel for c in stream.channels}
     if args.ai in used:
         raise SystemExit(f"{args.ai} is already a channel of the live NI stream")
-    if any(str(c.analog_output) == args.ao for c in getattr(live.laser, "channels", ())):
+    if _terminal_key(args.ao) in configured_outputs(live):
         raise SystemExit(f"{args.ao} is a laser output in the live configuration")
     primary = primary_camera(live)
     if primary is None:

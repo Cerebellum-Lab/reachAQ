@@ -1,4 +1,5 @@
 import os
+import zlib
 from typing import Dict, Optional, Tuple
 
 from PySide6.QtCore import Qt, QPoint
@@ -66,7 +67,9 @@ def overlay_colour_for(name: str):
     colour = _PART_COLOURS.get(name)
     if colour is not None:
         return colour
-    return _FALLBACK_COLOURS[hash(str(name)) % len(_FALLBACK_COLOURS)]
+    # crc32, not hash(): str hashes change with PYTHONHASHSEED on every start,
+    # and the colour is meant to stay the same across restarts.
+    return _FALLBACK_COLOURS[zlib.crc32(str(name).encode("utf-8")) % len(_FALLBACK_COLOURS)]
 
 
 def is_subsumed_by_composite(name: str) -> bool:
@@ -233,6 +236,11 @@ class QGLImageView(QWidget):
         # below rather than left showing a stale position.
         for name, values in points.items():
             if values is None or not self._is_part_shown(name):
+                # A part reported as None this frame is absent: its dot from
+                # an earlier frame must not stay drawn.
+                stale = self._points.get(name)
+                if stale is not None:
+                    stale.setVisible(False)
                 continue
             # values are in coordinates (self._data_width, self._data_height)
             x = values.x * width_f

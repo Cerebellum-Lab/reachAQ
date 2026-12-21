@@ -75,7 +75,14 @@ class ApiClient:
         return self.wait_response(nonce, timeout=timeout)
 
     def wait_response(self, nonce: Optional[str], timeout: Optional[float] = None) -> Dict[str, Any]:
-        return self._queue_for(nonce).get(timeout=self._timeout if timeout is None else timeout)
+        responses = self._queue_for(nonce)
+        message = responses.get(timeout=self._timeout if timeout is None else timeout)
+        if message.get("result") != "pending_with_notification":
+            # The final response for this nonce: forget its queue unless more arrived.
+            with self._lock:
+                if self._responses.get(nonce) is responses and responses.empty():
+                    del self._responses[nonce]
+        return message
 
     def _queue_for(self, nonce: Optional[str]) -> "queue.Queue[Dict[str, Any]]":
         with self._lock:
@@ -85,7 +92,9 @@ class ApiClient:
         for line in self._file:
             try:
                 message = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(message, dict):
                 continue
             if message.get("type") == "event":
                 self.events.put(message)

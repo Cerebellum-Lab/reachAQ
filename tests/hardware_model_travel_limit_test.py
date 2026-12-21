@@ -340,3 +340,16 @@ def test_with_no_motor_configuration_loaded_moves_and_sequences_fail_closed(capl
     assert [call.args[1] for call in hardware._send_with_token.call_args_list] == [SystemCommandKind.SET_X]
     assert "MOVE_X refused: the motor configuration (travel) is not loaded" in caplog.text
     assert "load_pellet refused: the motor configuration (travel) is not loaded" in caplog.text
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("absolute", [True, False])
+@pytest.mark.parametrize("pellet", [{}, TRAVEL])
+def test_a_set_to_a_non_finite_target_is_refused_and_sends_nothing(caplog, value, absolute, pellet):
+    # B2-06: without travel limits a NaN target passed every check and went to the board.
+    hardware = _hardware(pellet)
+    with caplog.at_level(logging.ERROR):
+        assert hardware.set_x(value, absolute=absolute) is None
+    hardware._send_with_token.assert_not_called()
+    assert hardware._last_requested_set_coordinates == Offset3DTuple(10, 10, 10)
+    assert "Axis-X: SET refused: the target is not a finite number" in caplog.text

@@ -179,6 +179,23 @@ def test_database_integers_are_exact_but_spreadsheet_numbers_are_refused():
         mapper.preview_table(table(rows))
 
 
+def test_a_numeric_external_id_cell_is_kept_as_text_without_a_trailing_point_zero():
+    # B8-10, Ben's call: numeric ID cells keep importing; a whole number is stored as
+    # its digits ("7", not "7.0"), so a re-import matches the same identity. The
+    # new-animal name read from such a cell is the same text.
+    rows = (
+        (7.0, TAG_A, "alive", "F", None, None, None),
+        (12, "360002353933100", "alive", "F", None, None, None),
+        (7.5, "360002353933101", "alive", "F", None, None, None),
+    )
+    records = AnimalTableMapper(LAB_MAPPING, provider="spreadsheet").preview_table(
+        table(rows)
+    ).batch.records
+
+    assert [record.identity.subject_id for record in records] == ["7", "12", "7.5"]
+    assert [record.new_animal_name_candidate for record in records] == ["7", "12", "7.5"]
+
+
 def test_the_softmouse_mapping_keeps_its_historical_shape():
     mapping = softmouse_mapping("Cage Tag")
 
@@ -283,14 +300,33 @@ def test_the_database_query_cannot_write(tmp_path):
     path = colony_database(tmp_path / "colony.sqlite")
     with pytest.raises(ValueError, match="single SELECT"):
         DatabaseSource({"url": str(path), "query": "DELETE FROM mice"}, no_keyring(tmp_path))
-    sneaky = DatabaseSource(
-        {"url": f"sqlite:///{path}", "query": "WITH x AS (SELECT 1) INSERT INTO mice SELECT * FROM mice"},
-        no_keyring(tmp_path),
-    )
+    # A SQLite file is opened read-only, whatever the query.
+    sneaky = DatabaseSource({"url": str(path), "query": "SELECT 1"}, no_keyring(tmp_path))
+    sneaky.settings["query"] = "WITH x AS (SELECT 1) INSERT INTO mice SELECT * FROM mice"
     with pytest.raises(sqlite3.OperationalError, match="readonly"):
         sneaky.fetch(tmp_path)
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM mice").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("query, problem", [
+    ("WITH x AS (SELECT 1) INSERT INTO mice SELECT * FROM mice", "INSERT"),
+    ("SELECT 1; DELETE FROM mice", "second statement"),
+    ("WITH gone AS (DELETE FROM mice RETURNING *) SELECT * FROM gone", "DELETE"),
+    ("SELECT * INTO copy_of_mice FROM mice", "INTO"),
+])
+def test_a_server_query_that_writes_is_refused(tmp_path, query, problem):
+    # A server database runs what it is sent; only the rollback would undo it.
+    with pytest.raises(ValueError, match=problem):
+        DatabaseSource({"url": "postgresql+psycopg://db.example/colony", "query": query},
+                       no_keyring(tmp_path))
+
+
+def test_writing_words_inside_quotes_and_a_trailing_semicolon_are_allowed(tmp_path):
+    query = "SELECT mouse_id, \"update\" FROM mice WHERE status <> 'delete; drop' ;"
+    source = DatabaseSource({"url": "postgresql+psycopg://db.example/colony", "query": query},
+                            no_keyring(tmp_path))
+    assert source.settings["query"] == query
 
 
 def test_a_server_url_without_sqlalchemy_says_what_to_install(tmp_path, monkeypatch):

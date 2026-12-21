@@ -11,6 +11,33 @@ from .mapping import SourceTable, table_sha256
 
 
 _READ_ONLY_QUERY = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
+# Quoted text and identifiers, removed before looking for statements that write.
+_QUOTED = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|\[[^\]]*\]")
+_WRITING_WORD = re.compile(
+    r"\b(insert|update|delete|merge|upsert|drop|alter|create|truncate|grant|revoke|"
+    r"exec|execute|call|into)\b",
+    re.IGNORECASE,
+)
+
+
+def _query_problem(query: str) -> str:
+    """Why the query is not one read-only SELECT, or "" when it is.
+
+    A server database runs whatever it is sent, and only the trailing rollback
+    would undo a write, so a second statement or a writing clause (a
+    data-modifying CTE, SELECT … INTO) is refused here. A read-only database
+    role is still the real guard.
+    """
+    if not _READ_ONLY_QUERY.match(query):
+        return "The database query must be a single SELECT (or WITH … SELECT)"
+    bare = _QUOTED.sub("''", query)
+    if ";" in bare.rstrip().rstrip(";"):
+        return "The database query must be a single SELECT: remove the second statement"
+    word = _WRITING_WORD.search(bare)
+    if word:
+        return (f"The database query must be a single SELECT that writes nothing: "
+                f"it contains {word.group(1).upper()}")
+    return ""
 
 
 class DatabaseSource(AnimalMetadataSource):
@@ -43,14 +70,16 @@ class DatabaseSource(AnimalMetadataSource):
                 "query",
                 "Query",
                 kind="multiline",
-                help="One SELECT returning a row per animal; its column names are mapped next.",
+                help=("One SELECT returning a row per animal; its column names are mapped "
+                      "next. Use a read-only database account."),
             ),
         )
 
     def __init__(self, settings, credentials):
         super().__init__(settings, credentials)
-        if not _READ_ONLY_QUERY.match(self.settings["query"]):
-            raise ValueError("The database query must be a single SELECT (or WITH … SELECT)")
+        problem = _query_problem(self.settings["query"])
+        if problem:
+            raise ValueError(problem)
 
     @property
     def is_sqlite_file(self) -> bool:

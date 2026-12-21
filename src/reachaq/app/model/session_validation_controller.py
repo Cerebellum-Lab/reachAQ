@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import os
 import queue
 import threading
@@ -15,6 +16,8 @@ from reachaq.core.multiproc import get_mp_ctx
 from reachaq.app.model.atomic_session_io import atomic_write_json
 from reachaq.session_validation import ValidationProfile, validate_session
 
+logger = logging.getLogger(__name__)
+
 
 @dataclasses.dataclass(frozen=True)
 class SessionValidationState:
@@ -26,6 +29,8 @@ class SessionValidationState:
     elapsed_seconds: float = 0.0
     counts: dict = dataclasses.field(default_factory=dict)
     error: str = ""
+    #: A session whose automatic quick validation starts when this one ends.
+    queued_session_path: str = ""
 
     @property
     def active(self):
@@ -51,6 +56,9 @@ class SessionValidationController:
         self._state = SessionValidationState()
         self._process = None
         self._monitor = None
+        # (session path, reduced priority) of an automatic quick requested
+        # while another validation ran; only the newest is kept.
+        self._queued_automatic = None
 
     @property
     def state(self):
@@ -69,6 +77,24 @@ class SessionValidationController:
         # Callbacks are delivered with the lock released (the app model's
         # callback takes its own lock first), so collect the states here.
         states = []
+        queued_state = None
+        with self._lock:
+            if self._state.active and automatic:
+                if profile is not ValidationProfile.QUICK:
+                    raise ValueError("Automatic validation must use the quick profile")
+                # Refused before, so that session never got its quick report
+                # (B5-05). It starts when the running validation ends.
+                self._queued_automatic = (session_path, reduced_priority)
+                self._state = dataclasses.replace(
+                    self._state, queued_session_path=session_path.as_posix())
+                queued_state = self._state
+        if queued_state is not None:
+            logger.info(
+                "Automatic quick validation of %s waits for the running %s validation",
+                session_path, queued_state.profile,
+            )
+            self._notify(queued_state)
+            return session_path / "validation" / "quick.json"
         with self._lock:
             if self._state.active:
                 raise RuntimeError("Another session validation is already running")
@@ -154,7 +180,10 @@ class SessionValidationController:
             )
             self._process = None
             state = self._state
-        self._notify(state)
+        try:
+            self._notify(state)
+        finally:
+            self._start_queued()
         return True
 
     def wait(self, timeout=None):
@@ -191,7 +220,34 @@ class SessionValidationController:
             )
             self._process = None
             state = self._state
-        self._notify(state)
+        try:
+            self._notify(state)
+        finally:
+            self._start_queued()
+
+    def drop_queued(self):
+        """Forget a queued automatic quick, so none starts while closing."""
+        with self._lock:
+            self._queued_automatic = None
+
+    def _start_queued(self):
+        with self._lock:
+            if self._state.active:
+                return
+            queued, self._queued_automatic = self._queued_automatic, None
+        if queued is None:
+            return
+        session_path, reduced_priority = queued
+        try:
+            self.start(
+                session_path, "quick",
+                automatic=True, reduced_priority=reduced_priority,
+            )
+        except Exception:
+            logger.exception(
+                "Could not start the queued automatic quick validation of %s",
+                session_path,
+            )
 
     def _notify(self, state):
         if self._callback is not None:

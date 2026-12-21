@@ -10,6 +10,7 @@ from typing import Optional, Dict, Any, List, Type
 from typing_extensions import Self
 
 from .external_metadata import ExternalIdentity, ExternalMetadataSnapshot
+from ..atomic_file import write_atomically
 
 from .. import Offset3DTuple, get_verbose_logger
 
@@ -360,16 +361,10 @@ class AnimalSubject(_AnimalSubject):
                 file_path.suffix + f".v{legacy_version}-backup"
             )
             if not backup_path.exists():
-                with NamedTemporaryFile(
-                    "wb",
-                    delete=False,
-                    dir=file_path.parent,
-                ) as backup:
-                    backup.write(self._legacy_v4_content)
-                os.replace(backup.name, backup_path)
-        with NamedTemporaryFile("w", delete=False, dir=file_path.parent) as fh:
-            json.dump(data, fh, indent=4)
-        os.replace(fh.name, file_path)
+                write_atomically(backup_path, self._legacy_v4_content)
+        # fsync before the replace, and the replaced file's permissions kept
+        # (a temporary file is created 0600).
+        write_atomically(file_path, json.dumps(data, indent=4))
         self._legacy_v4_path = None
         self._legacy_v4_content = None
         self._legacy_version = None

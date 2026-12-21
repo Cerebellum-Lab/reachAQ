@@ -96,6 +96,10 @@ class EventManager:
         self._plugins: List[EventManagerPlugin] = []
         self._post_observers: List[Callable[[EventInfo, float], None]] = []
         self._lock = threading.RLock()
+        #: Held by a post from its closed check to its put, and by close() while it
+        #: marks the manager closing, so a post that passed the check is queued
+        #: before the stop sentinel rather than after it.
+        self._post_lock = threading.Lock()
         self._closing = False
         self._producer_wait_seconds = max(0.001, float(producer_wait_seconds))
         self._shutdown_timeout_seconds = max(0.1, float(shutdown_timeout_seconds))
@@ -240,7 +244,7 @@ class EventManager:
         instance, including the `default` cannot be restarted.
         """
         cls_inst = getattr(EventManager, "_instance", None)
-        with self._lock:
+        with self._post_lock, self._lock:
             if self._closing and self._write_thread is None:
                 return self._last_shutdown_report
             self._closing = True
@@ -332,18 +336,20 @@ class EventManager:
         if info is None:
             # "~paranoid" check but that will prevent the non-desired stop of the work thread.
             raise RuntimeError("post_event(None) refused")
-        with self._lock:
-            wq = self._write_queue
-            if wq is None or self._closing:
-                raise RuntimeError("Event manager is closed")
-        queued = _QueuedEvent(info, time.perf_counter())
-        with self._lock:
-            if self._write_queue is not wq or self._closing:
-                raise RuntimeError("Event manager is closed")
-            self._enqueue_times.append(queued.enqueued_perf_time)
-        try:
-            wq.put(queued, timeout=self._producer_wait_seconds)
-        except Full as error:
+        with self._post_lock:
+            with self._lock:
+                wq = self._write_queue
+                if wq is None or self._closing:
+                    raise RuntimeError("Event manager is closed")
+                queued = _QueuedEvent(info, time.perf_counter())
+                self._enqueue_times.append(queued.enqueued_perf_time)
+            try:
+                wq.put(queued, timeout=self._producer_wait_seconds)
+                full_error = None
+            except Full as error:
+                full_error = error
+        if full_error is not None:
+            error = full_error
             with self._lock:
                 try:
                     self._enqueue_times.remove(queued.enqueued_perf_time)

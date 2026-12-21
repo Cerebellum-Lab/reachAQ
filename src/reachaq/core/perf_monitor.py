@@ -70,6 +70,10 @@ class PerfMonitor:
             if self.enable_log:
                 logger.log(self.log_level, f"{self.name}: {self.cps:.1f} {self.units}")
             self._next_refresh += self.report_window
+            if self._next_refresh <= t_perf_now:
+                # After a gap longer than the window, start a new one now;
+                # otherwise every call reports until the schedule catches up (B5-24).
+                self._next_refresh = t_perf_now + self.report_window
             self._cycle_count = cycles
             return True
 

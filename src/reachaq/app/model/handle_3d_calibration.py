@@ -761,16 +761,28 @@ def _teardown_capture(cameras, hard, cams_before_cfg, failed: Optional[BaseExcep
     restore the cameras' configurations, on every path; returns `failed`, or the cameras'
     failure to stop when nothing failed before. A stage still moving is stopped first,
     before the cameras and the disconnect."""
+    def step(what, action):
+        # Every step runs, and the configurations are always restored: an error
+        # here neither hides the capture's own error nor stops the rest (B5-20).
+        nonlocal failed
+        try:
+            action()
+        except Exception as err:
+            logger.error("%s failed: %s", what, err)
+            if failed is None:
+                failed = err
+
     if hard is not None:
-        _stop_stage(hard, "the calibration capture ended during a move", only_if_moving=True)
+        step("Stopping the stage",
+             lambda: _stop_stage(hard, "the calibration capture ended during a move", only_if_moving=True))
     for camera in reversed(cameras):
         logger.info("%s: notify end cam", camera.name)
-        camera.on_capture_notify_end()
+        step(f"{camera.name}: notify end", camera.on_capture_notify_end)
     for camera in reversed(cameras):
         logger.info("%s: stopping cam", camera.name)
-        camera.on_capture_stop()
+        step(f"{camera.name}: stop", camera.on_capture_stop)
     if hard is not None:
-        hard.disconnect()
+        step("Disconnecting the stage", hard.disconnect)
     try:
         wait_cams_capture_status(cameras, CaptureProcessStatus.TERMINATED, 5)
     except RuntimeError as err:
@@ -781,7 +793,8 @@ def _teardown_capture(cameras, hard, cams_before_cfg, failed: Optional[BaseExcep
             failed = err
     logger.verbose("Resetting cams to previous config")
     for camera, cam_cfg in zip(cameras, cams_before_cfg):
-        camera.load_configuration(cam_cfg)
+        step(f"{camera.name}: restoring its configuration",
+             lambda camera=camera, cam_cfg=cam_cfg: camera.load_configuration(cam_cfg))
     return failed
 
 
@@ -1006,16 +1019,23 @@ def capture_reference_images(
         raise failed
     _collect_videos(project, cameras, record_mode, clip_dir)
     written = {}
-    for camera, cfg in zip(cameras, cams_before_cfg):
-        frame = middle_frame(Path(clip_dir, SOURCE_VIDEOS, f"{camera.name}.mp4"))
-        if frame is None:
-            raise RuntimeError(f"{camera.name}: the reference clip has no frame")
-        frame = fit_to_live_geometry(frame, cfg.params)
-        path = Path(clip_dir, f"{(names or {}).get(camera.name, camera.name)}.png")
-        if not cv2.imwrite(str(path), frame):
-            raise RuntimeError(f"{camera.name}: the reference image could not be written to {path}")
-        logger.info("%s: reference image %dx%d written to %s", camera.name, frame.shape[1], frame.shape[0], path)
-        written[camera.name] = path
+    try:
+        for camera, cfg in zip(cameras, cams_before_cfg):
+            frame = middle_frame(Path(clip_dir, SOURCE_VIDEOS, f"{camera.name}.mp4"))
+            if frame is None:
+                raise RuntimeError(f"{camera.name}: the reference clip has no frame")
+            frame = fit_to_live_geometry(frame, cfg.params)
+            path = Path(clip_dir, f"{(names or {}).get(camera.name, camera.name)}.png")
+            if not cv2.imwrite(str(path), frame):
+                raise RuntimeError(f"{camera.name}: the reference image could not be written to {path}")
+            logger.info("%s: reference image %dx%d written to %s", camera.name, frame.shape[1], frame.shape[0], path)
+            written[camera.name] = path
+    except BaseException:
+        # All the cameras' references or none: the calibration ships whatever
+        # PNGs the folder holds, while the caller logs that there are none (B5-19).
+        for path in written.values():
+            path.unlink(missing_ok=True)
+        raise
     return written
 
 

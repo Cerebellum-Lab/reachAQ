@@ -201,3 +201,34 @@ def test_timed_out_default_close_retains_singleton_until_worker_stops():
         plugin.release.set()
         manager._write_thread.join(1)
         manager.close()
+
+
+def test_a_post_that_passed_the_closed_check_is_delivered_before_close_stops():
+    # B6-18: a post racing close() used to land after the stop sentinel and be dropped.
+    manager = EventManager("EventManagerInstance")
+    plugin = MockEventPlugin()
+    manager.register_plugin(plugin)
+    wq = manager._write_queue
+    real_put = wq.put
+    in_put = threading.Event()
+    release = threading.Event()
+
+    def slow_put(item, *args, **kwargs):
+        if item is not None:
+            in_put.set()
+            release.wait(2)
+        return real_put(item, *args, **kwargs)
+
+    wq.put = slow_put
+    poster = threading.Thread(target=manager.post_event, args=(_event(7),), daemon=True)
+    poster.start()
+    assert in_put.wait(2)
+    closer = threading.Thread(target=manager.close, daemon=True)
+    closer.start()
+    time.sleep(0.1)
+    release.set()
+    poster.join(2)
+    closer.join(5)
+    report = manager.diagnostics["lastShutdown"]
+    assert report["failed"] == 0
+    assert report["delivered"] == 1

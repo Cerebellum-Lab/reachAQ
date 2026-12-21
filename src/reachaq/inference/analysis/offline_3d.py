@@ -225,6 +225,12 @@ class _SessionPoses:
             self.frames = np.unique(np.concatenate([s.frame_idx for s in self.sources]))
             self._rows = [np.searchsorted(self.frames, s.frame_idx) for s in self.sources]
         else:
+            missing = [str(s.path) for s in self.sources if s.frame_idx is None]
+            if len(missing) < len(self.sources):
+                # Some cameras could pair by frame index; all of them now pair by row.
+                logger.warning(
+                    "Offline 3D pairs frames by row, not frame index: no frame_idx in %s",
+                    ", ".join(missing))
             self.frames = np.arange(max(s.n_rows for s in self.sources), dtype=np.int64)
             self._rows = [np.arange(s.n_rows) for s in self.sources]
 
@@ -800,6 +806,10 @@ def session_offline_3d(
             if rate is not None and rate != common:
                 excluded[name] = f"different frame rate ({rate:g} Hz vs {common:g} Hz)"
                 del sources[name]
+            elif rate is None:
+                logger.warning(
+                    "Offline 3D keeps camera %s without a recorded frame rate; "
+                    "it is assumed to run at %g Hz like the others", name, common)
 
     live = next((s["cameras"] for s in index.preset_sets if s["name"] == "live"), {})
     geometries = {}

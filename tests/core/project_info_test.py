@@ -166,3 +166,18 @@ def test_new_day_if_output_dir_exists(root, monkeypatch):
 def test_reach_event(project_info):
     p = project_info.get_reach_event_path()
     assert str(p).endswith(REACH_EVENT_SUFFIX)
+
+
+def test_a_numbered_video_gets_a_numbered_processed_frames_file(root):
+    # The timestamps file carried the _N but the processed-frames file did not (B5-36d).
+    info = ProjectInfo(root=root, device_id=device_id, when=datetime(2023, 6, 8))
+    first, _, first_processed = info.get_video_path("left")
+    os.makedirs(os.path.dirname(first), exist_ok=True)
+    open(first, "w").close()
+
+    video, timestamps, processed = info.get_video_path("left")
+
+    assert video.endswith("_1." + info.video_write_ext)
+    assert timestamps.endswith("_timestamps_1.txt")
+    assert processed.endswith("_processed_frames_1.txt")
+    assert first_processed.endswith("_processed_frames.txt")

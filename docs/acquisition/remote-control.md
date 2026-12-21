@@ -69,7 +69,9 @@ words the GUI uses. `watch` prints one event per line, in the local API's event 
   while another calibration or a session is running.
   - Home, Set and the pellet buttons follow Hardware Control's rule. They need the board
     connected, its connect finished, a firmware that accepts commands, and no command still
-    in flight.
+    in flight. They are also refused while 3D calibration or DCS runs, and while a session
+    arms, stops or aborts.
+  - `stage stop` stops the stage only. The GUI's STOP also puts the laser out.
   - Capture start and stop follow System Mode's rule: a Ready session, Idle or Running, and
     no hardware refresh running. The app's own capture start refuses during a refresh too,
     whoever asks.

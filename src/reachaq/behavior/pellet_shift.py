@@ -1,4 +1,5 @@
 import abc
+import math
 from typing import Callable, Optional, List, Union, Protocol, Any
 
 
@@ -76,6 +77,10 @@ class ShiftXYZBufferHandler(ShiftXYZBaseHandler):
             return None
         shift = self.make_shift_from_rh_list(current_buffer, reduce_method=reduce_method)
         current_buffer.clear()
+        if any(math.isnan(v) for v in shift):
+            # No reach in the buffer had a max point: there is nothing to shift towards.
+            logger.info("No processed shift: no reach in the buffer had a max point")
+            return None
         return shift
 
     def make_shift_from_rh_list(

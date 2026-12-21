@@ -1,4 +1,3 @@
-from PySide6 import Qt
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QFormLayout, QLabel, QColormap, QColorDialog, QCheckBox
 from PySide6.QtGui import QColor
 

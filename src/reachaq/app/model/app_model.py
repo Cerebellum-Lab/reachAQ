@@ -319,7 +319,7 @@ from reachaq.app.model.trial_protocol_set_repository import (
     ExperimentCompositionRepository,
     TrialProtocolSetRepository,
 )
-from reachaq.app.model.experiment_compiler import compile_experiment
+from reachaq.app.model.experiment_compiler import compile_experiment, describe_compilation
 from reachaq.app.model.trial_protocol_set import (
     ExperimentComposition,
     document_from_set,
@@ -435,6 +435,8 @@ _LASER_CALIBRATION_RAMP_END_WAIT_S = 2.0
 #: laser; the reset is refused, and the close raises, while the ramp still
 #: holds the output.
 _LASER_CONTROLLER_CLOSE_S = 15.0
+#: What LASER says once an operator STOP closed it (AppModel.stop_laser_for_operator_stop).
+_LASER_OPERATOR_STOP_REASON = "laser closed by STOP; Refresh Hardware reopens it"
 #: How long stopping acquisition, or closing, waits for a session to be
 #: stopped and saved before going on without it (Ben, 2026-11-23). Saving a
 #: 45-minute session took 15.5 s on christielab10.
@@ -968,6 +970,9 @@ def _phase_moves_pellet_target(document) -> bool:
 
 class AppModel(ObservableObject):
     status_file_path: ClassVar[Path] = Path("~/.config/reachAQ/running_status.env")
+    #: Set while an operator STOP closes the laser (stop_laser_for_operator_stop), so that the
+    #: disconnect it causes is told as the STOP's, not as unexpected.
+    _laser_closed_by_stop: ClassVar[bool] = False
 
     configuration_loaded_event: AppModelEvents.configuration_loaded_event
     on_error: AppModelEvents.on_error
@@ -4011,8 +4016,15 @@ class AppModel(ObservableObject):
         algo = self._behavior.algorithm
         if cmd == SystemStatusMessageKind.CAMERA_FRAME_STATS:
             cam_idx, frames_received, frames_missed = args
+            camera = next(
+                (item for item in self._cameras if item.camera_index == cam_idx),
+                None,
+            )
             self._session_telemetry.record_capture(
-                cam_idx, acquired=frames_received, dropped=frames_missed)
+                cam_idx, acquired=frames_received, dropped=frames_missed,
+                # The 900 Hz stimCam is never posed (B5-09).
+                posed=camera is None or not self._is_independent_stim_camera(camera),
+            )
             return
         if cmd == SystemStatusMessageKind.CAMERA_STATUS_CHANGE:
             cam_idx, new_status, *r_args = args
@@ -6883,6 +6895,24 @@ class AppModel(ObservableObject):
         with self._trial_protocol_lock:
             return self._experiment_repository.documents
 
+    def _refuse_protocol_not_from_experiment(self, experiment_id: str) -> None:
+        """Refuse when a protocol with the experiment's id came from elsewhere.
+
+        A compile saves its protocol under the experiment's id, which replaced
+        a hand-built protocol of that id without a word (B5-07). Compiled
+        protocols are told apart by the description the compiler writes.
+        """
+        existing = self._trial_protocol_repository.get(experiment_id)
+        if existing is None:
+            return
+        if not existing.description.startswith(
+            "Compiled from experiment {} revision ".format(experiment_id)
+        ):
+            raise ValueError(
+                "A protocol {!r} already exists that was not compiled from "
+                "this experiment; choose another experiment ID".format(experiment_id)
+            )
+
     def create_experiment(self, experiment_id: str, name: str):
         """Start an empty experiment for the builder to fill."""
         with self._trial_protocol_lock:
@@ -6890,6 +6920,7 @@ class AppModel(ObservableObject):
                 raise ValueError(
                     "Experiment {!r} already exists".format(experiment_id)
                 )
+            self._refuse_protocol_not_from_experiment(experiment_id)
             return self._experiment_repository.save(
                 ExperimentComposition(experiment_id=experiment_id, name=name)
             )
@@ -6918,13 +6949,19 @@ class AppModel(ObservableObject):
             composition = self._experiment_repository.get(experiment_id)
             if composition is None:
                 raise ValueError("Unknown experiment {!r}".format(experiment_id))
+            self._refuse_protocol_not_from_experiment(experiment_id)
             compiled = compile_experiment(
                 composition, self._trial_protocol_set_repository.library()
             )
             # Persist any seed the compiler drew before publishing the protocol
             # it produced, so the compile can always be reproduced.
-            self._experiment_repository.save(compiled.composition)
-            saved = self._trial_protocol_repository.save(compiled.document)
+            saved_composition = self._experiment_repository.save(compiled.composition)
+            # The save is a new revision and the only one kept: name that one (B5-18).
+            document = dataclasses.replace(
+                compiled.document,
+                description=describe_compilation(saved_composition, compiled.instances),
+            )
+            saved = self._trial_protocol_repository.save(document)
         self._published_protocol_revision(saved)
         return saved
 
@@ -7005,6 +7042,8 @@ class AppModel(ObservableObject):
                 for document in self.ordered_protocols
             ),
             "repository_errors": dict(self._trial_protocol_repository.errors),
+            # Set while stimulus_profiles.json is unreadable; edits are refused.
+            "stimulus_profile_error": self._stimulus_profile_repository.error,
             "tone_profiles": tuple(
                 {
                     "profile_id": profile.profile_id,
@@ -7688,11 +7727,14 @@ class AppModel(ObservableObject):
                 "Unknown automatic shift policy: "
                 f"{row.automatic_shift_policy_id}"
             )
+        # One controller per lane: its targets are absolute DCS around that
+        # lane's baseline, so sharing one sent rows to another lane (B5-03).
         key = (
             row.automatic_shift_policy_id,
             base_policy.revision,
             row.automatic_window_method.value,
             row.automatic_window_size,
+            row.position_lane.value,
         )
         controller = self._automatic_protocol_shifts.get(key)
         if controller is None:
@@ -9687,6 +9729,40 @@ class AppModel(ObservableObject):
             # A failed Run start writes its own, once, with the open's error.
             self._set_laser_status_after_close(
                 lambda refusal: (SubsystemState.FAILED, dict(error=refusal)) if refusal else None)
+
+    def stop_laser_for_operator_stop(self) -> None:
+        """Operator STOP: put every laser out now (operator_actions.operator_stop, audit B7-06).
+
+        Through the paths that already make the laser safe, never a direct NI write: an Idle
+        calibration ramp's own controller is closed as reachAQ's close closes it, and System
+        Mode's controller as Stop closes it (_close_laser_within_bound): shutters closed first,
+        any pulse, stim test or ramp cancelled, the analog output driven to its minimum, the
+        laser process ended. LASER is then FAILED, so that Refresh Hardware, or the next Run,
+        reopens it; a recording in progress is told the laser is gone, as for any laser loss.
+        Blocks for as long as the bounded close; call it off the Qt thread.
+        """
+        try:
+            if self._close_laser_calibration_controller(keep_error=False):
+                logger.warning("STOP closed the laser calibration controller; its ramp ends")
+        except Exception:
+            logger.exception("STOP: closing the laser calibration controller failed")
+        if not self._laser.is_connected:
+            return
+        logger.warning("STOP: closing the laser controller (%s)", _LASER_OPERATOR_STOP_REASON)
+        self._laser_closed_by_stop = True
+        try:
+            try:
+                self._laser.stop_direct_trigger_receiver()
+            except Exception:
+                logger.exception("STOP: stopping the direct laser trigger receiver failed")
+            self._close_laser_within_bound("STOP goes on")
+        finally:
+            self._laser_closed_by_stop = False
+        if self._acquisition.started and not self._acquisition.stopping:
+            # Not left STOPPED, which Refresh Hardware does not retry.
+            self._set_laser_status_after_close(
+                lambda refusal: (SubsystemState.FAILED,
+                                 dict(error=refusal or _LASER_OPERATOR_STOP_REASON)))
 
     def _close_laser_within_bound(self, going_on: str) -> None:
         """Close System Mode's laser controller, waiting for it with a bound.
@@ -11878,6 +11954,8 @@ class AppModel(ObservableObject):
         # laser back before anything below can end the process.
         self._finish_laser_calibration_for_close()
         self._storage_monitor.abort()
+        # Cancelling a validation for the notes below would start a queued one.
+        self._session_validation.drop_queued()
         try:
             self._flush_stopped_session_notes_now()
         except Exception as err:
@@ -12186,11 +12264,12 @@ class AppModel(ObservableObject):
             self._hardware.set_color_led(*color)
 
     def _on_watchdog_property_changed(self, name, value, old_value):
+        # Every watchdog that times out, not only the first: the is_engaged
+        # edge missed a second one while the first was still out (audit B6-02).
         wd_mon = self._analysis.watchdog_monitor
-        if name == wd_mon.IS_ENGAGED:
-            if value:
-                for watchdog_id in wd_mon.engaged_watchdogs:
-                    self._handle_watchdog_timeout(watchdog_id)
+        if name == wd_mon.TIMED_OUT_PROPERTY:
+            for watchdog_id in value:
+                self._handle_watchdog_timeout(watchdog_id)
 
     def _handle_watchdog_timeout(self, watchdog_id) -> None:
         watchdog_key = (
@@ -12389,7 +12468,9 @@ class AppModel(ObservableObject):
                 and current is not None
                 and current.state is SubsystemState.READY
             ):
-                reason = "laser controller disconnected unexpectedly"
+                reason = (
+                    _LASER_OPERATOR_STOP_REASON if self._laser_closed_by_stop
+                    else "laser controller disconnected unexpectedly")
                 self._set_subsystem_status(
                     SubsystemId.LASER,
                     SubsystemState.FAILED,
@@ -13711,6 +13792,10 @@ class AppModel(ObservableObject):
                     lane_offset,
                 )
             )
+            # The target this trial ran at; the reach offsets are relative to it.
+            ran_at = (context.get("compiled_recipe") or {}).get(
+                "resolved_dcs_target"
+            )
             latest = None
             for index, trajectory in enumerate(result.reaches, start=1):
                 latest = controller.add(
@@ -13718,6 +13803,7 @@ class AppModel(ObservableObject):
                         reach_id=f"{finalized.attempt_label}:reach-{index}",
                         outcome=("success" if trajectory.consumed else "failure"),
                         closest_offset_dcs=trajectory.closest_offset,
+                        pellet_dcs=None if ran_at is None else tuple(ran_at),
                     ),
                     baseline_dcs=baseline,
                 ) or latest

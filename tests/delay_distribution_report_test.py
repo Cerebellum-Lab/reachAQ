@@ -115,3 +115,15 @@ def test_record_is_plain_and_carries_configuration_and_results():
     assert record["occurrences"][0]["count"] == 1
     assert "plot_series" in record
     assert record["unexpected_delays_ms"] == []
+
+
+@pytest.mark.parametrize("value", [305.5, "305", True, float("inf"), float("nan")])
+def test_a_mapped_delay_gets_the_same_checks_as_a_plain_one(value):
+    # A mapped value was coerced with int(), and inf escaped as OverflowError (B5-36a).
+    with pytest.raises(ValueError, match="integer milliseconds"):
+        build_delay_report("published", CUSTOM, [{"delay_ms": value}])
+
+
+def test_an_infinite_plain_delay_is_a_value_error():
+    with pytest.raises(ValueError, match="integer milliseconds"):
+        build_delay_report("published", CUSTOM, [float("inf")])

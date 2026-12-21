@@ -172,3 +172,17 @@ def test_a_disabled_tongue_eaten_shift_records_nothing_and_keeps_the_y_limit():
     assert all(map(math.isnan, handler.last_processed_shift_xyz))
     data = post.call_args.kwargs["data"]
     assert data["applied"] is False and "disabled" in data["refusal"]
+
+
+
+def test_a_buffer_of_reaches_without_a_max_point_gives_no_shift():
+    # B2-06: every reach without a max point used to give a NaN shift.
+    from types import SimpleNamespace
+    from reachaq.behavior.pellet_shift import ShiftXYZBufferHandler
+    from reachaq.core.configuration.behavior_configuration import ShiftXYZBufferHandlerConfig
+
+    config = ShiftXYZBufferHandlerConfig()
+    handler = ShiftXYZBufferHandler(config=config)
+    response = SimpleNamespace(rh_max_vp_list=[None] * max(1, config.minimum_reach_fail))
+    assert handler(response) is None
+    assert handler.get_context()["failed_reaches_buffer"] == []

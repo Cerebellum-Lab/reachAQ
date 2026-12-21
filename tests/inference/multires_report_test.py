@@ -672,6 +672,22 @@ def test_two_camera_good_capture_passes_with_note(rig, fitted):
     assert QualityReport.from_json(json.dumps(data)).verdict_note == ""
 
 
+def test_a_report_with_no_pair_stereo_checked_says_so(rig, fitted, monkeypatch):
+    # B10-04: with no corner in common for any pair, the epipolar and square-size
+    # checks were undetermined and the note named only the triangulation check.
+    from reachaq.inference.multires_calibration import report as report_module
+
+    monkeypatch.setattr(report_module, "_stereo_checks",
+                        lambda fit, observations, board, first, second:
+                        (None, None, f"{first} and {second} found no board corner in common"))
+
+    report = report_for(fitted, rig.observations, rig.board, swept_roi(rig.observations))
+
+    assert report.verdict_note.endswith(
+        "cross-camera triangulation check not possible with 2 cameras; "
+        "stereo checks not possible: no camera pair found a board corner in common")
+
+
 def test_chain_topology_is_not_failed_by_loo():
     # C sees 0-15, B all 37, A 16-36: every waypoint has exactly two cameras, so no camera
     # can be checked against two others. Each camera still meets the per-camera rule.

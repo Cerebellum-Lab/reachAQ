@@ -18,6 +18,7 @@ The split is by session, never by frame. Both cameras of a recording see the
 same reach, and consecutive frames of one camera are nearly identical, so a
 frame-level split would score the model on frames it has effectively trained
 on. A session is the recording: the camera suffix is stripped from the name.
+A dataset stored with one session per camera is regrouped when it is opened.
 
 Pixel centres are on integer coordinates, the convention keypoint.train
 encodes its targets in, so a resize maps a coordinate as (p + 0.5) * s - 0.5.
@@ -48,7 +49,7 @@ STATUSES = (PENDING, LABELLED)
 # Held-out share of sessions when the operator has not chosen.
 DEFAULT_VAL_FRACTION = 0.1
 
-_CAMERA_SUFFIX = re.compile(r"_(left|right|[A-Za-z]*[Cc]am(-\d+)?)$")
+_CAMERA_SUFFIX = re.compile(r"_(left|right|[Cc]amera\d+|[A-Za-z]*[Cc]am(-\d+)?)$")
 
 
 def session_of(name: str) -> str:
@@ -113,6 +114,9 @@ class PoseDataset:
         self.val_sessions = sorted(set(val_sessions))
         self.meta = dict(meta or {})
         self.rows: typing.List[FrameRow] = []
+        # Frames removed since the last save: their images go when save()
+        # writes the labels without them, so an unsaved removal loses nothing.
+        self._removed_images: typing.Set[str] = set()
 
     # -- files ------------------------------------------------------------
 
@@ -161,7 +165,16 @@ class PoseDataset:
                     values = [float(v) if v else numpy.nan for v in fields[3:]]
                     points = numpy.asarray(values, "float32").reshape(k, 2)
                     data.rows.append(FrameRow(fields[0], fields[1], fields[2], points))
+        data._regroup_cameras()
         return data
+
+    def _regroup_cameras(self) -> None:
+        """One session per recording, for datasets saved while camera1..N names
+        were not stripped. Frames stay where they are stored; a held-out camera
+        holds out its whole recording."""
+        for row in self.rows:
+            row.session = session_of(row.session)
+        self.val_sessions = sorted({session_of(s) for s in self.val_sessions})
 
     def _header(self) -> typing.List[str]:
         return ["frame", "session", "status"] + [
@@ -179,6 +192,12 @@ class PoseDataset:
             values = ["" if numpy.isnan(v) else f"{v:.3f}" for v in row.points.reshape(-1)]
             writer.writerow([row.frame, row.session, row.status, *values])
         _atomic_write(os.path.join(self.path, LABELS_FILE), text.getvalue().encode("utf-8"))
+        for frame in sorted(self._removed_images):
+            try:
+                os.remove(self.image_path(frame))
+            except FileNotFoundError:
+                pass
+        self._removed_images.clear()
 
     # -- rows -------------------------------------------------------------
 
@@ -210,6 +229,7 @@ class PoseDataset:
             raise ValueError(f"{frame!r} is already in the dataset")
         path = self.image_path(frame)
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._removed_images.discard(frame)
         if not cv2.imwrite(path, image):
             raise OSError(f"cannot write {path!r}")
         if points is None:
@@ -233,10 +253,7 @@ class PoseDataset:
 
     def remove(self, frame: str) -> None:
         self.rows.remove(self.row(frame))
-        try:
-            os.remove(self.image_path(frame))
-        except FileNotFoundError:
-            pass
+        self._removed_images.add(frame)
 
     def frames_from(self, session: str) -> typing.List[str]:
         return [row.frame for row in self.rows if row.session == session]

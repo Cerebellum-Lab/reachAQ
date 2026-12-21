@@ -12,6 +12,7 @@ import contextlib
 import dataclasses
 import enum
 import hashlib
+import math
 import random
 import time
 from collections import deque
@@ -251,11 +252,11 @@ class PhaseProgress:
         p.pellets_consumed = int(visit["pelletsConsumed"])
         p.consecutive_successes = int(visit["consecutiveSuccesses"])
         p.consecutive_failures = int(visit["consecutiveFailures"])
-        p.visit_seconds = float(visit["seconds"])
+        p.visit_seconds = _finite(visit["seconds"], "seconds")
         offset = visit["targetOffsetDcs"]
         if len(offset) != 3:
             raise ValueError("targetOffsetDcs must have three values")
-        p.target_offset = tuple(float(v) for v in offset)  # type: ignore[assignment]
+        p.target_offset = tuple(_finite(v, "targetOffsetDcs") for v in offset)  # type: ignore[assignment]
         outcomes = visit["outcomes"]
         if set(outcomes) - {"0", "1"}:
             raise ValueError("outcomes must be a 0/1 string")
@@ -266,8 +267,16 @@ class PhaseProgress:
         p.lifetime_successful_reaches = int(lifetime["successfulReaches"])
         p.lifetime_pellets_presented = int(lifetime["pelletsPresented"])
         p.lifetime_pellets_consumed = int(lifetime["pelletsConsumed"])
-        p.lifetime_seconds = float(lifetime["seconds"])
+        p.lifetime_seconds = _finite(lifetime["seconds"], "seconds")
         return p
+
+
+def _finite(value: Any, name: str) -> float:
+    """`value` as a float; json reads NaN and Infinity, which no saved progress holds."""
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return number
 
 
 def evaluate(predicate: Optional[Predicate], progress: PhaseProgress) -> bool:

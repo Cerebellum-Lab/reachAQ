@@ -922,6 +922,26 @@ def test_intersession_offsets_of_a_library_entry_come_from_the_offsets_store(tmp
     assert _load_saved_offsets(entry.as_posix()) == ({"x_off": 3.0}, False)
 
 
+def test_a_recorded_offsets_file_is_found_past_a_same_named_file_with_another_sha256(tmp_path):
+    # B9-10: the search stopped at the first file of the recorded name, even
+    # when its sha256 differed and a later place kept the right one.
+    from reachaq.inference.analysis.prepare_jetson_data import _recorded_offsets_path
+
+    entry = _entry(tmp_path / "reachAQ")
+    store_dir = entry.parent / ".offsets" / entry.name
+    store_dir.mkdir(parents=True)
+    used = pickle.dumps({"x_off": 5.0})
+    (store_dir / DEFAULT_CAM_OFFSET_FILE_NAME).write_bytes(pickle.dumps({"x_off": 6.0}))
+    (entry / DEFAULT_CAM_OFFSET_FILE_NAME).write_bytes(used)
+    recorded = {"name": DEFAULT_CAM_OFFSET_FILE_NAME, "sha256": hashlib.sha256(used).hexdigest()}
+
+    assert _recorded_offsets_path(entry.as_posix(), recorded) == (entry / DEFAULT_CAM_OFFSET_FILE_NAME, "")
+
+    (entry / DEFAULT_CAM_OFFSET_FILE_NAME).unlink()
+    path, why = _recorded_offsets_path(entry.as_posix(), recorded)
+    assert path is None and "does not have the sha256" in why
+
+
 def test_intersession_offsets_fall_back_to_a_legacy_entry_s_own_file(tmp_path):
     config = tmp_path / "reachAQ"
     legacy = config / NAME
@@ -944,3 +964,20 @@ def test_recorded_geometry_reads_params_as_the_app_does():
         assert offline_3d.recorded_geometry(params) == calibration_geometry.live_inference_geometry(params), params
     with pytest.raises(ValueError):
         offline_3d.recorded_geometry({"hbin": 2, "vbin": 4})
+
+
+def test_one_pose_file_without_frame_idx_is_named_when_all_pair_by_row(caplog):
+    # B9-07: every camera fell back to pairing by row, with no word of it.
+    from types import SimpleNamespace
+
+    with_index = SimpleNamespace(node_names=["Pellet"], frame_idx=np.arange(3), n_rows=3,
+                                 path=Path("left_live.h5"))
+    without = SimpleNamespace(node_names=["Pellet"], frame_idx=None, n_rows=3,
+                              path=Path("right_live.h5"))
+
+    with caplog.at_level(logging.WARNING):
+        poses = offline_3d._SessionPoses([], [with_index, without], 0.5)
+
+    assert list(poses.frames) == [0, 1, 2]
+    assert "pairs frames by row" in caplog.text and "right_live.h5" in caplog.text
+    assert "left_live.h5" not in caplog.text

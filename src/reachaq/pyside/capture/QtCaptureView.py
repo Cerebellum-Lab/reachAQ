@@ -267,9 +267,12 @@ class QCaptureView(QWidget):
             )
             image.fill(Qt.GlobalColor.black)
         else:
+            # bytesPerLine from the buffer: without it Qt assumes rows padded
+            # to 4 bytes, and a width that is not a multiple of 4 is sheared.
             image = QImage(  # noqa
                 frame.array,  # frame.array.data can also be used
                 frame.width, frame.height,
+                int(frame.array.strides[0]),
                 QImage.Format.Format_Grayscale8,
             )
             image = image.scaled(self._image_width, self._image_height,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -36,11 +37,14 @@ class SessionStopConfiguration:
     drain_timeout_seconds: float = 15.0
 
     def __post_init__(self):
-        if self.duration_seconds is not None and self.duration_seconds <= 0:
+        # NaN passes "<= 0" and never triggers (B5-32).
+        if self.duration_seconds is not None and not (
+            math.isfinite(self.duration_seconds) and self.duration_seconds > 0
+        ):
             raise ValueError("Recording duration must be positive")
         if self.trial_limit is not None and self.trial_limit <= 0:
             raise ValueError("Trial target must be positive")
-        if self.drain_timeout_seconds <= 0:
+        if not (math.isfinite(self.drain_timeout_seconds) and self.drain_timeout_seconds > 0):
             raise ValueError("Stop drain timeout must be positive")
 
 

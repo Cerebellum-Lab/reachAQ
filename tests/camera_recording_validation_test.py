@@ -9,27 +9,51 @@ from reachaq.app.model import camera_recording_validation as validation_module
 from reachaq.app.model.camera_recording_validation import validate_closed_video
 
 
-def test_closed_video_count_mismatch_is_warning_only(tmp_path, monkeypatch):
+@pytest.mark.parametrize("decoded, writer, stamps", [
+    (2, 3, 3),     # video short: frame N no longer matches timestamp row N
+    (3, 4, 3),     # writer counted more than were kept
+    (3, 3, 2),     # a timestamp row missing
+])
+def test_closed_video_count_mismatch_marks_source_incomplete(
+    tmp_path, monkeypatch, decoded, writer, stamps,
+):
+    # B5-04: a mismatch was a warning only, so the camera was saved complete.
     video = tmp_path / "left.mp4"
     timestamps = tmp_path / "left.txt"
     video.write_bytes(b"closed-video")
-    timestamps.write_text("a\nb\nc\n", encoding="utf-8")
+    timestamps.write_text("x\n" * stamps, encoding="utf-8")
     monkeypatch.setattr(
         validation_module,
         "_ffprobe_packet_count",
-        lambda *_args, **_kwargs: 2,
+        lambda *_args, **_kwargs: decoded,
     )
 
     result = validate_closed_video(
         video,
         timestamps,
-        writer_frame_count=3,
+        writer_frame_count=writer,
+        writer_diagnostics={"errorCount": 1, "firstError": "write failed"},
+    )
+
+    assert "counts disagree" in result.failure
+    assert result.decoded_frame_count == decoded
+    assert any("write failed" in warning for warning in result.warnings)
+
+
+def test_a_writer_error_with_matching_counts_is_a_warning(tmp_path, monkeypatch):
+    video = tmp_path / "left.mp4"
+    timestamps = tmp_path / "left.txt"
+    video.write_bytes(b"closed-video")
+    timestamps.write_text("a\nb\nc\n", encoding="utf-8")
+    monkeypatch.setattr(
+        validation_module, "_ffprobe_packet_count", lambda *_a, **_k: 3)
+
+    result = validate_closed_video(
+        video, timestamps, writer_frame_count=3,
         writer_diagnostics={"errorCount": 1, "firstError": "write failed"},
     )
 
     assert result.failure == ""
-    assert result.decoded_frame_count == 2
-    assert any("counts disagree" in warning for warning in result.warnings)
     assert any("write failed" in warning for warning in result.warnings)
 
 
@@ -185,3 +209,12 @@ def test_the_validation_deadline_grows_with_the_recording():
     assert deadline(18_000) == 30.0     # 2 minutes at 150 fps
     assert deadline(54_052) == 54.052   # 6 minutes; decoded in 7.7 s at 1024x1024 H.264
     assert deadline(270_000) == 270.0   # 30 minutes
+
+
+def test_a_cut_off_last_timestamp_line_is_not_a_row(tmp_path):
+    # The writer ends every row with a newline; a last line without one was
+    # cut off mid-write and used to count (B5-30).
+    timestamps = tmp_path / "left.txt"
+    timestamps.write_text("a\nb\n1793995561.45, 1", encoding="utf-8")
+
+    assert validation_module._timestamp_row_count(timestamps) == 2

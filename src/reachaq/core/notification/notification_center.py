@@ -1,8 +1,11 @@
+import logging
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Dict, List, TypeVar
 
 from typing_extensions import Self
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -45,7 +48,10 @@ class NotificationCenter:
 
     def __init__(self):
         self._subscribers: Dict[str, List[TCallable]] = {}
+        # Guards the subscriber lists only, never held during a callback.
         self._lock = threading.Lock()
+        # Keeps posts in order, as before; re-entrant so a callback can post.
+        self._post_lock = threading.RLock()
 
     def add_observer(self, event_type: Any, callback: TCallable):
         """
@@ -85,7 +91,17 @@ class NotificationCenter:
             assert event_type is not None, "event_type must not be None"
             notification = Notification(event_type, kwargs.get("source"), kwargs.get("context"))
 
-        with self._lock:
-            if notification.event_type in self._subscribers:
-                for callback in self._subscribers[notification.event_type]:
+        with self._post_lock:
+            with self._lock:
+                callbacks = tuple(self._subscribers.get(notification.event_type, ()))
+            for callback in callbacks:
+                # One failing observer must not keep the rest from hearing it
+                # (B5-08): a camera whose queue closed stopped the trigger
+                # fan-out to every camera after it.
+                try:
                     callback(notification)
+                except Exception:
+                    logger.exception(
+                        "Notification observer %r failed on %r",
+                        callback, notification.event_type,
+                    )

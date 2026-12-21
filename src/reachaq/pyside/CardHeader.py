@@ -65,12 +65,19 @@ class CardHeader(QWidget):
 
     def setRightContent(self, content: Optional[Union[QWidget, QLayout]] = None):
         prev = self._right_content
-        if prev is not None:
+        if isinstance(prev, QLayout):
+            self._layout.removeItem(prev)
+            while prev.count():
+                item = prev.takeAt(0)
+                if item.widget() is not None:
+                    item.widget().setParent(None)
+            prev.setParent(None)
+        elif prev is not None:
             self._layout.removeWidget(prev)
             prev.setParent(None)  # required
+        self._right_content = content
 
         if content is not None:
-            self._right_content = content
             if isinstance(content, QWidget):
                 self._layout.addWidget(content, alignment=Qt.AlignmentFlag.AlignRight)
             else:

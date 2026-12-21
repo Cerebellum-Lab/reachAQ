@@ -283,3 +283,55 @@ def test_download_needs_a_colony_chosen_at_setup(tmp_path):
 
 def test_the_default_configuration_names_no_lab():
     assert SoftMouseHttpsConfiguration().colony_name == ""
+
+
+def _source(session):
+    return SoftMouseHttpsSource(
+        SoftMouseHttpsConfiguration(colony_name=COLONY),
+        SoftMouseCredentials("ben", "secret"),
+        session=session,
+    )
+
+
+def test_an_http_link_on_the_same_host_is_refused():
+    # B10-12: only the host was compared, so http:// carried the cookie in clear.
+    source = _source(Session())
+    with pytest.raises(ValueError, match="outside the configured origin"):
+        source._url("http://www.softmouse.net/smdb/mouse/list.do")
+
+
+class RedirectingSession(Session):
+    """The login POST answers with a redirect instead of the home page."""
+
+    def __init__(self, status, location):
+        super().__init__()
+        self.status, self.location = status, location
+
+    def request(self, method, url, **kwargs):
+        if method == "POST" and "reqCode=doLogin" in url:
+            self.calls.append((method, url, kwargs))
+            assert kwargs["allow_redirects"] is False
+            response = Response(url=url, status=self.status)
+            response.is_redirect = True
+            response.headers = {"Location": self.location}
+            return response
+        if method == "GET" and url == "https://www.softmouse.net/HomePage.do":
+            self.calls.append((method, url, kwargs))
+            return Response(url=url, content=self.home_content)
+        return super().request(method, url, **kwargs)
+
+
+def test_a_login_redirect_to_another_host_is_refused_without_sending_the_password():
+    # B10-13: requests re-sent the form body, password included, on a 307 to any host.
+    session = RedirectingSession(307, "https://elsewhere.example/steal")
+    with pytest.raises(ValueError, match="outside the configured origin"):
+        _source(session).list_colonies()
+    assert not [call for call in session.calls if "elsewhere" in call[1]]
+
+
+def test_a_login_redirect_within_the_origin_is_followed_with_a_get():
+    session = RedirectingSession(302, "https://www.softmouse.net/HomePage.do")
+
+    assert _source(session).list_colonies() == [COLONY, "Other Colony"]
+    follow = [call for call in session.calls if call[1].endswith("HomePage.do")]
+    assert follow and follow[0][0] == "GET" and follow[0][2]["data"] is None

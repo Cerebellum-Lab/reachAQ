@@ -24,6 +24,7 @@ import pandas as pd
 from scipy.signal import butter, filtfilt
 
 from reachaq.core import ProjectInfo
+from reachaq.core.atomic_file import written_then_renamed
 from reachaq.core.logging import get_verbose_logger
 from reachaq.inference.config import load_calib_stereo_params
 from reachaq.inference import calibration_FLIR as cal_flir
@@ -579,7 +580,8 @@ def reorient_and_center(
         cam_offsets=cam_offsets,
         save_offsets=save_offsets,
     )
-    res_df_3d.to_hdf(centered_path_3d, "df_with_missing", format="table", mode="w")
+    with written_then_renamed(centered_path_3d) as staged:
+        res_df_3d.to_hdf(staged, "df_with_missing", format="table", mode="w")
     return res_df_3d
 
 
@@ -613,12 +615,17 @@ def _recorded_offsets_path(src_dir: str, recorded: dict) -> Tuple[Optional[Path]
     if library is not None:
         places += [offsets_dir(library, offsets_key(library, folder.name)), offsets_dir(library, folder.name)]
     places.append(folder)
+    # A file of that name with another sha256 does not end the search: a later
+    # place may still keep the one the session used.
+    mismatched = []
     for place in dict.fromkeys(places):
         candidate = place / name
         if candidate.is_file():
             if hashlib.sha256(candidate.read_bytes()).hexdigest() == recorded["sha256"]:
                 return candidate, ""
-            return None, f"{candidate} does not have the sha256 the session recorded"
+            mismatched.append(str(candidate))
+    if mismatched:
+        return None, f"{', '.join(mismatched)} does not have the sha256 the session recorded"
     return None, f"{name} is no longer kept for the calibration in {src_dir}"
 
 
@@ -724,7 +731,8 @@ def reorient_and_center_measured(
         save_offsets=save_offsets,
         frame_transform=preset.frame_transform,
     )
-    res_df_3d.to_hdf(centered_path_3d, key="df_with_missing", format="table", mode="w")
+    with written_then_renamed(centered_path_3d) as staged:
+        res_df_3d.to_hdf(staged, key="df_with_missing", format="table", mode="w")
     return res_df_3d
 
 
@@ -792,6 +800,11 @@ def reorient_and_center_step1(
             center_3d = df_3d
             center_len = 10
             if np.shape(center_3d)[0] < center_len:
+                center_len = 0
+            if orig_cam_offsets:
+                # The DCS or recorded offsets win; the session's own median of bp2use is
+                # only for a session with none recorded (B9-03).
+                logger.info("Centring on the loaded camera offsets, not on the session's %s", bp2use)
                 center_len = 0
 
         elif center_method[0] == 2:
@@ -1057,7 +1070,8 @@ def process_raw_data(
     for ndx, df in enumerate(df_LR):
         filt_name = Path(video_paths[ndx]).stem + '_filtered2D.h5'
         filt_path = os.path.join(vid_dir, filt_name)
-        df.to_hdf(str(filt_path), "df_with_missing", format="table", mode="w")
+        with written_then_renamed(filt_path) as staged:
+            df.to_hdf(staged, "df_with_missing", format="table", mode="w")
         logger.info("Saved dataframe to %s", filt_path)
 
     if len(df_LR) == 0:

@@ -239,3 +239,73 @@ def test_writing_the_calibration_backs_the_file_up_first(tmp_path):
     assert SystemConfiguration.load_yaml_file(path).nidaq_stream.delivery_calibration == calibration
     # Replaced in one step: nothing staged is left beside it.
     assert sorted(f.name for f in path.parent.iterdir()) == sorted([path.name, backup.name])
+
+
+def test_the_laser_output_guard_compares_names_as_daqmx_does():
+    # B12-03: an exact string compare let pxi1slot4/ao0 and /PXI1Slot4/ao0
+    # through, and ignored auxiliary and PMT shutter outputs.
+    from types import SimpleNamespace
+
+    live = SimpleNamespace(laser=SimpleNamespace(
+        pmt_shutter_output="PXI1Slot5/port0/line7",
+        channels=(SimpleNamespace(analog_output="PXI1Slot4/ao0", auxiliary_output="PXI1Slot4/ao2",
+                                  shutter_output="PXI1Slot5/port0/line1"),),
+    ))
+    outputs = calibrate.configured_outputs(live)
+
+    for name in ("PXI1Slot4/ao0", "pxi1slot4/ao0", "/PXI1Slot4/ao0", " PXI1Slot4/AO2 "):
+        assert calibrate._terminal_key(name) in outputs
+    assert calibrate._terminal_key("PXI1Slot4/ao1") not in outputs
+
+
+def test_the_jumper_check_returns_the_output_to_zero_when_a_read_fails(monkeypatch):
+    # B12-04: 0 V was written only on the normal path; the 6713 holds its last level.
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    written = []
+
+    class Task:
+        def __init__(self):
+            self.ao_channels = SimpleNamespace(add_ao_voltage_chan=lambda *a, **k: None)
+            self.ai_channels = SimpleNamespace(add_ai_voltage_chan=lambda *a, **k: None)
+            self.out_stream = None
+            self.reads = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def start(self):
+            pass
+
+        def read(self):
+            self.reads += 1
+            if self.reads > 50:
+                raise RuntimeError("DAQmx read failed")
+            return 0.0
+
+    class Writer:
+        def __init__(self, stream, auto_start=False):
+            pass
+
+        def write_one_sample(self, value):
+            written.append(value)
+
+    nidaqmx = ModuleType("nidaqmx")
+    nidaqmx.Task = Task
+    constants = ModuleType("nidaqmx.constants")
+    constants.TerminalConfiguration = SimpleNamespace(RSE="RSE")
+    writers = ModuleType("nidaqmx.stream_writers")
+    writers.AnalogSingleChannelWriter = Writer
+    monkeypatch.setitem(sys.modules, "nidaqmx", nidaqmx)
+    monkeypatch.setitem(sys.modules, "nidaqmx.constants", constants)
+    monkeypatch.setitem(sys.modules, "nidaqmx.stream_writers", writers)
+    monkeypatch.setattr(calibrate.time, "sleep", lambda seconds: None)
+
+    with pytest.raises(RuntimeError, match="read failed"):
+        calibrate.jumper_check("PXI1Slot4/ao1", "PXI1Slot2/ai7", "rse")
+
+    assert written[-1] == 0.0 and calibrate.HIGH / 2 in written

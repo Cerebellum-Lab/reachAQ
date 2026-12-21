@@ -1,10 +1,46 @@
+import copy
+import logging
+import math
+from typing import Optional, Union
+
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
-                               QComboBox, QDoubleSpinBox, QCheckBox,
+                               QComboBox, QDoubleSpinBox, QCheckBox, QLabel,
                                QPushButton, QGroupBox, QSpinBox)
 from PySide6.QtCore import Qt, QMetaObject, Signal, Q_ARG
 
 from reachaq.device import Motor, StepperConfig, ServoConfig
 from reachaq.pyside import QSwitch
+
+logger = logging.getLogger(__name__)
+
+
+def invalid_config_reason(config: Union[StepperConfig, ServoConfig]) -> Optional[str]:
+    """Why a motor configuration must not be written to the board, or None when it may."""
+    def positive(value) -> bool:
+        return (not isinstance(value, bool) and isinstance(value, (int, float))
+                and math.isfinite(value) and value > 0)
+
+    if not positive(config.maximum_velocity):
+        return f"Maximum velocity must be above 0 (is {config.maximum_velocity})."
+    if not positive(config.maximum_acceleration):
+        return f"Maximum acceleration must be above 0 (is {config.maximum_acceleration})."
+    if isinstance(config, StepperConfig):
+        if not positive(config.homing_velocity):
+            return f"Homing velocity must be above 0 (is {config.homing_velocity})."
+        if not positive(config.microsteps) or int(config.microsteps) != config.microsteps:
+            return f"Micro steps must be a whole number above 0 (is {config.microsteps})."
+        if not positive(config.steps_per_revolution):
+            return f"Steps/revolution must be above 0 (is {config.steps_per_revolution})."
+    else:
+        if not config.minimum_position < config.maximum_position:
+            return (f"Minimum position ({config.minimum_position}) must be below the maximum "
+                    f"position ({config.maximum_position}).")
+        # A reversed servo has min_pwm above max_pwm, so only equal durations are refused.
+        if not (positive(config.minimum_pwm_duration) and positive(config.maximum_pwm_duration)):
+            return "PWM durations must be above 0."
+        if config.minimum_pwm_duration == config.maximum_pwm_duration:
+            return "Minimum and maximum PWM durations must differ."
+    return None
 
 
 class MotorConfigDialog(QDialog):
@@ -41,6 +77,10 @@ class MotorConfigDialog(QDialog):
         self.all_motors = self.stepper_motors + self.servo_motors
 
         self.config = None
+        # The selected motor's configuration as read back (a copy), and the form values it was
+        # shown as. Save starts from the copy and applies only the fields edited since.
+        self._loaded: Optional[Union[StepperConfig, ServoConfig]] = None
+        self._shown: Optional[dict] = None
 
         self.update_stepper_signal.connect(self._update_stepper_ui)
         self.update_servo_signal.connect(self._update_servo_ui)
@@ -131,11 +171,17 @@ class MotorConfigDialog(QDialog):
         self.servo_group.setLayout(servo_layout)  # Set layout to group box
         main_layout.addWidget(self.servo_group)
 
+        self.status_label = QLabel(self)
+        self.status_label.setWordWrap(True)
+        main_layout.addWidget(self.status_label)
+
         # Buttons
         button_layout = QHBoxLayout()  # No parent
         self.cancel_button = QPushButton("Cancel", self)
         self.save_button = QPushButton("Save", self)
         self.save_button.setDefault(True)
+        # Enabled once the selected motor's settings have been read back.
+        self.save_button.setEnabled(False)
 
         button_layout.addStretch()
         button_layout.addWidget(self.cancel_button)
@@ -166,9 +212,18 @@ class MotorConfigDialog(QDialog):
             self.max_velocity_spin.setSuffix(" deg/s")
             self.max_accel_spin.setSuffix(" deg/s²")
 
+    def _selected_motor(self) -> Motor:
+        return self.motor_mapping[self.motor_combo.currentText()]
+
     def _query_config(self):
         motor_name = self.motor_combo.currentText()
         motor = self.motor_mapping[motor_name]
+
+        # The form still shows the previous motor's values: Save waits for this motor's read-back.
+        self._loaded = None
+        self._shown = None
+        self.save_button.setEnabled(False)
+        self.status_label.setText(f"Reading the {motor_name} settings from the board...")
 
         self._adjust_view()
         self.motor_selected.emit(motor)
@@ -177,54 +232,67 @@ class MotorConfigDialog(QDialog):
         super().showEvent(event)
         self._query_config()
 
+    def _form_values(self) -> dict:
+        """The values the form shows for the selected motor, by config attribute."""
+        values = {
+            "maximum_velocity": self.max_velocity_spin.value(),
+            "maximum_acceleration": self.max_accel_spin.value(),
+        }
+        if self.motor_combo.currentText() in self.stepper_motors:
+            values.update(
+                homing_velocity=self.homing_velocity_spin.value(),
+                flip_limit_orientation=self.flip_orientation_check.isChecked(),
+                microsteps=int(self.micro_steps_combo.currentText()),
+                steps_per_revolution=self.steps_per_rev_spin.value(),
+            )
+        else:
+            values.update(
+                minimum_position=self.min_position_spin.value(),
+                maximum_position=self.max_position_spin.value(),
+                minimum_pwm_duration=self.min_pwm_spin.value(),
+                maximum_pwm_duration=self.max_pwm_spin.value(),
+                detach=self.servo_detach_toggle.isChecked(),
+            )
+        return values
+
     def _on_save(self):
         """Handle save button click."""
-        selected_motor = self.motor_combo.currentText()
+        motor = self._selected_motor()
+        if self._loaded is None or self._loaded.motor != motor or self._shown is None:
+            self.status_label.setText(
+                f"The {self.motor_combo.currentText()} settings have not been read back yet; "
+                "nothing was saved.")
+            return
 
-        motor = self.motor_mapping[selected_motor]
+        # Start from the read-back configuration (travel limits, ack timeout and values the form
+        # cannot show exactly are kept) and apply only the fields edited since it was shown.
+        config = copy.deepcopy(self._loaded)
+        for name, value in self._form_values().items():
+            if value != self._shown[name]:
+                setattr(config, name, value)
+        config.motor = motor
 
-        if selected_motor in self.stepper_motors:
-            config = StepperConfig()
-            config.motor = motor
-            config.maximum_velocity = self.max_velocity_spin.value()
-            config.maximum_acceleration = self.max_accel_spin.value()
-            config.homing_velocity = self.homing_velocity_spin.value()
-            config.flip_limit_orientation = self.flip_orientation_check.isChecked()
-            config.microsteps = int(self.micro_steps_combo.currentText())
-            config.steps_per_revolution = self.steps_per_rev_spin.value()
+        reason = invalid_config_reason(config)
+        if reason is not None:
+            self.status_label.setText(f"Not saved: {reason}")
+            return
 
-            self.config = config
-
-        elif selected_motor in self.servo_motors:
-            config = ServoConfig()
-            config.motor = motor
-            config.maximum_velocity = self.max_velocity_spin.value()
-            config.maximum_acceleration = self.max_accel_spin.value()
-            config.minimum_position = self.min_position_spin.value()
-            config.maximum_position = self.max_position_spin.value()
-            config.minimum_pwm_duration = self.min_pwm_spin.value()
-            config.maximum_pwm_duration = self.max_pwm_spin.value()
-            config.detach = self.servo_detach_toggle.isChecked()
-
-            self.config = config
-
+        self.config = config
         self.accept()
 
-    def _select_motor(self, motor: Motor):
-        """
-        Select the corresponding motor in the combo box based on its Motor enum value.
+    def _loaded_for_selected(self, config) -> bool:
+        """Whether a read-back is for the selected motor; a late one for another is ignored."""
+        if config.motor != self._selected_motor():
+            logger.info("Ignoring the %s configuration read back while %s is selected",
+                        config.motor, self.motor_combo.currentText())
+            return False
+        return True
 
-        Args:
-            motor: The Motor enum value to select in the combo box
-        """
-
-        for name, motor_id in self.motor_mapping.items():
-            if motor_id == motor:
-                index = self.motor_combo.findText(name)
-                if index >= 0:
-                    self.motor_combo.setCurrentIndex(index)
-                    self._adjust_view()
-                break
+    def _finish_load(self, config):
+        self._loaded = copy.deepcopy(config)
+        self._shown = self._form_values()
+        self.save_button.setEnabled(True)
+        self.status_label.setText("")
 
     def update_servo_config(self, servo_config: ServoConfig):
         """
@@ -240,7 +308,8 @@ class MotorConfigDialog(QDialog):
         """
         Update UI with servo config values.
         """
-        self._select_motor(servo_config.motor)
+        if not self._loaded_for_selected(servo_config):
+            return
 
         self.max_velocity_spin.setValue(servo_config.maximum_velocity)
         self.max_accel_spin.setValue(servo_config.maximum_acceleration)
@@ -250,8 +319,9 @@ class MotorConfigDialog(QDialog):
         self.min_pwm_spin.setValue(servo_config.minimum_pwm_duration)
         self.max_pwm_spin.setValue(servo_config.maximum_pwm_duration)
         self.servo_detach_toggle.setChecked(servo_config.detach)
+        self._finish_load(servo_config)
 
-    def update_stepper_config(self, stepper_config: ServoConfig):
+    def update_stepper_config(self, stepper_config: StepperConfig):
         """
         Update the UI with values from a StepperConfig structure.
         This method is designed to be called from a non-Qt thread.
@@ -265,13 +335,20 @@ class MotorConfigDialog(QDialog):
         """
         Update UI with stepper config values.
         """
-        self._select_motor(stepper_config.motor)
+        if not self._loaded_for_selected(stepper_config):
+            return
 
         self.max_velocity_spin.setValue(stepper_config.maximum_velocity)
         self.max_accel_spin.setValue(stepper_config.maximum_acceleration)
 
         self.homing_velocity_spin.setValue(stepper_config.homing_velocity)
         self.flip_orientation_check.setChecked(stepper_config.flip_limit_orientation)
-        index = self.micro_steps_combo.findText(str(stepper_config.microsteps))
+        microsteps = str(stepper_config.microsteps)
+        index = self.micro_steps_combo.findText(microsteps)
+        if index < 0:
+            # A value the list does not offer (e.g. 128) is shown, so it can be kept.
+            self.micro_steps_combo.addItem(microsteps)
+            index = self.micro_steps_combo.findText(microsteps)
         self.micro_steps_combo.setCurrentIndex(index)
         self.steps_per_rev_spin.setValue(stepper_config.steps_per_revolution)
+        self._finish_load(stepper_config)

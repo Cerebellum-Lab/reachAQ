@@ -57,7 +57,7 @@ def test_same_version_unknown_attribute_raise():
 version: {SystemConfiguration.version}
 unknown_attribute: 42
 """
-    with pytest.raises(TypeError, match="unknown_attribute"):
+    with pytest.raises(ValueError, match="unknown_attribute"):
         SystemConfiguration.load_yaml(io.StringIO(config_text))
 
 
@@ -347,6 +347,13 @@ hardware: !HardwareConfiguration
         {"io_module_analog_divider_ratio": -1.0},
         {"io_module_analog_divider_ratio": float("nan")},
         {"io_module_analog_divider_ratio": float("inf")},
+        # B6-21: a quoted "false" is a truthy string.
+        {"can_enabled": "false"},
+        {"pellet_controller_enabled": "false"},
+        {"nidaq_enabled": 1},
+        {"rfid_reader_enabled": "no"},
+        {"rehome_after_can_failure": "false"},
+        {"io_module_enabled": "true"},
     ),
 )
 def test_the_io_module_settings_refuse_what_cannot_work(kwargs):

@@ -159,8 +159,10 @@ def _opencv_frame_count(video_path: Path) -> int:
 def _timestamp_row_count(timestamp_path: Path) -> int:
     if not timestamp_path.is_file():
         return 0
+    # The writer ends every row with a newline; a last line without one was
+    # cut off mid-write and is not a row (B5-30).
     with timestamp_path.open("r", encoding="utf-8") as stream:
-        return sum(1 for line in stream if line.strip())
+        return sum(1 for line in stream if line.endswith("\n") and line.strip())
 
 
 def validate_closed_video(
@@ -227,15 +229,17 @@ def validate_closed_video(
         "writer": writer_count,
         "timestamps": timestamp_count,
     }
-    if len(set(counts.values())) > 1:
-        warnings.append(
-            "camera frame counts disagree: "
-            + ", ".join(f"{name}={value}" for name, value in counts.items())
-        )
     if decoded_count <= 0 and not failure:
         failure = "closed video contains zero decodable frames"
     if timestamp_count <= 0 and not failure:
         failure = "camera timestamp file contains zero rows"
+    if len(set(counts.values())) > 1 and not failure:
+        # Frame N no longer matches timestamp row N, so the video cannot be
+        # used as recorded (B5-04). No rig recording since 2026-11 differed.
+        failure = (
+            "camera frame counts disagree: "
+            + ", ".join(f"{name}={value}" for name, value in counts.items())
+        )
 
     return ClosedVideoValidation(
         video_path=video_path.as_posix(),

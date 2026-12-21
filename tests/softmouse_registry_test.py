@@ -192,6 +192,21 @@ def test_registry_recovers_corrupt_rebuildable_cache(tmp_path):
     assert registry.resolve_rfid(TAG_A) is None
 
 
+def test_a_locked_registry_is_not_moved_aside(tmp_path, monkeypatch):
+    path = tmp_path / "cache.sqlite3"
+    AnimalRegistry(path)
+
+    def locked(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(AnimalRegistry, "_initialize", locked)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        AnimalRegistry(path)
+
+    assert path.exists()
+    assert not list(tmp_path.glob("*.corrupt-backup*"))
+
+
 def test_registry_rejects_unknown_newer_schema_without_overwriting(tmp_path):
     path = tmp_path / "cache.sqlite3"
     with sqlite3.connect(path) as db:

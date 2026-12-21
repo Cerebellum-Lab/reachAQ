@@ -1,4 +1,5 @@
 import functools
+import logging
 import math
 import threading
 import time
@@ -6,6 +7,8 @@ import typing
 from pathlib import Path
 
 from reachaq.core.observable_object import ObservableObject
+
+logger = logging.getLogger(__name__)
 
 
 def _telemetry_locked(method):
@@ -85,6 +88,9 @@ class SessionTelemetry(ObservableObject):
         # Latest absolute totals, tracked whether or not a session is running.
         # They have to be known before begin() so it has something to subtract.
         self._acquired_by_camera: typing.Dict[int, int] = {}
+        # Cameras whose frames are never posed (the stimulation-mode stimCam,
+        # 900 Hz): left out of frames acquired, which is the posed frame rate.
+        self._unposed_cameras: typing.Set[int] = set()
         self._dropped_by_camera: typing.Dict[int, int] = {}
         self._inferenced = 0
         self._baseline_acquired: typing.Dict[int, int] = {}
@@ -160,7 +166,8 @@ class SessionTelemetry(ObservableObject):
 
     # -- producers --------------------------------------------------------
 
-    def record_capture(self, camera_index: int, acquired: int, dropped: int) -> None:
+    def record_capture(self, camera_index: int, acquired: int, dropped: int,
+                       *, posed: bool = True) -> None:
         """Absolute per-camera totals from the capture process.
 
         Totals rather than deltas on purpose: the capture process emits these
@@ -175,6 +182,10 @@ class SessionTelemetry(ObservableObject):
             previous_dropped = self.dropped_frames
             self._acquired_by_camera[camera_index] = int(acquired)
             self._dropped_by_camera[camera_index] = int(dropped)
+            if posed:
+                self._unposed_cameras.discard(camera_index)
+            else:
+                self._unposed_cameras.add(camera_index)
             if not self._active:
                 return
             frames_acquired = self.frames_acquired
@@ -279,7 +290,8 @@ class SessionTelemetry(ObservableObject):
             return 0
         return max(
             (self._since_baseline(value, self._baseline_acquired.get(index, 0))
-             for index, value in self._acquired_by_camera.items()),
+             for index, value in self._acquired_by_camera.items()
+             if index not in self._unposed_cameras),
             default=0,
         )
 
@@ -457,8 +469,14 @@ def exact_session_capture(alignment: dict,
         present = camera.get("presentFrames")
         delivered = frames_recorded if present is None else int(present)
         path = posed_frame_paths.get(name)
-        posed = (None if path is None or not path.is_file()
-                 else _count_posed_frames(path, frames_recorded))
+        posed = None
+        if path is not None and path.is_file():
+            # One damaged file costs only its own camera's count (B5-16).
+            try:
+                posed = _count_posed_frames(path, frames_recorded)
+            except (OSError, ValueError) as error:
+                logger.warning("%s: posed frames file %s is unreadable: %s",
+                               name, path, error)
         cameras[name] = {
             "framesDropped": (None if present is None
                               else frames_recorded - delivered),

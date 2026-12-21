@@ -258,9 +258,17 @@ class RpcService:
         if nonce is not None:
             # Registered before the delegate runs: an asynchronous command may
             # finish before the delegate returns, and its final response must
-            # still follow the first one.
+            # still follow the first one. A nonce that is still pending is
+            # refused: its final response belongs to the request that holds it.
             with self._lock:
-                self._pending[nonce] = [client, []]
+                in_use = nonce in self._pending
+                if not in_use:
+                    self._pending[nonce] = [client, []]
+            if in_use:
+                client.send(encode_response(_error_response(
+                    nonce, request.command, ApiCommandRequestResult.FAILED,
+                    f"nonce {nonce!r} is already in use by a pending command")))
+                return
         try:
             response = delegate(request)
         except Exception as err:
@@ -268,7 +276,14 @@ class RpcService:
             response = _error_response(
                 nonce, request.command, ApiCommandRequestResult.EXCEPTION,
                 f"{type(err).__name__}: {err}", ApiCommandRequestErrorKind.SYSTEM_ERROR)
-        first = encode_response(response)
+        try:
+            first = encode_response(response)
+        except Exception as err:
+            logger.exception("Local API could not encode the reply to %s: %s", request.command, err)
+            response = _error_response(
+                nonce, request.command, ApiCommandRequestResult.EXCEPTION,
+                f"reply could not be encoded: {type(err).__name__}: {err}", ApiCommandRequestErrorKind.SYSTEM_ERROR)
+            first = encode_response(response)
         if nonce is None:
             client.send(first)
             return

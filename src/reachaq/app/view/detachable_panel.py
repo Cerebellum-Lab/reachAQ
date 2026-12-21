@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 from typing import Optional
 
-from PySide6.QtCore import QObject, QRect, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QSplitter, QVBoxLayout, QWidget
 
@@ -123,6 +123,7 @@ class DetachablePanelHost(QObject):
             self._splitter.setSizes(sizes)
         window = QWidget(None, flags)
         window.setWindowTitle(self._title)
+        window.installEventFilter(self)
         layout = QVBoxLayout(window)
         layout.setContentsMargins(0, 0, 0, 0)
         # Reparent the panel into the new window before discarding the old one,
@@ -136,12 +137,27 @@ class DetachablePanelHost(QObject):
         window.show()
         self._set_state(state)
 
+    def eventFilter(self, watched, event) -> bool:
+        # The operator closing the panel's window (its X, or Alt+F4) docks the
+        # panel. Hiding it would also hide the Expand and Detach buttons, which
+        # live inside the panel, and leave no way back (audit B11-02). Windows
+        # this class closes itself are no longer self._window by then.
+        if (
+            event.type() == QEvent.Type.Close
+            and watched is self._window
+            and self._state is not PanelState.DOCKED
+        ):
+            self._window = None
+            watched.deleteLater()
+            self.collapse()
+        return super().eventFilter(watched, event)
+
     def _discard_window(self) -> None:
         if self._window is None:
             return
-        self._window.close()
-        self._window.deleteLater()
-        self._window = None
+        window, self._window = self._window, None
+        window.close()
+        window.deleteLater()
 
     def _set_state(self, state: PanelState) -> None:
         if state is self._state:

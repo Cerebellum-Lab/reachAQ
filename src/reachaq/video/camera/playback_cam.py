@@ -36,7 +36,9 @@ class PlaybackCam(CameraBase):
     def capture(self) -> Tuple[numpy.ndarray, int]:
         ret, frame = self._video_capture.read()
         if not ret:
-            if self._frame_count == self._video_frame_count:
+            # Any failed read after a frame of this pass is the end of the
+            # file: CAP_PROP_FRAME_COUNT is often only OpenCV's estimate.
+            if self._frame_count > 0:
                 self._video_capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 logger.notice("%s: loop-back to begin file", self._file_name)
                 self._frame_count = 0

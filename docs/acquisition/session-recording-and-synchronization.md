@@ -179,11 +179,53 @@ operation fails.
 **System Mode Stop does not stop the pellet stage.** The pellet board stays
 connected in Idle, so a move, home or pellet sequence still running when you
 press Stop finishes under its acknowledgement deadline. To halt the stage, press
-**STOP** in Hardware Control (it is available whenever the board is connected),
-then Home before continuing. Hardware Control commands are available in Idle
-once the board has finished connecting and homing. If you edit
+**STOP** (see below), then Home before continuing. Hardware Control commands are
+available in Idle once the board has finished connecting and homing. If you edit
 `motor_config.yaml` or `move_config.yaml` in Idle, the next System Mode start
 writes them to the board and **homes the stage** before anything else moves.
+
+## STOP
+
+There are two STOP buttons, and they do the same thing: the red button in the
+small **reachAQ STOP** window, and STOP in Hardware Control.
+
+- **One press makes the stage and the laser safe.**
+  - Every pellet axis stops at once (ESTOP).
+  - The laser is put out the way System Mode's Stop puts it out. The shutters
+    close, any Run Pulse, stim test, protocol stimulus or calibration ramp is
+    cancelled, and the analog output goes to 0 V. It goes through the laser
+    process and takes up to a few seconds.
+- **Afterwards.**
+  - Home the stage before continuing (Hardware Control ▸ Home).
+  - LASER reads Failed, *laser closed by STOP; Refresh Hardware reopens it*.
+    Refresh Hardware, or the next Run, reopens the laser.
+  - A recording in progress is told the laser is gone, as for any other loss
+    of the laser.
+- **The STOP window is always there.**
+  - It stays on top of every reachAQ window, the expanded Laser and Protocol
+    panel included.
+  - It takes clicks while a dialog is open, even when one dialog opens another.
+    The STOP in Hardware Control cannot be pressed while a dialog is open.
+  - It has no close button, and Alt+F4 does nothing. It closes with reachAQ.
+  - It first opens in the bottom-right corner of the main window's screen. Drag
+    it by its title bar; it reopens where you left it. The position is saved
+    once you move it, as `ui/stop_window_position` in the preferences.
+  - It never takes the keyboard focus, so Space or Enter typed elsewhere cannot
+    press it.
+- **Hardware Control stays on screen.**
+  - With a training plan selected, Hardware Control and Hardware Status sit
+    beside the plan's panels.
+  - The expanded Laser and Protocol panel ends above the hardware row.
+- **When the manual commands are disabled.** Home, Set, Load, Send, Retract,
+  Release and Cover are disabled during 3D calibration or DCS, and while a
+  session arms, stops or aborts. Each of these moves the stage or runs the
+  pellet sequence itself, and hovering a button says which one is running.
+  - During a recording the commands stay enabled: Send runs the protocol's
+    trial.
+  - After a click, the commands stay disabled until the command shows as in
+    progress, or for 1 s if it was refused. A double-click sends once.
+- **`reachaq-ctl stage stop` stops the stage only.** It does not touch the
+  laser.
 
 ## Canonical session boundary
 
@@ -260,10 +302,12 @@ After all enabled writers acknowledge closure, ReachAQ validates camera videos i
 parallel. Each `ffprobe` count has a 30-second deadline; a timeout becomes a retained
 source failure rather than entering an unbounded decoder fallback. ReachAQ compares
 the decoded frame count with both the writer-reported count and timestamp rows. A
-count mismatch is a structured warning containing the camera role/serial and
-all three counts. The first writer exception and total writer-error count are
-preserved. An unreadable or zero-frame video marks the source and session
-incomplete, but every file and diagnostic is retained.
+count mismatch is a source failure naming all three counts: frame N of the video
+no longer matches timestamp row N, so the camera and the session are incomplete
+and the operator gets the **Camera recording incomplete** alert. The first writer
+exception and total writer-error count are preserved; writer errors with matching
+counts stay a warning. An unreadable or zero-frame video also marks the source
+and session incomplete. Every file and diagnostic is retained.
 
 Stop also starts a 30-second writer-acknowledgement watchdog. Expiry reports a
 persistent lifecycle/data diagnostic but does not delete files, disconnect hardware,
@@ -888,9 +932,10 @@ host-arrival cross-check under `arrivalPairing`; each holds the `slip` above,
 left out (an empty list when none), and those latches are named in `reason`,
 which on a valid record is a note and not a failure: read `valid`.
 
-Final session JSON/YAML uses `metadataSchemaVersion: 3` (since 2026-11-20; schema 3
-only adds the calibration fields below to schema 2, and readers, the session
-validator included, accept both). It records the animal
+Final session JSON/YAML uses `metadataSchemaVersion: 4` (since v4.2.0, 2026-12-02: cameras
+are camera1..N left to right, with nicknames; see `docs/design/reachx-handoff.md`). Schema 3
+(2026-11-20) only added the calibration fields below to schema 2. Readers, the session
+validator included, accept 2, 3 and 4; v4.2.0 to v4.4.0 refused 4. It records the animal
 snapshot, `counts`, recording completion, stop policy/result, compact hardware
 state at Record, and only hardware entries that changed by finalization. The
 `artifacts` section references the authoritative `alignment.json`,

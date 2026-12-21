@@ -556,3 +556,32 @@ def test_a_settle_that_leaves_no_sample_of_a_step_names_both():
 def test_a_calibration_ramp_takes_a_settle_of_zero_seconds_or_more(settle):
     with pytest.raises(ValueError, match="settle_seconds"):
         _ramp(settle_seconds=settle)
+
+
+
+def _power_curve():
+    from reachaq.device import LaserDiodePowerCurve
+    from reachaq.device.laser import LaserCalibrationPoint
+    return LaserDiodePowerCurve(LaserChannelId.LASER_1, (
+        LaserCalibrationPoint(LaserChannelId.LASER_1, command_volts=0.0, diode_volts=0.0),
+        LaserCalibrationPoint(LaserChannelId.LASER_1, command_volts=5.0, diode_volts=2.0),
+    ))
+
+
+@pytest.mark.parametrize("target", [float("nan"), float("inf")])
+def test_a_power_curve_refuses_a_non_finite_target(target):
+    # B2-07: NaN passed the range check and gave the highest command.
+    with pytest.raises(ValueError, match="finite"):
+        _power_curve().command_for_diode_voltage(target)
+
+
+@pytest.mark.parametrize("field", ["amplitude_volts", "duration_ms", "baseline_ms", "frequency_hz",
+                                   "post_stim_ms"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_pulse_train_refuses_a_non_finite_number(field, value):
+    # B2-11: NaN <= 0 is False, so NaN passed every positivity check.
+    kwargs = dict(channel_id=LaserChannelId.LASER_1, amplitude_volts=1.0, duration_ms=5.0,
+                  pulse_count=2, frequency_hz=10.0)
+    kwargs[field] = value
+    with pytest.raises(ValueError, match=field):
+        LaserPulseTrain(**kwargs)

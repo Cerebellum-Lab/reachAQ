@@ -471,6 +471,39 @@ def test_external_mode_is_not_armed_by_its_press(rig, qapp):
     assert json.loads(requested.context_json)["trigger_mode"] == "external"
 
 
+LONG = LaserPulseProfile("long", 1, 1.0, 50.0, pulse_count=61, frequency_hz=10.0)
+
+
+def test_a_long_train_fires_only_once_the_operator_confirms_it(rig, qapp, monkeypatch):
+    # B12-02, Ben's call: a train pulsing longer than LONG_TRAIN_CONFIRM_SECONDS
+    # (6.05 s here) asks first. Its press arms nothing; the question comes after the click.
+    monkeypatch.setattr(rig.tab, "_selected_profile", lambda: LONG)
+    asked = []
+    rig.tab._ask_long_train = lambda text: asked.append(text) or False
+
+    _press(rig.button)
+    qapp.processEvents()
+    assert rig.panel._operation_thread is None
+    _release(rig.button)
+    qapp.processEvents()
+    assert len(asked) == 1 and "6.05 s" in asked[0]
+    assert AO not in rig.daq.starts and rig.panel._operation_thread is None
+    assert _footer(rig).text() == "Laser 1: long pulse train not fired"
+
+    rig.tab._ask_long_train = lambda text: asked.append(text) or True
+    _press(rig.button)
+    _release(rig.button)
+    _wait_for_the_operation(rig, qapp)
+    assert rig.daq.starts.count(AO) == 1 and len(asked) == 2
+
+    # Confirmed once, the same train arms on its press again, unasked.
+    _press(rig.button)
+    _wait_for_the_arm(rig, qapp)
+    _release(rig.button)
+    _wait_for_the_operation(rig, qapp)
+    assert rig.daq.starts.count(AO) == 2 and len(asked) == 2
+
+
 # ------------------------------------------------ the safety invariants
 
 
@@ -678,3 +711,58 @@ def test_an_arm_that_returns_no_operation_takes_its_amplitude_back(rig, monkeypa
             pulse_train, manual_context=manual_context, start_wait_seconds=2.0)
 
     assert rig.laser.last_command_volts == before
+
+
+# --- audit B7-06: Stop laser cancels the running pulse ----------------------------------
+
+
+def test_stop_laser_shows_only_while_an_operation_runs(rig, qapp):
+    stop = rig.panel._stop_laser_button
+    assert stop.isHidden()
+    rig.daq.block_wait = rig.daq.hold_waits = True
+    _press(rig.button)
+    _wait_for_the_arm(rig, qapp)
+    _release(rig.button)
+
+    assert not stop.isHidden()
+
+    stop.click()
+    _wait_for_the_operation(rig, qapp)
+    assert stop.isHidden()
+
+
+def test_stop_laser_cancels_a_fired_pulse_and_keeps_the_laser_connected(rig, qapp):
+    rig.daq.block_wait = rig.daq.hold_waits = True
+    _press(rig.button)
+    operation = _wait_for_the_arm(rig, qapp)
+    _release(rig.button)
+    assert operation.state is LaserOperationState.TRIGGERED
+
+    QTest.mouseClick(rig.panel._stop_laser_button, Qt.MouseButton.LeftButton)
+    _wait_for_the_operation(rig, qapp)
+
+    assert operation.state is LaserOperationState.CANCELLED
+    assert rig.daq.writes_to(SHUTTER_LINE)[-1] is False
+    assert [write.data for write in rig.daq.writes
+            if write.channels == (AO_LINE,) and write.task != AO][-1] == 0.0
+    assert rig.laser.is_connected
+    requested, cancelled = _manual_events(rig.told)
+    assert (requested.event, cancelled.event) == ("requested", "cancelled")
+
+
+def test_stop_laser_with_no_pulse_of_its_own_closes_the_laser_as_stop_does(rig, qapp, monkeypatch):
+    # An external-mode Run Pulse, a stim test or a ramp: nothing the panel holds can cancel
+    # it alone, so the laser is put out as STOP puts it out.
+    called = threading.Event()
+    monkeypatch.setattr(type(rig.app_model), "stop_laser_for_operator_stop",
+                        lambda _self: called.set())
+    release = threading.Event()
+    rig.panel._start_operation("Running a stim test", lambda: release.wait(5.0))
+    try:
+        QTest.mouseClick(rig.panel._stop_laser_button, Qt.MouseButton.LeftButton)
+
+        assert called.wait(5.0)
+        assert "Refresh Hardware reopens it" in _footer(rig).text()
+    finally:
+        release.set()
+        _wait_for_the_operation(rig, qapp)

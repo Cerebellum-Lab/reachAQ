@@ -35,6 +35,12 @@ prompts and save into the profile library.
 - **New tone** — profile id, frequency, duration.
 - **New auto shift** — the automatic pellet-shift policy.
 
+If `stimulus_profiles.json` cannot be read (written by a newer reachAQ, or
+damaged), the Protocol tab says so and every profile edit is refused, so the file
+is never replaced by the defaults. A copy is kept beside it as
+`stimulus_profiles.unreadable-<date>.json`. Fix or move the file aside, then load
+the configuration again.
+
 A laser pulse profile is not made here. Build it on the **Pulse Builder** tab
 in **Laser Control** — see Part 2. A profile there is the pulse train and
 nothing else; which laser fires it, and how, is chosen later, wherever the
@@ -162,6 +168,9 @@ it appears in the Session protocol dropdown like any other.
 - **Recompiling replaces in place.** The compiled protocol keeps the
   experiment's identifier and its revision increments, so you do not accumulate
   copies.
+- **A compile never replaces a protocol it did not make.** Creating or
+  compiling an experiment is refused when a protocol with the same identifier
+  exists that was not compiled from it. Choose another experiment identifier.
 
 ---
 
@@ -209,12 +218,19 @@ is **Pulse Builder** — every profile is made here, and nowhere else.
   says so: *"Profile 'hot' is 6 V; the builder allows 0..5 V, so it now shows
   5 V"*.
 - The preview plot and the status line under it show the waveform when it is
-  valid, or the reason it is not — for example a pulse width that exceeds the
-  period at the chosen frequency.
+  valid, or the reason it is not — for example a pulse width that is not
+  shorter than the period at the chosen frequency. A pulse as wide as its
+  period would make the whole train one continuous level, so it is refused,
+  here and by Run Pulse and Test stim.
 - **Save profile…** asks for a name only. Reusing an existing profile's name
   saves a new revision of it. Nothing about which laser fires it, or how, is
   asked or stored here. The name `builder-draft` is reserved for the draft and
-  refused.
+  refused. A train that pulses for more than 5 s, from its first pulse's start
+  to its last pulse's end, asks *"Save it?"* first; baseline and post-stim do
+  not count. Run Pulse and Test stim ask *"Fire it?"* the first time they fire
+  such a train, and fire the same train again without asking. Run Pulse arms
+  nothing on that first press: it asks at the release, then arms and fires at
+  once. Protocol trials fire saved profiles without asking.
 - Whatever is on the controls, saved or not, is the **builder draft**. A laser
   tab can fire the draft directly, so you can shape a train and try it without
   saving a revision for every change.
@@ -331,8 +347,8 @@ refused, never as fired. Its time is the host's, taken just before the
 output's start, or as Run Pulse calls the laser controller with *external*,
 so the output starts at or after it. A press that is disarmed fired nothing,
 and is not recorded. A pulse fired while
-no session records is not recorded. Test stim stays refused while a session is
-recording.
+no session records is not recorded. Test stim is refused unless the session is
+Ready: while it records, arms, stops, analyzes or aborts.
 
 Stopping System Mode, or closing reachAQ, while a Run Pulse train is still
 running closes the shutters first, then cancels the train. A cancel, this
@@ -422,7 +438,7 @@ these lines, and this path has not yet been run on its hardware.
 
 Pick a profile in **Profile:**. Then, in the **Test stim** section below Run
 Pulse, pick a route in **Route:** and press **Test stim**. It is available
-once the system is running, and refused while a session records.
+once the system is running, and refused unless the session is Ready.
 
 **Route:** offers:
 
@@ -564,6 +580,23 @@ shutter** holds the PMT shutter open for the ramp. Press **Run Ramp**.
   shutter at the rig - only when that CRITICAL appears and says the output
   may still hold up to the ramp's highest command.
 
+## Stopping a pulse, a stim test or a ramp
+
+While a laser operation runs, a red **Stop laser** button shows on the Laser
+Control status line.
+
+- **A Run Pulse fired from its press (internal mode) is cancelled on its own.**
+  Its shutter closes, its output is aborted and goes back to its minimum, and
+  the laser stays connected. The pulse is recorded as cancelled.
+- **Anything else is stopped the way STOP stops the laser.** This covers an
+  external-mode Run Pulse, Test stim and the calibration ramp. The laser
+  controller closes, which closes the shutters and puts the output at 0 V.
+  LASER then reads Failed until Refresh Hardware or the next Run reopens it.
+
+**STOP**, in the always-on-top STOP window or in Hardware Control, does both:
+it stops the pellet stage and puts the laser out. See the STOP section of
+[session-recording-and-synchronization.md](session-recording-and-synchronization.md).
+
 ## If reachAQ or the laser process dies
 
 The NI laser runs in a laser process of its own. If reachAQ crashes, is
@@ -587,6 +620,7 @@ message.
 | *Laser N: pick a saved profile or the builder draft* | the Profile picker is on *(none)*. |
 | *Laser N: the builder draft is not a valid pulse train; fix it in the Pulse Builder* | the Profile picker is on *(builder draft)* and the draft cannot be generated; the Pulse Builder's status line says why. |
 | *Laser N: profile 'x' is no longer saved; pick a profile* | the picked profile was deleted; the picker has gone back to *(none)*. |
+| *Laser N: long pulse train not fired* | you answered No when asked to confirm a train that pulses for more than 5 s. |
 | *Stim test is refused while a session is recording* | stop the session first. |
 | *Stim test is refused while a trial operation is prepared or active* | a trial is mid-flight. Wait for it. |
 | *Stim test needs the nidaq laser backend; this rig is configured for 'disabled'* | the laser is off in the system configuration. |

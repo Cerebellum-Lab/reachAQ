@@ -117,7 +117,19 @@ def test_act_dispatches_each_mode_without_touching_the_process():
     assert victim.act("sigkill", model=None, operation=None,
                       pause=lambda s: calls.append(("pause", s))) == 3
     victim.act("abort", model=None, operation=None, abort=lambda: calls.append("abort"))
-    assert calls == [("pause", 3600), "abort"]
+    assert calls == [("pause", 1)] * 3600 + ["abort"]
+
+def test_a_signal_mode_victim_whose_parent_died_closes_the_output():
+    # B12-05: sigterm/sigkill slept the hour without the orphan check hang has.
+    closed = []
+    pauses = []
+    orphaned = iter([False, False, True])
+    monkey_model = type("Model", (), {"close": lambda self: closed.append(True)})()
+
+    code = victim.act("sigterm", model=monkey_model, operation=None,
+                      pause=pauses.append, is_orphaned=lambda: next(orphaned))
+
+    assert code == 3 and closed == [True] and pauses == [1, 1, 1]
 
 # Not in the plan's list: the hang mode's SIGTERM ignore and the cue the main
 # thread polls are what the orchestrator's rows lean on, and nothing above runs them.

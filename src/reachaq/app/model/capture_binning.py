@@ -31,9 +31,23 @@ def _number(params: Mapping[str, Any], key: str) -> Optional[float]:
     if value is None or (isinstance(value, str) and value.strip().lower() in {"", "none"}):
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         raise ValueError(f"{key}={value!r} is not a number") from None
+    if not math.isfinite(number):
+        # int(inf) raised OverflowError further on (B5-35).
+        raise ValueError(f"{key}={value!r} is not a number")
+    return number
+
+
+def _binning(params: Mapping[str, Any], key: str) -> Optional[int]:
+    """A binning param as a whole number; a fraction is refused, not truncated (B5-35)."""
+    value = _number(params, key)
+    if value is None:
+        return None
+    if not value.is_integer():
+        raise ValueError(f"{key}={params[key]!r} is not a whole number")
+    return int(value)
 
 
 def _base_offset(params: Mapping[str, Any], axis: str) -> int:
@@ -47,16 +61,15 @@ def _base_offset(params: Mapping[str, Any], axis: str) -> int:
 
 def capture_binning(params: Mapping[str, Any]) -> Optional[int]:
     """The requested capture binning, or None when the base capture is used as is."""
-    value = _number(params, CAPTURE_BINNING_PARAM)
-    return None if value is None else int(value)
+    return _binning(params, CAPTURE_BINNING_PARAM)
 
 
 def base_binning(params: Mapping[str, Any]) -> Optional[int]:
     """The base binning when it is the same in both directions, else None."""
-    hbin, vbin = _number(params, "hbin"), _number(params, "vbin")
+    hbin, vbin = _binning(params, "hbin"), _binning(params, "vbin")
     if hbin is None or vbin is None or hbin != vbin:
         return None
-    return int(hbin)
+    return hbin
 
 
 def capture_factor(params: Mapping[str, Any]) -> int:
@@ -64,7 +77,7 @@ def capture_factor(params: Mapping[str, Any]) -> int:
     binning = capture_binning(params)
     if binning is None:
         return 1
-    hbin, vbin = _number(params, "hbin"), _number(params, "vbin")
+    hbin, vbin = _binning(params, "hbin"), _binning(params, "vbin")
     if hbin is None or vbin is None:
         raise ValueError(f"{CAPTURE_BINNING_PARAM}={binning} needs the base hbin and vbin params")
     if hbin != vbin:

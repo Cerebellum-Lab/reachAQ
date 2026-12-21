@@ -52,9 +52,10 @@ class MouseSetupError(RuntimeError):
 class CameraGeometry:
     """Enough of a camera's image geometry to place a normalized point.
 
-    ``offset_x`` and ``offset_y`` are the sensor origin of a cropped capture, so
-    a profile authored against a full frame still lands correctly when the
-    camera is running a region of interest.
+    ``offset_x`` and ``offset_y`` are the sensor origin of a cropped capture.
+    ``to_pixels`` takes a point normalized to *this* geometry (the cropped view)
+    and gives full-sensor pixels. A point normalized to the full frame does not
+    land correctly in a crop: it is scaled by the crop's width and height.
     """
 
     width: int

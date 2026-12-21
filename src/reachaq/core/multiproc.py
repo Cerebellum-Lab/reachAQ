@@ -73,7 +73,10 @@ class DaemonTimer(threading.Timer):
 
 
 def make_daemon_timer(delay, func, *args, **kwargs):
-    return DaemonTimer(delay, func, *args, **kwargs)
+    # The arguments go to Timer's args and kwargs, not into its own parameters.
+    if args or kwargs:
+        return DaemonTimer(delay, func, args, kwargs)
+    return DaemonTimer(delay, func)
 
 
 def pool_init(log_dict_cfg=None):

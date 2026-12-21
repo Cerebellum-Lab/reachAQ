@@ -870,7 +870,9 @@ class VideoCaptureModel(ObservableObject, ProjectDependentProtocol):
                 if abs(int(val) - val) < 2.0 * float(numpy.finfo(float).eps):
                     val = int(val)
                 value = val
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
+                # OverflowError: "inf" parses as a float with no int; it stays
+                # the text it was, as "nan" does.
                 if str(value).lower() == "true":
                     value = True
                 elif str(value).lower() == "false":

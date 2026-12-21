@@ -199,7 +199,7 @@ def test_make_3d_calibration_uses_the_dialog_choice(monkeypatch):
 
     window = SimpleNamespace(
         _app_model=SimpleNamespace(cameras=tuple(cameras.values()), status=AppModelStatus.IDLE),
-        run_action=_Action(), make_3d_calib_action=_Action(),
+        make_3d_calib_action=_Action(),
         _ask_calibration_cameras=lambda: CalibrationRequest(["right", "stimCam"], "handwritten", False),
         _finish_3d_calib=lambda error, result, prev: asked.append(("finish", error)),
     )
@@ -222,13 +222,13 @@ def test_make_3d_calibration_uses_the_dialog_choice(monkeypatch):
     MainWindow.on_3d_calibrate(window, True)
     assert asked == [([cameras["right"], cameras["stimCam"]], "handwritten"), ("finish", None)]
 
-    # Cancel starts nothing and gives Run and the action back.
+    # Cancel starts nothing and gives the action back.
     asked.clear()
     window._ask_calibration_cameras = lambda: None
     window._app_model.status = AppModelStatus.IDLE
     MainWindow.on_3d_calibrate(window, True)
     assert asked == []
-    assert window.run_action.enabled and not window.make_3d_calib_action.checked
+    assert not window.make_3d_calib_action.checked
     assert window._app_model.status is AppModelStatus.IDLE
 
 

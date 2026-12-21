@@ -23,11 +23,18 @@ class TrainingPlanContent(StackedWidget):
         super().__init__()
         # self.setMaximumHeight(250)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._plan_card_by_plan_id: Dict[str, Tuple[CardWidget, QScrollArea]] = {}
+        # (card, its scroll area, what it shows: _card_contents)
+        self._plan_card_by_plan_id: Dict[str, Tuple[CardWidget, QScrollArea, tuple]] = {}
         self._plans_by_plan_id: Dict[str, TrainingPlan] = {}
         self._phases_by_plan_id: Dict[str, List[QWidget]] = {}
         card = self._empty_card = self._card = CardWidget(title="Protocol")
         self.addWidget(card)
+
+    @staticmethod
+    def _card_contents(plan):
+        """What the plan card shows, so a changed plan under the same id is rebuilt."""
+        return (plan.name, plan.description,
+                tuple((phase.phase_id, phase.name, phase.description) for phase in plan.phases))
 
     @staticmethod
     def _get_phase_widget_name(plan, phase):
@@ -74,10 +81,17 @@ class TrainingPlanContent(StackedWidget):
 
         card_scroll_area = self._plan_card_by_plan_id.get(plan.plan_id)
         if card_scroll_area is not None:
-            card, scroll_area = card_scroll_area
-            logger.debug("Using cache for plan to %s", plan)
-            self._show_training_plan(card, scroll_area, plan)
-            return
+            card, scroll_area, shown = card_scroll_area
+            if shown == self._card_contents(plan):
+                logger.debug("Using cache for plan to %s", plan)
+                self._show_training_plan(card, scroll_area, plan)
+                return
+            # Reloaded under the same id with other phases: the cached card
+            # would list the old ones and could not mark the current phase.
+            logger.debug("Rebuilding the card of plan %s: its phases changed", plan.plan_id)
+            del self._plan_card_by_plan_id[plan.plan_id]
+            self.removeWidget(card)
+            card.deleteLater()
 
         logger.debug("Adding new plan %s with %s phases", plan.plan_id, len(plan.phases))
 
@@ -161,6 +175,6 @@ class TrainingPlanContent(StackedWidget):
                 cur_row += 1
                 cur_col = 0
 
-        self._plan_card_by_plan_id[plan.plan_id] = (card, scroll_area)
+        self._plan_card_by_plan_id[plan.plan_id] = (card, scroll_area, self._card_contents(plan))
         self.addWidget(card)
         self._show_training_plan(card, scroll_area, plan)

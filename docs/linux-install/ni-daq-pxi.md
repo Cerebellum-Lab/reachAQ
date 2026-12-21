@@ -407,7 +407,8 @@ is labelled with both its terminal name and the connector printed on the
 breakout block. **Start monitoring** starts the stream; **Rescan hardware**
 repeats discovery. The application's own input stream is paused while this
 window is open, because both would open tasks on the same lines, and starts
-again by itself when the window closes.
+again by itself when the window closes. Starting System Mode closes the window
+first, so its lines are free for the acquisition.
 
 The bar along the bottom drives one thing at a time, so you can see which line
 moves:

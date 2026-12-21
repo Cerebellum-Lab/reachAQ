@@ -9,6 +9,7 @@ import yaml
 from typing_extensions import Self
 
 from reachaq.core import Offset3DTuple
+from reachaq.core.atomic_file import write_atomically
 from reachaq.core.config_directory import DEFAULT_CONFIG_DIR
 from reachaq.core.logging import get_verbose_logger
 
@@ -170,8 +171,8 @@ class DiamondTriangleOffsetConfig:
         for k, v in d.items():
             if k not in ("version", "calibration_id", "frame"):
                 d[k] = list(v)  # getting yaml type error with Offset3D not natively supported by yaml
-        with path.expanduser().open("w") as fh:
-            yaml.safe_dump(d, fh)
+        # Atomic: a crash part way through leaves the previous calibration whole.
+        write_atomically(path.expanduser(), yaml.safe_dump(d))
 
     def inference_to_motor(self, inference_xyz: Offset3DTuple) -> Offset3DTuple:
         """Transform an inference coordinate to motor corresponding coordinate,

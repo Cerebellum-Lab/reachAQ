@@ -180,3 +180,16 @@ def test_a_short_profile_keeps_the_old_minimum_wait():
     firing = LaserFiring(1, LaserTriggerRoute.HARDWARE_STIM3, "/t", 3, 1000)
 
     assert bench_wait_seconds(make_profile(), firing) == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("status", ["arming", "stopping", "analyzing", "aborting"])
+def test_a_session_that_is_not_ready_refuses_the_test(status):
+    # B5-10: only RECORDING refused, so a pulse could fire while a session
+    # armed or stopped, and land in its NI evidence.
+    reason = refuse_reason(**allowed(recording_status_value=status))
+    assert reason is not None
+    assert status in reason.lower()
+
+
+def test_a_ready_session_allows_the_test():
+    assert refuse_reason(**allowed(recording_status_value="ready")) is None

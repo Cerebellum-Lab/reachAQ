@@ -155,11 +155,12 @@ def _schema_rule(context):
         "manifest": manifest.get("schemaVersion"),
         "metadata": metadata.get("metadataSchemaVersion"),
     }
-    # Metadata schema 3 (2026-11-20) only adds fields to schema 2; both are read.
-    if observed["manifest"] != 1 or observed["metadata"] not in (2, 3):
+    # Metadata schema 3 (2026-11-20) only adds fields to schema 2. Schema 4 (v4.2.0, 2026-12-02)
+    # names cameras camera1..N with nicknames; no rule here reads the camera names.
+    if observed["manifest"] != 1 or observed["metadata"] not in (2, 3, 4):
         return _result(
             "session.schema", "fail", "Unsupported pre-release session schema",
-            expected={"manifest": 1, "metadata": [2, 3]}, observed=observed,
+            expected={"manifest": 1, "metadata": [2, 3, 4]}, observed=observed,
             remediation="Record a new session with the current first-release schema.",
         )
     return _result("session.schema", "pass", "Current session schema is supported")
@@ -1789,9 +1790,15 @@ def _trial_rule(context):
             "pending_analysis_attempts": sum(
                 item.get("outcome") == "pending_analysis" for item in records
             ),
-            "pellets_presented": sum(
-                item.get("send_ack_perf_time") is not None for item in records
-            ),
+            # PelletTrialLedger.count(PRESENTED): logical trials with an
+            # acknowledged attempt that did not end in a hardware error, so a
+            # retried trial counts once.
+            "pellets_presented": len({
+                item.get("trial_id") for item in records
+                if item.get("trial_id") is not None
+                and item.get("send_ack_perf_time") is not None
+                and item.get("outcome") != "hardware_error"
+            }),
             "reaches": sum(int(item.get("reach_count", 0)) for item in records),
             "successful_reaches": sum(
                 int(item.get("success_count", 0)) for item in records

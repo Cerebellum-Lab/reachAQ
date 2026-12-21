@@ -29,6 +29,9 @@ from reachaq.inference.analysis.prepare_jetson_data import (
 
 logger = get_verbose_logger(__name__)
 
+#: x, y and a likelihood of 0 for a part the model does not have.
+_MISSING_PART = numpy.zeros(3)
+
 
 PoseTuple = namedtuple("PoseTuple", ["x", "y"])
 
@@ -1011,9 +1014,12 @@ class PoseAlgorithm:
                     if score >= self._present_threshold:
                         locations_by_cam[cam_idx][elem] = PoseLocation(-1, x, y)
         #
+        # A part the model lacks has index -1: it is missing (no confidence), not the
+        # model's last part.
+        measured = [gpi(p) for p in self._measure_offset_parts]
         raw_3d_loc, locations_3d = self._compute_3d_locations([
             numpy.asarray([
-                [frame[gpi(p)] for p in self._measure_offset_parts]
+                [frame[index] if index >= 0 else _MISSING_PART for index in measured]
                 for frame in frames
             ])
             for frames in selected_cams_frames

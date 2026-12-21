@@ -147,6 +147,28 @@ def test_errors_stay_in_the_dialog_and_nothing_is_saved(qapp, tmp_path):
     assert preferences.animal_metadata_source == ""
 
 
+def test_a_preferences_file_that_cannot_be_written_is_reported_in_the_dialog(qapp, tmp_path):
+    # B11-06: preferences.save() ran outside the try, so its error escaped the Save button.
+    class UnwritablePreferences(Preferences):
+        def save(self):
+            raise OSError("read-only file system")
+
+    sheet = tmp_path / "animals.csv"
+    sheet.write_text(f"Physical Tag,Name,RFID\nM-1,Mouse One,{TAG}\n", encoding="utf-8")
+    dialog = AnimalSourceSetupDialog(
+        UnwritablePreferences(),
+        credentials=CredentialStore(keyring_backend=False, fallback_path=tmp_path / "s.json"),
+    )
+    choose_kind(dialog, "spreadsheet")
+    dialog._field_widgets["path"].setText(str(sheet))
+    dialog.read_columns()
+
+    dialog.save()
+
+    assert dialog.status.text() == "Not saved: read-only file system"
+    assert dialog.result() != dialog.DialogCode.Accepted
+
+
 def test_an_existing_setup_is_shown_again_without_its_secret(qapp, tmp_path):
     preferences = Preferences()
     preferences.animal_metadata_source = (

@@ -419,6 +419,7 @@ def build_report(
     # Every co-visible pair, and each camera against the rest.
     add("stereo_reprojection_rms_px", None, _joint_rms(fit), "sensor px")
     pairs = [(a, b) for a, b in combinations(fitted, 2) if any(a in s and b in s for s in seen)]
+    stereo_checked = False
     for first, second in pairs:
         pair = f"{first}-{second}"
         fx_a, fx_b = fit.cameras[first].K[0, 0], fit.cameras[second].K[0, 0]
@@ -433,6 +434,7 @@ def build_report(
                 warn, fail = (_as_limit(limit) for limit in thresholds[name])
                 metrics.append(Metric(name, pair, None, unit, warn, fail, UNDETERMINED, stereo_note))
             else:
+                stereo_checked = True
                 add(name, pair, value, unit, stereo_note)
     if not pairs:
         # Undetermined, so the pair checks cannot pass.
@@ -484,10 +486,15 @@ def build_report(
     if any(not v.calibrated for v in verdicts.values()):
         statuses.add("warn")  # a 2D-only camera never leaves the calibration a plain pass
     verdict = next((s for s in _STATUS_ORDER if s in statuses), "pass")
-    verdict_note = ""
+    unchecked = []
     if not loo_checked and len(fitted) >= 2:
         where = "with 2 cameras" if len(fitted) == 2 else "for any camera"
-        verdict_note = f"{_VERDICT_WORDS[verdict]}; cross-camera triangulation check not possible {where}"
+        unchecked.append(f"cross-camera triangulation check not possible {where}")
+    if pairs and not stereo_checked:
+        # Every pair's epipolar and square-size checks were undetermined, so no
+        # stereo check entered the verdict either.
+        unchecked.append("stereo checks not possible: no camera pair found a board corner in common")
+    verdict_note = f"{_VERDICT_WORDS[verdict]}; " + "; ".join(unchecked) if unchecked else ""
     return QualityReport(
         created=datetime.now().astimezone().isoformat(timespec="seconds"),
         verdict=verdict,

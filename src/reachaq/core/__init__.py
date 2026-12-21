@@ -265,9 +265,26 @@ def make_decamelize_constructor(cls: Type[ConfigItemCls]):
 
     def constructor(loader: SystemConfigurationLoader, node: yaml.nodes.MappingNode) -> ConfigItemCls:
         content = loader.construct_mapping(node, deep=True)
-        content = humps.decamelize(content)  # decamelize first,
+        # Decamelize this section's own keys only: the representer camelizes only
+        # those, so plain dicts and lists inside (camera params, channel names)
+        # come back as they were written.
+        written_names = {
+            (humps.decamelize(key) if isinstance(key, str) else key): key
+            for key in content
+        }
+        content = {
+            (humps.decamelize(key) if isinstance(key, str) else key): value
+            for key, value in content.items()
+        }
         # "decamelized" names are here after checked against field names
-        if loader.safe_load:
+        if not loader.safe_load:
+            names = {f.name for f in dataclasses.fields(cls)}
+            unknown = sorted(str(written_names[k]) for k in content if k not in names)
+            if unknown:
+                raise ValueError(
+                    f"{cls.__qualname__}: unknown setting(s) {', '.join(unknown)} "
+                    f"(a typo, or a setting from a newer reachAQ)")
+        else:
             names = [f.name for f in dataclasses.fields(cls)]
             before_count = len(content)
             before_s = set(content)

@@ -83,3 +83,14 @@ def test_missing_pellet_retry_does_not_require_intertrial_analysis():
 def test_invalid_operator_values_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         SessionControlConfiguration(**kwargs)
+
+
+@pytest.mark.parametrize("changes", [
+    {"duration_limit_seconds": float("nan")},
+    {"stop_drain_timeout_seconds": float("nan")},
+    {"stop_drain_timeout_seconds": float("inf")},
+])
+def test_non_finite_session_stop_settings_are_refused(changes):
+    # The same rule as SessionStopConfiguration (B5-32).
+    with pytest.raises(ValueError):
+        SessionControlConfiguration(**changes)

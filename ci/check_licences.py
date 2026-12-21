@@ -16,9 +16,13 @@ unidentified distribution matches is stale and also fails the check. That
 covers a package that is gone, and one whose metadata now names a licence that
 needs no exception, as an LGPL or permissive licence does. LGPL is allowed.
 
-Licence expressions are not parsed. Classification is first-match in the order
-AGPL, then LGPL, then GPL, so an expression such as "LGPL-2.1-only AND
-GPL-3.0-only" classifies as LGPL.
+An SPDX licence expression is parsed: AND takes the stricter side, OR the more
+permissive, AND binds tighter than OR, and parentheses group. So "LGPL-2.1-only
+AND GPL-3.0-only" is GPL and fails, while PySide6's "LGPL-3.0-only OR
+GPL-2.0-only OR GPL-3.0-only" is LGPL and passes. Only the upper-case SPDX
+operators count: free text such as "GPL v2 or later" is a single term. Each
+term, and any text with no operator, is classified first-match in the order
+AGPL, then LGPL, then GPL, then permissive.
 
 Usage, from the repository root:
     python -m ci.check_licences --allowlist .github/licence-allowlist.txt
@@ -50,10 +54,81 @@ _PERMISSIVE = re.compile(
 )
 
 
+# From most permissive to strictest: an OR takes the lowest of its sides, an AND the highest.
+_STRICTNESS = ("permissive", "LGPL", "unknown", "GPL", "AGPL")
+# SPDX operators are upper case; "or later" in free text is not one.
+_OPERATOR = re.compile(r"(?<!\S)(?:AND|OR)(?!\S)")
+_EXPRESSION_TOKEN = re.compile(r"\(|\)|[^\s()]+")
+# The parts _licence_text joins.
+_PART_SEPARATOR = " | "
+
+
 def classify_licence(text: str | None) -> str:
     """Return "AGPL", "LGPL", "GPL", "permissive", "none" or "unknown"."""
     if text is None or not text.strip():
         return "none"
+    parts = text.split(_PART_SEPARATOR)
+    if not any(_OPERATOR.search(part) for part in parts):
+        return _classify_term(text)
+    # Several declarations: the first, in the order a term is matched, wins, as
+    # for text with no expression in it.
+    flags = {_classify_expression(part) if _OPERATOR.search(part) else _classify_term(part)
+             for part in parts}
+    for flag in ("AGPL", "LGPL", "GPL", "permissive"):
+        if flag in flags:
+            return flag
+    return "unknown"
+
+
+def _classify_expression(text: str) -> str:
+    """Classify an SPDX expression; a malformed one is classified as one term."""
+    tokens = _EXPRESSION_TOKEN.findall(text)
+    position = 0
+
+    def term() -> str:
+        nonlocal position
+        if position < len(tokens) and tokens[position] == "(":
+            position += 1
+            flag = disjunction()
+            if position >= len(tokens) or tokens[position] != ")":
+                raise ValueError("unbalanced parenthesis")
+            position += 1
+            return flag
+        words = []
+        while position < len(tokens) and tokens[position] not in ("(", ")", "AND", "OR"):
+            words.append(tokens[position])  # "X WITH exception" stays one term
+            position += 1
+        if not words:
+            raise ValueError("missing licence")
+        return _classify_term(" ".join(words))
+
+    def conjunction() -> str:
+        nonlocal position
+        flags = [term()]
+        while position < len(tokens) and tokens[position] == "AND":
+            position += 1
+            flags.append(term())
+        return max(flags, key=_STRICTNESS.index)
+
+    def disjunction() -> str:
+        nonlocal position
+        flags = [conjunction()]
+        while position < len(tokens) and tokens[position] == "OR":
+            position += 1
+            flags.append(conjunction())
+        return min(flags, key=_STRICTNESS.index)
+
+    try:
+        flag = disjunction()
+        if position != len(tokens):
+            raise ValueError("trailing tokens")
+    except ValueError:
+        return _classify_term(text)
+    return flag
+
+
+def _classify_term(text: str) -> str:
+    """First-match: AGPL, LGPL, GPL, permissive, else unknown."""
     lowered = text.lower()
     if _AGPL.search(lowered):
         return "AGPL"

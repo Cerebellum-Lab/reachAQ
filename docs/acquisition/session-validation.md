@@ -15,6 +15,8 @@ Profiles:
 - `--quick`: publication identity, critical parsing, required enabled sources,
   stored counts, manifest values, and the camera/NI frame anchor; automatically
   queued after successful Stop and atomically written to `validation/quick.json`.
+  If a manual validation is still running then, the automatic quick waits and
+  starts when that one ends or is cancelled (only the newest waits).
 - `--fast` (CLI default): schemas, merged frame ledger, summarized NI coverage,
   event/frame associations, board time, tone/laser/stim evidence, and trial/
   protocol lifecycle without decoding every frame or scanning every NI sample.

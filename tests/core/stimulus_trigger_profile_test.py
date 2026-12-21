@@ -258,3 +258,21 @@ def test_profile_record_carries_the_sampling_algorithm():
         "first_reach",
         "pre_reveal_100",
     ]
+
+
+@pytest.mark.parametrize("offset", [float("inf"), float("-inf"), float("nan")])
+def test_a_non_finite_offset_is_refused_as_a_value_error(offset):
+    # int(inf) raises OverflowError; the profile reports it like any bad offset (B5-14).
+    with pytest.raises(ValueError, match="integer milliseconds"):
+        normalize_profile([{"category_id": "a", "trigger": "Tone 2",
+                            "percentage": 100.0, "offset_ms": offset}])
+
+
+@pytest.mark.parametrize("enabled", ["false", "true", 0, 1, None])
+def test_a_category_enabled_flag_must_be_true_or_false(enabled):
+    # bool("false") is True: a hand-edited string enabled a category (B5-15).
+    with pytest.raises(ValueError, match="enabled must be true or false"):
+        normalize_profile([{"category_id": "a", "trigger": "Tone 2",
+                            "percentage": 100.0, "enabled": enabled}])
+    with pytest.raises(ValueError, match="enabled must be true or false"):
+        StimulusTriggerCategory(category_id="a", trigger="Tone 2", enabled=enabled)

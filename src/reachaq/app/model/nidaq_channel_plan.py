@@ -182,9 +182,15 @@ def trigger_readback_refusal(
             "(port0/lineN); a PFI terminal, an output or a counter cannot be "
             "streamed"
         )
-    if terminal in outputs:
-        return f"{subject} is {outputs[terminal]}"
+    by_key = {terminal_key(output): role for output, role in outputs.items()}
+    if terminal_key(terminal) in by_key:
+        return f"{subject} is {by_key[terminal_key(terminal)]}"
     return ""
+
+
+def terminal_key(terminal: str) -> str:
+    """A terminal as NI-DAQmx reads it: without a leading slash, in any case."""
+    return str(terminal or "").strip().lstrip("/").lower()
 
 
 def trigger_readback_refusals(laser: LaserSystemConfiguration) -> Tuple[str, ...]:
@@ -224,18 +230,18 @@ def build_nidaq_acquisition_configuration(
                 f"NI-DAQ acquisition role {channel.name!r} maps to both "
                 f"{existing.physical_channel!r} and {channel.physical_channel!r}"
             )
-        if channel.physical_channel in mapped_physical_channels:
+        if terminal_key(channel.physical_channel) in mapped_physical_channels:
             owner = next(
                 item.name
                 for item in mapped.values()
-                if item.physical_channel == channel.physical_channel
+                if terminal_key(item.physical_channel) == terminal_key(channel.physical_channel)
             )
             raise ValueError(
                 f"NI-DAQ physical channel {channel.physical_channel!r} is assigned "
                 f"to both {owner!r} and {channel.name!r}"
             )
         mapped[channel.name] = channel
-        mapped_physical_channels.add(channel.physical_channel)
+        mapped_physical_channels.add(terminal_key(channel.physical_channel))
 
     configured_by_physical = {
         channel.physical_channel: channel
