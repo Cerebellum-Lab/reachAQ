@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -59,7 +60,11 @@ from reachaq.app.view.compact_panel import (
     field_grid,
     form_label,
 )
-from reachaq.app.view.pulse_builder_tab import DRAFT_PROFILE_ID, PulseBuilderTab
+from reachaq.app.view.pulse_builder_tab import (
+    DRAFT_PROFILE_ID,
+    PulseBuilderTab,
+    long_train_warning,
+)
 from reachaq.app.view.stream_graph_style import (
     StreamGraphLegend,
     color_code_checkbox,
@@ -195,12 +200,16 @@ class _RunPulsePress:
     _RUN_PULSE_ARM_CAP_S.
     """
 
-    def __init__(self, pulse_train=None, manual_context=None, refusal: str = ""):
+    def __init__(self, pulse_train=None, manual_context=None, refusal: str = "",
+                 confirm: bool = False):
         self.pulse_train = pulse_train
         self.manual_context = manual_context
         #: Why no pulse could be made of the pick; shown at the click, as
         #: before Run Pulse armed on its press.
         self.refusal = refusal
+        #: A long train not confirmed yet: the press arms nothing, and the click
+        #: asks before it fires (B12-02).
+        self.confirm = confirm
         self._lock = threading.Lock()
         #: The ArmedManualPulse, once armed.
         self._handle = None
@@ -216,7 +225,7 @@ class _RunPulsePress:
     def is_live(self) -> bool:
         """Arming or armed, and neither clicked nor let go of."""
         with self._lock:
-            return not (self.refusal or self._ended or self._let_go
+            return not (self.refusal or self.confirm or self._ended or self._let_go
                         or self._clicked_at is not None)
 
     def click(self):
@@ -400,6 +409,8 @@ class _LaserChannelTab(QWidget):
         #: The press whose pulse is the panel's running operation, until it ends: what
         #: Stop laser cancels (cancel_running_pulse).
         self._operation_press: Optional[_RunPulsePress] = None
+        #: The last long train the operator confirmed, fired again unasked (B12-02).
+        self._confirmed_long_train = None
         self._controls_can_edit = True
         self._trace_streaming = False
         #: What the latest pulse, ramp or Clear did, shown after the stream state.
@@ -1237,6 +1248,10 @@ class _LaserChannelTab(QWidget):
         except Exception as exc:
             self._press = _RunPulsePress(refusal=str(exc) or exc.__class__.__name__)
             return
+        if self._long_train_unconfirmed(self._selected_profile()):
+            # Nothing is armed: a dialog mid-press would end the press. The click asks.
+            self._press = _RunPulsePress(confirm=True)
+            return
         press = _RunPulsePress(pulse_train, manual_context)
         self._press = press
         laser = self._app_model.laser
@@ -1271,6 +1286,11 @@ class _LaserChannelTab(QWidget):
             return
         if press.refusal:
             self._set_parent_status(press.refusal, True)
+            return
+        if press.confirm:
+            # Released: the question is safe to ask now, and Run Pulse then arms
+            # and starts at once, as in external mode.
+            self._run_pulse()
             return
         action, value = press.click()
         if action == "fire":
@@ -1349,6 +1369,8 @@ class _LaserChannelTab(QWidget):
             pulse_train, manual_context = self._validated_pulse()
         except Exception as exc:
             self._set_parent_status(str(exc) or exc.__class__.__name__, True)
+            return
+        if not self._long_train_confirmed(self._selected_profile()):
             return
 
         def operation():
@@ -1498,10 +1520,34 @@ class _LaserChannelTab(QWidget):
             return None if self._draft_provider is None else self._draft_provider()
         return self._app_model.laser_profile(profile_id) if profile_id else None
 
+    def _long_train_unconfirmed(self, profile) -> bool:
+        """A train past LONG_TRAIN_CONFIRM_SECONDS that the operator has not confirmed."""
+        return bool(long_train_warning(profile)) and profile != self._confirmed_long_train
+
+    def _ask_long_train(self, warning: str) -> bool:
+        answer = QMessageBox.question(
+            self, "Long pulse train", f"{warning}\n\nFire it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _long_train_confirmed(self, profile) -> bool:
+        """Whether `profile` may fire: short, already confirmed, or confirmed now (B12-02)."""
+        if not self._long_train_unconfirmed(profile):
+            return True
+        if not self._ask_long_train(long_train_warning(profile)):
+            self._set_parent_status(
+                f"Laser {self._channel.channel_id.value}: long pulse train not fired", True)
+            return False
+        self._confirmed_long_train = profile
+        return True
+
     def _run_stim_test(self) -> None:
         profile = self._selected_profile()
         if profile is None:
             self._set_parent_status(self._profile_refusal(), True)
+            return
+        if not self._long_train_confirmed(profile):
             return
         channel_id = int(self._channel.channel_id.value)
         route = self._stim_route.currentData()
@@ -1630,10 +1676,11 @@ class _LaserChannelTab(QWidget):
             )
         if pulse_train.pulse_count > 1:
             period_ms = 1000.0 / pulse_train.frequency_hz
-            if pulse_train.duration_ms > period_ms:
+            # As wide as its period, the train is one continuous level (B12-02).
+            if pulse_train.duration_ms >= period_ms:
                 raise ValueError(
-                    f"laser pulse duration {pulse_train.duration_ms:g} ms exceeds pulse period "
-                    f"{period_ms:g} ms at {pulse_train.frequency_hz:g} Hz"
+                    f"laser pulse duration {pulse_train.duration_ms:g} ms must be shorter than "
+                    f"the {period_ms:g} ms pulse period at {pulse_train.frequency_hz:g} Hz"
                 )
 
 

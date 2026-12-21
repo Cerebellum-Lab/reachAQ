@@ -8,7 +8,9 @@ from PySide6.QtWidgets import QApplication, QSizePolicy  # noqa: E402
 from reachaq.app.model.trial_action import LaserPulseProfile  # noqa: E402
 from reachaq.app.view.pulse_builder_tab import (  # noqa: E402
     DRAFT_PROFILE_ID,
+    LONG_TRAIN_CONFIRM_SECONDS,
     PulseBuilderTab,
+    long_train_warning,
     preview_points,
     pulse_shape_refusal,
 )
@@ -202,6 +204,51 @@ def test_the_shape_check_names_the_period():
     profile = LaserPulseProfile("p", 1, 1.0, 30.0, pulse_count=2, frequency_hz=50.0)
 
     assert "20 ms period" in pulse_shape_refusal(profile)
+
+
+def test_a_pulse_as_wide_as_its_period_is_refused():
+    # B12-02: width = period passed, and gave one continuous level for the whole train.
+    profile = LaserPulseProfile("p", 1, 1.0, 100.0, pulse_count=6, frequency_hz=10.0)
+
+    assert "100 ms period" in pulse_shape_refusal(profile)
+    assert pulse_shape_refusal(
+        LaserPulseProfile("p", 1, 1.0, 99.0, pulse_count=6, frequency_hz=10.0)) == ""
+
+
+def test_a_train_longer_than_the_threshold_is_flagged_by_its_pulsing_time():
+    # 600 pulses typed for 6, at 10 Hz and 50 ms: about 60 s of pulsing.
+    long = LaserPulseProfile("p", 1, 1.0, 50.0, pulse_count=600, frequency_hz=10.0)
+    short = LaserPulseProfile("p", 1, 1.0, 50.0, pulse_count=6, frequency_hz=10.0,
+                              baseline_ms=60000.0)
+
+    assert LONG_TRAIN_CONFIRM_SECONDS == 5.0
+    assert "59.95 s" in long_train_warning(long)
+    assert long_train_warning(short) == ""  # baseline is at rest, not pulsing
+
+
+def test_saving_a_long_train_asks_first(qapp, app_model, monkeypatch):
+    saved = []
+
+    def save(_self, **values):
+        saved.append(values)
+        return LaserPulseProfile(revision=1, **values)
+
+    monkeypatch.setattr(type(app_model), "save_laser_profile", save)
+    tab, statuses = builder(app_model)
+    tab._duration_ms.setValue(50.0)
+    tab._pulse_count.setValue(600)
+    tab._frequency_hz.setValue(10.0)
+    tab._ask_profile_name = lambda _suggested: "long"
+    asked = []
+    tab._ask_long_train = lambda text: asked.append(text) or False
+
+    tab._save()
+    assert saved == [] and len(asked) == 1
+    assert statuses[-1][1] is True
+
+    tab._ask_long_train = lambda text: True
+    tab._save()
+    assert [values["profile_id"] for values in saved] == ["long"]
 
 
 def test_the_preview_plot_follows_its_panel(qapp, app_model):

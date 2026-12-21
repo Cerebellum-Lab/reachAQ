@@ -38,18 +38,43 @@ from reachaq.app.view.compact_panel import (
 #: The identifier the builder draft is fired under.
 DRAFT_PROFILE_ID = "builder-draft"
 _PROFILE_SELECTOR_TOOLTIP = "Load a saved profile into the builder"
+#: A train that pulses for longer than this, first pulse start to last pulse end,
+#: asks for confirmation before it is saved or fired by hand (B12-02). A train
+#: typed with 600 pulses for 6 at 10 Hz pulses for a minute.
+LONG_TRAIN_CONFIRM_SECONDS = 5.0
 
 
 def pulse_shape_refusal(profile: LaserPulseProfile) -> str:
     """Why this train cannot be generated, or empty."""
     if profile.pulse_count > 1 and profile.frequency_hz:
         period_ms = 1000.0 / profile.frequency_hz
-        if profile.pulse_duration_ms > period_ms:
+        # A pulse as wide as its period leaves no low between pulses: the whole
+        # train would be one continuous level (B12-02).
+        if profile.pulse_duration_ms >= period_ms:
             return (
-                f"Pulse width {profile.pulse_duration_ms:g} ms exceeds the "
+                f"Pulse width {profile.pulse_duration_ms:g} ms must be shorter than the "
                 f"{period_ms:g} ms period at {profile.frequency_hz:g} Hz"
             )
     return ""
+
+
+def pulsing_seconds(profile: LaserPulseProfile) -> float:
+    """From the first pulse's start to the last pulse's end; baseline and post-stim are at rest."""
+    seconds = profile.pulse_duration_ms / 1000.0
+    if profile.pulse_count > 1 and profile.frequency_hz:
+        seconds += (profile.pulse_count - 1) / profile.frequency_hz
+    return seconds
+
+
+def long_train_warning(profile: LaserPulseProfile) -> str:
+    """What to ask before a train longer than LONG_TRAIN_CONFIRM_SECONDS, or empty."""
+    seconds = pulsing_seconds(profile)
+    if seconds <= LONG_TRAIN_CONFIRM_SECONDS:
+        return ""
+    return (
+        f"This train pulses for {seconds:.4g} s ({profile.summary()}), longer than "
+        f"{LONG_TRAIN_CONFIRM_SECONDS:g} s."
+    )
 
 
 def preview_points(profile: LaserPulseProfile, rest_volts: float = 0.0) -> Tuple[list, list]:
@@ -330,10 +355,21 @@ class PulseBuilderTab(QWidget):
             f"Delete laser profile {profile_id!r}? Protocols that use it refuse the delete.")
         return answer == QMessageBox.StandardButton.Yes
 
+    def _ask_long_train(self, warning: str) -> bool:
+        answer = QMessageBox.question(
+            self, "Long pulse train", f"{warning}\n\nSave it?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
+
     def _save(self) -> None:
         draft = self.draft_profile()
         if draft is None:
             self._set_status(self._preview_status.text() or "The pulse train is not valid", True)
+            return
+        warning = long_train_warning(draft)
+        if warning and not self._ask_long_train(warning):
+            self._set_status("Long pulse train not saved", True)
             return
         name = self._ask_profile_name(self._profile_selector.currentData() or "pulse")
         if name is None:

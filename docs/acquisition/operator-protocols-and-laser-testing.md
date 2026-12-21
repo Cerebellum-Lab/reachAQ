@@ -218,12 +218,19 @@ is **Pulse Builder** — every profile is made here, and nowhere else.
   says so: *"Profile 'hot' is 6 V; the builder allows 0..5 V, so it now shows
   5 V"*.
 - The preview plot and the status line under it show the waveform when it is
-  valid, or the reason it is not — for example a pulse width that exceeds the
-  period at the chosen frequency.
+  valid, or the reason it is not — for example a pulse width that is not
+  shorter than the period at the chosen frequency. A pulse as wide as its
+  period would make the whole train one continuous level, so it is refused,
+  here and by Run Pulse and Test stim.
 - **Save profile…** asks for a name only. Reusing an existing profile's name
   saves a new revision of it. Nothing about which laser fires it, or how, is
   asked or stored here. The name `builder-draft` is reserved for the draft and
-  refused.
+  refused. A train that pulses for more than 5 s, from its first pulse's start
+  to its last pulse's end, asks *"Save it?"* first; baseline and post-stim do
+  not count. Run Pulse and Test stim ask *"Fire it?"* the first time they fire
+  such a train, and fire the same train again without asking. Run Pulse arms
+  nothing on that first press: it asks at the release, then arms and fires at
+  once. Protocol trials fire saved profiles without asking.
 - Whatever is on the controls, saved or not, is the **builder draft**. A laser
   tab can fire the draft directly, so you can shape a train and try it without
   saving a revision for every change.
@@ -613,6 +620,7 @@ message.
 | *Laser N: pick a saved profile or the builder draft* | the Profile picker is on *(none)*. |
 | *Laser N: the builder draft is not a valid pulse train; fix it in the Pulse Builder* | the Profile picker is on *(builder draft)* and the draft cannot be generated; the Pulse Builder's status line says why. |
 | *Laser N: profile 'x' is no longer saved; pick a profile* | the picked profile was deleted; the picker has gone back to *(none)*. |
+| *Laser N: long pulse train not fired* | you answered No when asked to confirm a train that pulses for more than 5 s. |
 | *Stim test is refused while a session is recording* | stop the session first. |
 | *Stim test is refused while a trial operation is prepared or active* | a trial is mid-flight. Wait for it. |
 | *Stim test needs the nidaq laser backend; this rig is configured for 'disabled'* | the laser is off in the system configuration. |

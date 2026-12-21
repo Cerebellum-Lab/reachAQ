@@ -471,6 +471,39 @@ def test_external_mode_is_not_armed_by_its_press(rig, qapp):
     assert json.loads(requested.context_json)["trigger_mode"] == "external"
 
 
+LONG = LaserPulseProfile("long", 1, 1.0, 50.0, pulse_count=61, frequency_hz=10.0)
+
+
+def test_a_long_train_fires_only_once_the_operator_confirms_it(rig, qapp, monkeypatch):
+    # B12-02, Ben's call: a train pulsing longer than LONG_TRAIN_CONFIRM_SECONDS
+    # (6.05 s here) asks first. Its press arms nothing; the question comes after the click.
+    monkeypatch.setattr(rig.tab, "_selected_profile", lambda: LONG)
+    asked = []
+    rig.tab._ask_long_train = lambda text: asked.append(text) or False
+
+    _press(rig.button)
+    qapp.processEvents()
+    assert rig.panel._operation_thread is None
+    _release(rig.button)
+    qapp.processEvents()
+    assert len(asked) == 1 and "6.05 s" in asked[0]
+    assert AO not in rig.daq.starts and rig.panel._operation_thread is None
+    assert _footer(rig).text() == "Laser 1: long pulse train not fired"
+
+    rig.tab._ask_long_train = lambda text: asked.append(text) or True
+    _press(rig.button)
+    _release(rig.button)
+    _wait_for_the_operation(rig, qapp)
+    assert rig.daq.starts.count(AO) == 1 and len(asked) == 2
+
+    # Confirmed once, the same train arms on its press again, unasked.
+    _press(rig.button)
+    _wait_for_the_arm(rig, qapp)
+    _release(rig.button)
+    _wait_for_the_operation(rig, qapp)
+    assert rig.daq.starts.count(AO) == 2 and len(asked) == 2
+
+
 # ------------------------------------------------ the safety invariants
 
 
