@@ -55,6 +55,7 @@ def main():
             from reachaq.simulation.sim_home import prepare_simulation
             simulation = prepare_simulation(args)
             instance_lock = simulation.instance_lock  # noqa: F841 - held until exit
+            rig_lock = simulation.rig_lock  # noqa: F841 - held until exit
         else:
             instance_lock = acquire_instance_lock()  # noqa: F841 - held until exit
     except AlreadyRunning as err:

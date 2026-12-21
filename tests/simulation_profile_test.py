@@ -58,8 +58,9 @@ def _parse(*argv):
 def _prepare(args):
     """prepare_simulation for a test that does not hold the run: its lock is let go."""
     run = prepare_simulation(args)
-    if run.instance_lock is not None:
-        run.instance_lock.close()
+    for lock in (run.instance_lock, run.rig_lock):
+        if lock is not None:
+            lock.close()
     return run
 
 
@@ -222,7 +223,35 @@ def test_run_holds_the_home_lock_and_a_second_run_writes_nothing(home, tmp_path)
         assert _files(sim) == before and run.config_path.read_text() == "held"
     finally:
         run.instance_lock.close()
+        run.rig_lock.close()
     acquire_instance_lock(run.lock_path).close()  # released with the handle
+
+
+@needs_flock
+def test_a_simulation_refuses_to_start_while_the_live_app_runs(home, tmp_path):
+    # B10-10, Ben's call: the two share the rig's lock, so they never open the same
+    # cameras or write the same configuration side by side.
+    sim = tmp_path / "sim"
+    live = acquire_instance_lock()
+    try:
+        with pytest.raises(AlreadyRunning):
+            prepare_simulation(_parse("--sim-home", sim.as_posix()))
+        assert not sim.exists()
+    finally:
+        live.close()
+
+
+@needs_flock
+def test_the_live_app_refuses_to_start_while_a_simulation_runs(home, tmp_path):
+    run = prepare_simulation(_parse("--sim-home", (tmp_path / "sim").as_posix()))
+    try:
+        assert run.rig_lock is not None
+        with pytest.raises(AlreadyRunning):
+            acquire_instance_lock()
+    finally:
+        run.instance_lock.close()
+        run.rig_lock.close()
+    acquire_instance_lock().close()  # released with the simulation's handle
 
 
 def test_the_rig_settings_folder_is_refused_as_the_sim_home(home, tmp_path, monkeypatch):

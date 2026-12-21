@@ -25,8 +25,8 @@ error and the application runs without the API.
 
 ## Finding an instance
 
-Each instance listens on a port the OS picks, so two instances on one host (a
-`--simulate` run beside the rig's, say) never collide. While it listens, the
+Each instance listens on a port the OS picks, so two instances on one host
+never collide. While it listens, the
 service writes `instance-<pid>.json` to the discovery directory and removes it
 on stop:
 

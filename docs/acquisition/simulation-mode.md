@@ -26,10 +26,11 @@ them, run `git lfs checkout` first; the simulation refuses to start from pointer
 | `--sim-reset` | Regenerate the home's configuration, preferences, motor files and calibration. Without it they are generated on first run only, so edits made in the app persist. |
 
 `-c` and `--preferences-file` still work; given, they replace the home's files.
-A simulation never reads or writes `~/reachAQ`, the operator's preferences
-or the rig's instance lock. It takes its own lock, `<home>/app.lock`, so it can
-run beside the rig's instance, and a second simulation on the same home exits
-with status 3.
+A simulation never reads or writes `~/reachAQ` or the operator's preferences.
+It takes the rig's instance lock as well as its own, `<home>/app.lock`, so it
+never runs beside the live app: a simulation started while the app runs, the
+app started while a simulation runs, and a second simulation all exit with
+status 3.
 
 The sim home:
 
@@ -58,8 +59,8 @@ The variables are `REACHAQ_SIMULATION=1`, `REACHAQ_SIM_BUS`, `REACHAQ_SIM_EPOCH`
 flag rather than setting them by hand: by hand, the configuration, preferences,
 data and lock are not moved into a sim home.
 
-The local API listens on its own OS-picked port, so a simulation runs beside
-the rig's instance without taking its API, and its discovery record says
+The local API listens on its own OS-picked port, and a simulation's discovery
+record says
 `"simulated": true`. Connect with `ApiClient(simulated=True)`
 ([local-api.md](local-api.md#finding-an-instance)).
 
