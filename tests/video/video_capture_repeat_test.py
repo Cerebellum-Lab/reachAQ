@@ -1,13 +1,22 @@
 import argparse
+import ctypes
 import logging
+import tempfile
 import time
-from multiprocessing import Queue, Value
+from multiprocessing import Array, Queue, Value
 
 import pytest
 
-from reachaq.video import VideoCapture, CaptureCommandKind, CaptureCameraAttrs, CaptureAttrs
+from reachaq.video import (
+    VideoCapture,
+    CaptureCommandKind,
+    CaptureCameraAttrs,
+    CaptureAttrs,
+    VideoRecordMode,
+    VideoRecordProperties,
+)
 from reachaq.core.capture import CaptureProcessStatus
-from reachaq.core import clear_queue
+from reachaq.core import ProjectInfo, clear_queue
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger('reachaq').setLevel(logging.DEBUG)
@@ -41,11 +50,13 @@ def wait_for_status(status: Value, expected: CaptureProcessStatus, timeout: int)
 
 
 @pytest.mark.functional
-def test_video_capture_process(camera_url: str, iterations: int, capture_duration: int):
+def test_video_capture_process(camera_url: str, iterations: int, capture_duration: int,
+                               project_info: ProjectInfo):
     cmd_queue = Queue()
     image_queue = Queue()
     status = Value("i", CaptureProcessStatus.UNKNOWN)
     frame = Value("i", 0)
+    errors = Array(ctypes.c_char, bytes(512))
 
     count = 0
 
@@ -55,15 +66,19 @@ def test_video_capture_process(camera_url: str, iterations: int, capture_duratio
         camera = CaptureCameraAttrs(name="test", url=camera_url)
 
         attrs = CaptureAttrs(command_queue=cmd_queue, status=status, image_queue=image_queue, camera=camera,
-                             frame=frame, errors=None)
+                             frame=frame, errors=errors)
 
-        process = VideoCapture(attrs)
+        # The record thread ends at once without a valid project, and the
+        # capture process fails as soon as it sees that thread dead. The app
+        # always passes the session's project; pass one here too.
+        record = VideoRecordProperties(project_info=project_info, record_mode=VideoRecordMode.NONE)
+        process = VideoCapture(attrs, record_properties=record, project_info=project_info)
 
         assert status.value == CaptureProcessStatus.INITIALIZED
 
         process.start()
 
-        assert wait_for_status(status, CaptureProcessStatus.RUNNING, timeout=4)
+        assert wait_for_status(status, CaptureProcessStatus.RUNNING, timeout=4), errors.value
 
         cmd_queue.put((CaptureCommandKind.ENABLE_CAPTURE, None))
 
@@ -73,9 +88,11 @@ def test_video_capture_process(camera_url: str, iterations: int, capture_duratio
 
         time.sleep(0.25)
 
+        assert frame.value > 0, "no frames captured"
+
         cmd_queue.put((CaptureCommandKind.TERMINATE, None))
 
-        assert wait_for_status(status, CaptureProcessStatus.TERMINATED, timeout=4)
+        assert wait_for_status(status, CaptureProcessStatus.TERMINATED, timeout=4), errors.value
 
         clear_queue(image_queue)
 
@@ -101,4 +118,5 @@ if __name__ == '__main__':
 
     args = parser.parse_args()
 
-    test_video_capture_process(args.cameraurl, args.iterations, args.duration)
+    with tempfile.TemporaryDirectory() as root:
+        test_video_capture_process(args.cameraurl, args.iterations, args.duration, ProjectInfo(root=root))
