@@ -125,6 +125,11 @@ class _Device:
         """(address, ``PWM_SET`` channel) of each duty 0 sent."""
         return [call.args[:2] for call in self.jc.PwmSet.call_args_list if call.args[2] == 0]
 
+    @property
+    def ttl_writes(self):
+        """(address, GPIO index, level) of each ``GPIO_WRITE`` sent."""
+        return [(call.args[0], call.args[2], call.args[3]) for call in self.jc.GPIOWrite.call_args_list]
+
 
 def _estop_frames_done():
     for thread in threading.enumerate():
@@ -608,14 +613,14 @@ def test_io_outputs_refuses_an_address_not_seen_and_does_not_make_it(hardware):
     assert [board.address for board in hardware._can_device.io_modules.boards()] == [8]
 
 
-def test_io_all_power_off_sends_every_off_on_every_module_and_writes_no_ttl(hardware):
+def test_io_all_power_off_sends_every_off_on_every_module_and_writes_every_ttl_low(hardware):
     device = hardware._can_device
     device.io_modules.board(9)
 
     hardware.io_all_power_off("test")
 
     assert sorted(device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3), (9, 0), (9, 1), (9, 2), (9, 3)]
-    device.jc.GPIOWrite.assert_not_called()
+    assert sorted(device.ttl_writes) == [(address, index, False) for address in (8, 9) for index in range(14, 22)]
     device.jc.GPIOPulse.assert_not_called()
 
 
@@ -962,7 +967,7 @@ def test_session_end_turns_outputs_off(rig, monkeypatch):
 
     spy.assert_called_once_with("session ended")
     assert sorted(rig.device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3)]
-    rig.device.jc.GPIOWrite.assert_not_called()
+    assert rig.device.ttl_writes == [(8, index, False) for index in range(14, 22)]
     rig.device.jc.GPIOPulse.assert_not_called()
     end_capture_session.assert_called_once()
     assert rig.app._recording_session.status is SessionRecordingStatus.STOPPING
@@ -1044,7 +1049,7 @@ def test_an_abort_turns_outputs_off(rig, monkeypatch):
     assert app.abort_recording() is True
 
     assert sorted(rig.device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3)]
-    rig.device.jc.GPIOWrite.assert_not_called()
+    assert rig.device.ttl_writes == [(8, index, False) for index in range(14, 22)]
     app._set_session_recording_status(SessionRecordingStatus.READY)
 
 

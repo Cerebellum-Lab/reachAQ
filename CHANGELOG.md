@@ -8,6 +8,12 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Fixed
 
+- **Every stop writes the IO modules' TTL outputs low.** A TTL output set high stayed high
+  through a pellet STOP, the IO modules' own ESTOP, the all-outputs-off of a session end or
+  System Mode stop, and a disconnect, CAN failure or app exit: the firmware leaves TTL lines alone
+  on ESTOP and on a lost heartbeat, and the host never wrote them. Each of these now writes every
+  TTL output low, after the power outputs' ESTOP or offs. No app code drives a TTL line yet, and
+  IO modules stay off by default. (Audit B13-02.)
 - **Releasing the IO modules' own ESTOP no longer lifts a pellet stop's hold on them.**
   `HardwareModel.io_release_estop` sent `ESTOP(0)` to every module and cleared the pellet stop's
   latch while the pellet was still stopped, so the next power request turned an output on and a

@@ -18,6 +18,7 @@ from io_module_fakes import ack_frame, io_frame
 from reachaq.device import CanDevice, CanTransportConfiguration, DeviceApi, Target
 from reachaq.device.device_interface import CAPABILITY_STEPPER_MOTION_SAFETY, IoModuleState
 from reachaq.device.io_module_protocol import BROADCAST_ADDRESS
+from reachaq.device.io_module_supervisor import IoModuleSupervisor
 from reachaq.device.socketcan_jerrycan import JerryCANCmdType, JerryCANTimestampKind
 
 IO_ADDRESSES = (8, 9, 10, 11)
@@ -144,6 +145,41 @@ def test_the_app_s_own_stops_and_the_stop_of_a_disconnect_stop_them_too():
     rig.device._estop_in_loop("STEPPER_MOVE_X was not acknowledged", [])
 
     assert control.estop_latched
+
+
+TTL_INDEXES = tuple(range(14, 22))  # TTL1-TTL8
+
+
+def _ttl_writes(rig, address=8):
+    """(gpio index, level) of each GPIO_WRITE sent to ``address``, in order."""
+    _frames_done()
+    return [(message.gpio_write.gpio_idx, bool(message.gpio_write.state)) for kind, dst_id, message in rig.sent
+            if kind == JerryCANCmdType.GPIO_WRITE and dst_id == address]
+
+
+@pytest.mark.parametrize("path", ["pellet STOP", "io estop", "all power off", "disconnect"])
+def test_every_stop_path_drives_the_ttl_outputs_low(path):
+    # B13-02: the firmware leaves TTL lines alone on ESTOP and on a lost heartbeat, so the host writes them.
+    rig = _rig()
+    control = _module(rig)
+    control.set_ttl("TTL1", True)
+    assert _ttl_writes(rig) == [(14, True)]
+    rig.sent.clear()
+    # What CanDevice._connect makes, not started: disconnect stops it.
+    rig.device._io_supervisor = IoModuleSupervisor(
+        rig.bank, reader_stamp=None, writer_stamp=lambda: 0.0, post=lambda _source: None,
+        request_capabilities=lambda _address: True, request_clock_sync=lambda _address: True,
+    )
+
+    {"pellet STOP": lambda: rig.device.estop("operator STOP"),
+     "io estop": lambda: rig.bank.estop_all("operator"),
+     "all power off": lambda: rig.bank.stop_all("session ended"),
+     "disconnect": rig.device.disconnect}[path]()
+
+    assert _ttl_writes(rig) == [(index, False) for index in TTL_INDEXES]
+    if path in ("pellet STOP", "io estop"):  # the power outputs' ESTOP goes first
+        kinds = [kind for kind, dst_id, _ in rig.sent if dst_id == 8]
+        assert kinds.index(JerryCANCmdType.ESTOP) < kinds.index(JerryCANCmdType.GPIO_WRITE)
 
 
 def test_a_pellet_stop_does_not_wait_for_the_io_modules_frames():
