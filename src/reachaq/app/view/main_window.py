@@ -505,6 +505,9 @@ class MainWindow(QMainWindow):
         self.refresh_hardware_action.setEnabled(False)
         self._app_model_status_combo.setEnabled(False)
         if is_toggled:
+            # Before the acquisition opens the NI-DAQ: the monitor holds its tasks and
+            # keeps the application's input stream paused (B11-15).
+            self._close_daq_monitor()
             self.running_status_changed.emit(True)
             self._check_diamond_triangle_config()
             self._set_transitional_system_mode("Starting acquisition...")
@@ -1446,6 +1449,13 @@ class MainWindow(QMainWindow):
         self._daq_monitor_window = window
         window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         window.show()
+
+    def _close_daq_monitor(self) -> None:
+        """Close the DAQ monitor if it is open: its close releases the lines it holds."""
+        window = getattr(self, "_daq_monitor_window", None)
+        if window is not None and window.isVisible():
+            logger.info("Closing the DAQ monitor: System Mode is starting")
+            window.close()
 
     def _open_pose_training(self):
         """Open the pose training window, or raise the one already open.
