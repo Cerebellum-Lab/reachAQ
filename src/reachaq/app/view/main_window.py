@@ -381,19 +381,6 @@ class MainWindow(QMainWindow):
             and self._hardware_refresh_thread is None
             and self._nidaq_discovery_thread is None
         )
-        #
-        run_action = self.run_action
-        run_action.blockSignals(True)  # block signal to ensure we don't re-start/stop
-        run_action.setChecked(started)
-        run_action.blockSignals(False)
-        if started:
-            icon = _toolbar_icon('ei.stop')
-            run_action.setText("Stop")
-            run_action.setIcon(icon)
-        else:
-            icon = _toolbar_icon('ei.play')
-            run_action.setText("Start")
-            run_action.setIcon(icon)
         self._refresh_ui_availability()
 
     def _refresh_ui_availability(self) -> None:
@@ -413,7 +400,6 @@ class MainWindow(QMainWindow):
             laser_calibrating=self._app_model.laser_calibration_active,
         )
         self._app_model_status_combo.setEnabled(state.system_mode)
-        self.run_action.setEnabled(state.system_mode)
         self.preferences_action.setEnabled(state.preferences)
         self.edit_camera_settings_action.setEnabled(state.idle_configuration)
         self.edit_daq_ports_action.setEnabled(state.idle_configuration)
@@ -513,7 +499,6 @@ class MainWindow(QMainWindow):
             self.edit_camera_settings_action.setChecked(False)
             self.edit_camera_settings_action.blockSignals(False)
             self.main_content.set_is_editable(False)
-        self.run_action.setEnabled(False)
         self.edit_camera_settings_action.setEnabled(False)
         self.edit_daq_ports_action.setEnabled(False)
         self.make_3d_calib_action.setEnabled(False)
@@ -572,7 +557,6 @@ class MainWindow(QMainWindow):
         self.refresh_hardware_action.setEnabled(False)
         self._set_hardware_menu_actions_enabled(False)
         if not retry_running:
-            self.run_action.setEnabled(False)
             self._app_model_status_combo.setEnabled(False)
         self._status_label.setText(
             "Retrying failed hardware..." if retry_running else "Refreshing hardware..."
@@ -820,14 +804,12 @@ class MainWindow(QMainWindow):
                 pass
 
     def on_3d_calibrate(self, is_toggled):
-        self.run_action.setEnabled(not is_toggled)
         if not is_toggled:
             return
         app_model = self._app_model
         request = self._ask_calibration_cameras()
         if request is None:
-            # Cancelled: nothing started, so Run and the action are given back as they were.
-            self.run_action.setEnabled(True)
+            # Cancelled: nothing started, so the action is given back as it was.
             self.make_3d_calib_action.setChecked(False)
             return
         # The dialog's choice, in its order: the configured primary first, then camera-list order.
@@ -964,8 +946,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.Icon.Warning)
 
     def _end_3d_calib(self, prev_status: AppModelStatus) -> None:
-        """Give Run, the 3D calibration action and the app status back to the operator."""
-        self.run_action.setEnabled(True)
+        """Give the 3D calibration action and the app status back to the operator."""
         self.make_3d_calib_action.setChecked(False)
         self.make_3d_calib_action.setEnabled(True)
         self._app_model.status = prev_status
@@ -1065,7 +1046,6 @@ class MainWindow(QMainWindow):
             return None
         names = {camera.name: match.calibrated[camera.name] for camera in cameras if camera.name in match.calibrated}
         prev_status, app_model.status = app_model.status, AppModelStatus.CALIBRATION_3D
-        self.run_action.setEnabled(False)
         self.make_3d_calib_action.setEnabled(False)
         outcome = {}
 
@@ -1354,10 +1334,8 @@ class MainWindow(QMainWindow):
             # Changing a camera's source rebuilds its properties without the
             # capture_binning preset, so the menu checkmark is stale until synced.
             self._sync_capture_binning_actions()
-            self.run_action.setEnabled(True)
         else:
             self.main_content.set_is_editable(True)
-            self.run_action.setEnabled(False)
 
     def _edit_daq_ports(self):
         configuration = self._app_model.loaded_configuration
@@ -1577,12 +1555,6 @@ class MainWindow(QMainWindow):
         self.rfid_device_action = QAction("RFID Serial Device…", self)
         self.rfid_device_action.setEnabled(False)
         self.rfid_device_action.triggered.connect(self._edit_rfid_device_from_menu)
-
-        action = self.run_action = QAction(_toolbar_icon("ei.play"), "Start", self)
-        action.setToolTip("Start or stop acquisition")
-        action.setCheckable(True)
-        action.setShortcut(QKeyCombination(Qt.Modifier.CTRL, Qt.Key.Key_R))
-        action.triggered.connect(self._on_capture_start_stop)
 
         action = self.show_reach_event_action = QAction(_toolbar_icon("fa5s.bezier-curve"), "Show Previous Reach", self)
         action.setCheckable(True)
@@ -1887,7 +1859,6 @@ class MainWindow(QMainWindow):
         combo.addItem("Running", userData=AppModelStatus.RUNNING)
         combo.currentIndexChanged.connect(self._on_system_mode_combo_changed)
         toolbar.addWidget(combo)
-        # toolbar.addAction(self.run_action)
         toolbar.addSeparator()
 
         toolbar.addAction(self.show_reach_event_action)
@@ -2365,7 +2336,6 @@ class MainWindow(QMainWindow):
                 self.calib_diamond_triangle_action.setChecked(False)
                 for item in (
                     self.make_3d_calib_action,
-                    self.run_action,
                     self._animal_dropdown_combo,
                     self._training_plan_combo,
                 ):
@@ -2423,7 +2393,6 @@ class MainWindow(QMainWindow):
             else:
                 for item in (
                     self._app_model_status_combo,
-                    self.run_action,
                     self.refresh_hardware_action,
                     self.calib_diamond_triangle_action,
                     self.make_3d_calib_action,
