@@ -6,6 +6,8 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-21
+
 ### Added
 
 - **An always-on-top STOP window.** The small **reachAQ STOP** window stays on top of every
