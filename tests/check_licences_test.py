@@ -20,12 +20,33 @@ def d(name, flag, text="x"):
 
 def test_classify_order():
     assert classify_licence("AGPL-3.0-only") == "AGPL"
-    assert classify_licence("LGPL-3.0 OR GPL-2.0 OR GPL-3.0") == "LGPL"
     assert classify_licence("GPL-3.0-only") == "GPL"
-    # Expressions are not parsed: the first of AGPL, LGPL, GPL to match wins.
-    assert classify_licence("LGPL-2.1-only AND GPL-3.0-only") == "LGPL"
     assert classify_licence("BSD-3-Clause") == "permissive"
     assert classify_licence(None) == "none"
+    # Free text with no SPDX operator is still first-match: AGPL, LGPL, GPL.
+    assert classify_licence("GNU General Public License v2 or later (GPLv2+)") == "GPL"
+    assert classify_licence("LGPL | License :: OSI Approved :: GNU General Public License") == "LGPL"
+
+
+def test_an_or_passes_when_one_option_is_allowed():
+    # PySide6's License-Expression: LGPL is one of the options, so it is LGPL.
+    assert classify_licence("LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only") == "LGPL"
+    assert classify_licence("GPL-2.0-or-later OR MIT") == "permissive"
+    assert classify_licence("GPL-3.0-only OR AGPL-3.0-only") == "GPL"
+
+
+def test_an_and_that_includes_gpl_fails_whatever_the_order():
+    # B12-12: either order classified as LGPL and passed.
+    assert classify_licence("LGPL-2.1-only AND GPL-3.0-only") == "GPL"
+    assert classify_licence("GPL-3.0-only AND LGPL-2.1-only") == "GPL"
+    assert classify_licence("MIT AND AGPL-3.0-only") == "AGPL"
+    assert classify_licence("MIT AND Apache-2.0") == "permissive"
+
+
+def test_and_binds_tighter_than_or_and_parentheses_group():
+    assert classify_licence("MIT OR LGPL-2.1-only AND GPL-3.0-only") == "permissive"
+    assert classify_licence("(MIT OR LGPL-2.1-only) AND GPL-3.0-only") == "GPL"
+    assert classify_licence("GPL-2.0-only WITH Classpath-exception-2.0 OR MIT") == "permissive"
 
 
 def test_allowlist_normalizes_names():
