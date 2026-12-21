@@ -25,7 +25,6 @@ from reachaq.core.delay_distribution import (
     DelayDistributionProfile,
     DelayPreset,
     build_delay_distribution_profile,
-    normalize_delay_preset,
     preset_values,
     select_delay,
 )
@@ -114,7 +113,16 @@ class CueIntervalProfile:
     def distribution(self) -> DelayDistributionProfile:
         """Return the resolved distribution for this profile."""
 
-        preset = normalize_delay_preset(self.preset)
+        # A saved name that is not a preset is refused by name: falling back
+        # to the default would run a different delay distribution unannounced.
+        try:
+            preset = DelayPreset(str(self.preset).strip().lower())
+        except ValueError:
+            known = ", ".join(item.value for item in DelayPreset)
+            raise ValueError(
+                f"Cue interval profile {self.profile_id!r} has an unknown delay "
+                f"preset {self.preset!r} (expected one of: {known})"
+            ) from None
         values = self.values or preset_values(preset)
         if not values:
             raise ValueError(

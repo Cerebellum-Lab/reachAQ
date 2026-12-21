@@ -8,6 +8,7 @@ import pytest
 from reachaq.device import LaserChannelConfiguration, LaserSystemConfiguration
 
 from reachaq.app.model.trial_action import (
+    CueIntervalProfile,
     LaserPulseProfile,
     PreparedState,
     PreparedTrialOperation,
@@ -970,3 +971,14 @@ def test_a_prepared_trial_that_is_cancelled_or_failed_releases_its_cover():
         else:
             executor.fail(RuntimeError("CAN dropped"))
         assert released == [True], end
+
+
+def test_a_cue_interval_profile_with_an_unknown_preset_is_refused_by_name():
+    # A misspelled preset once became published_4s without a word (B6-13).
+    with pytest.raises(ValueError, match=r"'cue-1'.*'publshed_5s'"):
+        CueIntervalProfile("cue-1", 1, preset="publshed_5s")
+
+
+def test_a_cue_interval_profile_accepts_every_known_preset_spelling():
+    assert CueIntervalProfile("cue-1", 1, preset=" Published_5S ").distribution().preset.value == "published_5s"
+    assert CueIntervalProfile("cue-1", 1).distribution().preset.value == "published_4s"
