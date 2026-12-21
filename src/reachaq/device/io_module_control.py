@@ -299,6 +299,9 @@ class IoModuleControl:
         #: The latch is from this host's ``estop``, so only ``release_estop`` takes it off. Otherwise it
         #: came with a broadcast, the pellet's, and the pellet's release takes it off.
         self._estop_ordered = False
+        #: A pellet stop is in force on this module, so only the pellet's release takes the latch off:
+        #: ``release_estop`` ends the host's own stop and leaves this one.
+        self._pellet_held = False
         # No supervisor is left to end a command: see end_pending.
         self._closed = False
         #: When each of the last new boots was seen, as far back as ``RESET_WINDOW_S``.
@@ -355,7 +358,8 @@ class IoModuleControl:
         return self._closed
 
     def estop(self, reason: str) -> None:
-        """Stop the power outputs, and refuse every non-zero duty until ``release_estop``.
+        """Stop the power outputs, and refuse every non-zero duty until ``release_estop``. Every TTL
+        output is written low too, after the first ESTOP frame: the board leaves them alone on an ESTOP.
 
         The frame is not acknowledged and can be lost, and the board then goes on as it was (README),
         so the lease stops as well: the outputs are off 2 s after the last HEARTBEAT whatever became
@@ -372,7 +376,7 @@ class IoModuleControl:
         self._estop_latched = True
         self.lease.stop()
         self._duties = [0] * len(self._duties)  # one assignment, so it needs no lock
-        self._start_estop_frames()
+        self._start_estop_frames(ttl_low=True)
         logger.warning("IO module %d: ESTOP (%s). Its heartbeat is stopped, and none comes back until a "
                        "caller asks for an output after a release", self.board.address, reason)
         self.wake_supervisor()
@@ -387,9 +391,18 @@ class IoModuleControl:
         since to refuse it, so it ends here: it must not go out after this. A frame already on its way
         goes first, while the board still refuses it. The latch goes before the frame, which ends the
         frames of a stop still going: a late one would undo this.
+
+        While a pellet stop is in force this ends only the host's own stop: no frame goes, and the latch
+        stays until the pellet's release (``note_broadcast_release``). A pellet stop that lands while the
+        frame goes latches the module again.
         """
         waiting = []
         with self._send_lock:
+            if self._pellet_held:
+                self._estop_ordered = False
+                logger.info("IO module %d: the host's ESTOP is over, but the pellet stop still holds it",
+                            self.board.address)
+                return
             was_latched, was_ordered = self._estop_latched, self._estop_ordered
             if was_latched:
                 with self._lock:
@@ -399,6 +412,9 @@ class IoModuleControl:
             if not self._send_estop(False) and was_latched:
                 self._estop_latched = True
                 self._estop_ordered = self._estop_ordered or was_ordered
+            if self._pellet_held and not self._estop_latched:  # a pellet stop came meanwhile
+                self._estop_latched = True
+                self._start_estop_frames()
         for order in waiting:
             self._refuse(order.command, order.channel, order.request, IoRefusal.ESTOP_LATCHED, future=order.future)
 
@@ -407,18 +423,24 @@ class IoModuleControl:
         """The latch is this host's ``estop``, which only ``release_estop`` takes off."""
         return self._estop_ordered
 
+    @property
+    def pellet_held(self) -> bool:
+        """A pellet stop is in force on this module, which only the pellet's release takes off."""
+        return self._pellet_held
+
     def note_pellet_stop(self) -> None:
         """The pellet was stopped, so this module stops too: every power output off, a non-zero duty
         refused, and its lease stopped, until the pellet's release. The board is sent its own ESTOP
-        (STEPPER_STOP does not reach it), on a thread of its own.
+        (STEPPER_STOP does not reach it), on a thread of its own, and every TTL output is written low.
 
         Called on the thread that stopped the pellet, after its frame. It takes neither of the
         control's locks and never waits for the bus.
         """
+        self._pellet_held = True
         self._estop_latched = True
         self.lease.stop()
         self._duties = [0] * len(self._duties)  # one assignment, so it needs no lock
-        self._start_estop_frames()
+        self._start_estop_frames(ttl_low=True)
         logger.warning("IO module %d: stopped with the pellet. Its power outputs are off, and stay off after "
                        "the pellet's release until a caller asks", self.board.address)
         self.wake_supervisor()
@@ -440,6 +462,7 @@ class IoModuleControl:
         taken, as ``release_estop`` does. A non-zero decided before the stop can then still reach the
         board after the release. Its output is due off now, and the supervisor sends that behind it.
         """
+        self._pellet_held = False
         if self._estop_ordered:
             self._start_estop_frames()
             return
@@ -640,7 +663,8 @@ class IoModuleControl:
 
     def all_power_off(self, reason: str) -> None:
         """Send duty 0 to every output, then stop the lease, so that an off the board never gets
-        is still an off 2 s later. It does not wait for the ACKs. Retrying is the supervisor's.
+        is still an off 2 s later. Every TTL output is written low too: neither the lease nor an ESTOP
+        reaches them. It does not wait for the ACKs. Retrying is the supervisor's.
 
         All of it is one step to the other PWM paths, so a request cannot start the lease behind this
         stop, or send behind these offs: it comes before all of this or after it.
@@ -653,6 +677,7 @@ class IoModuleControl:
                 except Exception:  # the other outputs and the lease must not depend on this one
                     logger.exception("IO module %d: could not send the off to %s (%s)",
                                      self.board.address, channel, reason)
+            self._write_ttl_low()
             self.lease.stop()
 
     def stop_lease_if_quiet(self) -> bool:
@@ -730,17 +755,36 @@ class IoModuleControl:
         self.board.outbox.extend(lost)
         return lost
 
-    def _start_estop_frames(self) -> None:
-        threading.Thread(target=self._send_estop_frames, name=f"IoModuleEstop-{self.board.address}",
-                         daemon=True).start()
+    def _start_estop_frames(self, ttl_low: bool = False) -> None:
+        threading.Thread(target=self._send_estop_frames, args=(ttl_low,),
+                         name=f"IoModuleEstop-{self.board.address}", daemon=True).start()
 
-    def _send_estop_frames(self) -> None:
+    def _send_estop_frames(self, ttl_low: bool = False) -> None:
+        """The ESTOP frames, and with ``ttl_low`` every TTL output written low behind the first: the power
+        outputs go first. The TTL writes go even if a release ends the frames early."""
         for frame in range(_ESTOP_FRAMES):
             if frame:
                 time.sleep(_ESTOP_FRAME_GAP_S)
             if not self._estop_latched:
-                return
+                break
             self._send_estop(True)
+            if ttl_low:
+                self._write_ttl_low()
+                ttl_low = False
+        if ttl_low:
+            self._write_ttl_low()
+
+    def _write_ttl_low(self) -> None:
+        """Write every TTL output low, with uuid 0, which is no command's: a stop does not wait for the
+        answers, and the board's ACK then matches nothing. Never raises. Any one that fails is logged and
+        the rest still go."""
+        for channel, gpio_idx in self._channel_map.ttl:
+            try:
+                rc = self._jc.GPIOWrite(self.board.address, _GPIO_INSTANCE, gpio_idx, False, 0)
+            except Exception as exc:  # the transport returns -errno, but python-can raises its own
+                rc = _send_error(exc)
+            if rc != 0:
+                logger.error("IO module %d: %s was not written low (error %d)", self.board.address, channel, rc)
 
     def _send_estop(self, enable: bool) -> bool:
         """One ESTOP frame. Whether it went: it has no ACK, so nothing else will ever say."""

@@ -125,6 +125,11 @@ class _Device:
         """(address, ``PWM_SET`` channel) of each duty 0 sent."""
         return [call.args[:2] for call in self.jc.PwmSet.call_args_list if call.args[2] == 0]
 
+    @property
+    def ttl_writes(self):
+        """(address, GPIO index, level) of each ``GPIO_WRITE`` sent."""
+        return [(call.args[0], call.args[2], call.args[3]) for call in self.jc.GPIOWrite.call_args_list]
+
 
 def _estop_frames_done():
     for thread in threading.enumerate():
@@ -608,14 +613,14 @@ def test_io_outputs_refuses_an_address_not_seen_and_does_not_make_it(hardware):
     assert [board.address for board in hardware._can_device.io_modules.boards()] == [8]
 
 
-def test_io_all_power_off_sends_every_off_on_every_module_and_writes_no_ttl(hardware):
+def test_io_all_power_off_sends_every_off_on_every_module_and_writes_every_ttl_low(hardware):
     device = hardware._can_device
     device.io_modules.board(9)
 
     hardware.io_all_power_off("test")
 
     assert sorted(device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3), (9, 0), (9, 1), (9, 2), (9, 3)]
-    device.jc.GPIOWrite.assert_not_called()
+    assert sorted(device.ttl_writes) == [(address, index, False) for address in (8, 9) for index in range(14, 22)]
     device.jc.GPIOPulse.assert_not_called()
 
 
@@ -736,6 +741,32 @@ def test_release_acts_on_every_module_and_turns_nothing_on(hardware):
     device.jc.PwmSet.assert_not_called()
     device.io_modules.board(10)
     assert not hardware.io_outputs(10).estop_latched
+
+
+def test_release_during_a_pellet_stop_ends_the_hosts_estop_and_keeps_the_pellets(hardware):
+    # B13-01: the pellet stop's hold on the modules is the pellet's, and outlives io_release_estop.
+    device = hardware._can_device
+    device.io_modules.broadcast_estop = hardware._io_broadcast_estop
+    hardware.io_estop("operator")
+    device.io_modules.follow_pellet_stop("operator STOP")
+    _estop_frames_done()
+    device.jc.EStop.reset_mock()
+
+    hardware.io_release_estop()
+
+    control = hardware.io_outputs(8)
+    assert control.estop_latched and not control.estop_ordered
+    assert hardware._io_broadcast_estop.is_set()
+    assert not hardware._io_estop_latched  # the host's own is over
+    device.jc.EStop.assert_not_called()
+    control.set_commands_allowed(True, "test")
+    assert control.set_power("PWR1", 5000, max_on_s=5.0).result(timeout=0).refusal == "estop_latched"
+    device.io_modules.board(9)
+    assert hardware.io_outputs(9).estop_latched and not hardware.io_outputs(9).estop_ordered
+
+    device.io_modules.note_pellet_release()
+    assert not hardware.io_outputs(8).estop_latched and not hardware.io_outputs(9).estop_latched
+    _estop_frames_done()
 
 
 def test_release_with_no_module_seen_goes_to_each_module_address_and_never_to_the_pellet(hardware):
@@ -936,7 +967,7 @@ def test_session_end_turns_outputs_off(rig, monkeypatch):
 
     spy.assert_called_once_with("session ended")
     assert sorted(rig.device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3)]
-    rig.device.jc.GPIOWrite.assert_not_called()
+    assert rig.device.ttl_writes == [(8, index, False) for index in range(14, 22)]
     rig.device.jc.GPIOPulse.assert_not_called()
     end_capture_session.assert_called_once()
     assert rig.app._recording_session.status is SessionRecordingStatus.STOPPING
@@ -1018,7 +1049,7 @@ def test_an_abort_turns_outputs_off(rig, monkeypatch):
     assert app.abort_recording() is True
 
     assert sorted(rig.device.offs) == [(8, 0), (8, 1), (8, 2), (8, 3)]
-    rig.device.jc.GPIOWrite.assert_not_called()
+    assert rig.device.ttl_writes == [(8, index, False) for index in range(14, 22)]
     app._set_session_recording_status(SessionRecordingStatus.READY)
 
 

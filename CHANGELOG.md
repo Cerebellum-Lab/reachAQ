@@ -6,6 +6,31 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+## [4.5.1] - 2026-12-21
+
+### Fixed
+
+- **An IO module digital ring that rolls over is reported once, as retention.** When a session
+  outlived the IO module digital ring, the dropped older reads were counted under
+  `retentionLimited` and also reported as a span with no reads from the session start ("board 8
+  sent no digital reads from +0.000 s to ..."), which failed the session with a false cause. The
+  spans with no reads are now measured from the oldest read kept when the ring has rolled; a real
+  gap after it still fails the session. (Audit B13-03.)
+- **Every stop writes the IO modules' TTL outputs low.** A TTL output set high stayed high
+  through a pellet STOP, the IO modules' own ESTOP, the all-outputs-off of a session end or
+  System Mode stop, and a disconnect, CAN failure or app exit: the firmware leaves TTL lines alone
+  on ESTOP and on a lost heartbeat, and the host never wrote them. Each of these now writes every
+  TTL output low, after the power outputs' ESTOP or offs. No app code drives a TTL line yet, and
+  IO modules stay off by default. (Audit B13-02.)
+- **Releasing the IO modules' own ESTOP no longer lifts a pellet stop's hold on them.**
+  `HardwareModel.io_release_estop` sent `ESTOP(0)` to every module and cleared the pellet stop's
+  latch while the pellet was still stopped, so the next power request turned an output on and a
+  module first seen afterwards started unlatched. The release now ends only the host's own ESTOP:
+  a module the pellet stop latched stays latched, refuses non-zero duties (`estop_latched`) and is
+  sent no release frame, and a module first seen while the pellet is stopped starts latched, until
+  the pellet's own release. Bench check 8 now also checks that the next request is refused.
+  IO modules stay off by default. (Audit B13-01.)
+
 ## [4.5.0] - 2026-12-21
 
 ### Added

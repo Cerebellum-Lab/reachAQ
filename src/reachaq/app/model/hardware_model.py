@@ -2230,8 +2230,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
         return control
 
     def io_all_power_off(self, reason: str) -> None:
-        """Every power output of every IO module off, and every lease stopped. TTL outputs keep their
-        state. It does not wait for the ACKs. It never raises: its callers are on their way out."""
+        """Every power output of every IO module off, every TTL output written low, and every lease
+        stopped. It does not wait for the ACKs. It never raises: its callers are on their way out."""
         try:
             bank = self._io_module_bank()
             if bank is not None:
@@ -2257,8 +2257,8 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
 
     def io_estop(self, reason: str) -> None:
         """Stop every IO module's power outputs, and refuse non-zero duties until ``io_release_estop``,
-        on modules not seen yet and connections not made yet too. TTL outputs are not touched: a
-        line held high stays high (firmware README). It never raises."""
+        on modules not seen yet and connections not made yet too. Every TTL output of a module seen is
+        written low as well: the board's ESTOP leaves them alone (firmware README). It never raises."""
         self._io_estop_latched = True
         try:
             bank = self._io_module_bank()
@@ -2272,7 +2272,10 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     def io_release_estop(self) -> None:
         """Let every IO module accept a non-zero duty again. This turns nothing on: the outputs stay
         off until a caller asks. A module whose frame could not go stays latched, and so does this. With no
-        connection to carry the frame nothing is released: later connections' modules start latched."""
+        connection to carry the frame nothing is released: later connections' modules start latched.
+
+        It ends only this host's ESTOP. While a pellet stop is in force its hold on the modules stays, and
+        so does the refusal of every non-zero duty, until the pellet's own release."""
         bank = self._io_module_bank()
         if bank is None:
             logger.warning("IO module ESTOP release with no CAN connection to send it on: the ESTOP stays in force")
