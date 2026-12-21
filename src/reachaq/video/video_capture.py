@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging.config
 import multiprocessing
 import math
@@ -303,9 +304,17 @@ class VideoCapture(Process):
             CaptureCommandKind.DISARM_STIM_DETECTOR: self._disarm_stim_detector,
         }
 
+        # FAILED is final for this process: a later RUNNING (the capture loop's
+        # start) or TERMINATED (its shutdown) must not hide it from the parent.
+        # Per process, not per Value: the app model reuses one status Value
+        # across camera restarts. The lock is made in the child, where the
+        # command thread and the capture loop both write the status.
+        self._is_failed = False
+        self._status_lock: Optional[threading.Lock] = None
         self._set_status(CaptureProcessStatus.INITIALIZED)
 
     def _do_run(self, log_dict_config: Optional[Dict]):
+        self._status_lock = threading.Lock()
         signal.signal(signal.SIGINT, signal.SIG_IGN)
 
         if log_dict_config is None:
@@ -337,7 +346,14 @@ class VideoCapture(Process):
         self._terminate_capture_loop(save_err)
 
     def _set_status(self, status: CaptureProcessStatus):
-        self._status.value = status
+        lock = self._status_lock
+        with lock if lock is not None else contextlib.nullcontext():
+            if self._is_failed and status != CaptureProcessStatus.FAILED:
+                logger.debug("status %s not set: the process already failed", status)
+                return
+            if status == CaptureProcessStatus.FAILED:
+                self._is_failed = True
+            self._status.value = status
         # only relaying start/stop recording equivalent in run_capture_loop method
         # msg_q = self._attrs.msg_queue
         # if self._attrs.is_primary and msg_q is not None:

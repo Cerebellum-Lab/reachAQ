@@ -103,3 +103,48 @@ def test_a_capture_error_text_is_written_before_the_status_turns_failed():
     assert writes == ["errors", "status"]
     assert status.value == CaptureProcessStatus.FAILED
     assert errors.value == b"camera did not accept its settings"
+
+
+def _unstarted_capture(status):
+    return VideoCapture(CaptureAttrs(
+        command_queue=Queue(), status=status, image_queue=None, frame=Value("q", 0),
+        camera=CaptureCameraAttrs(name="test", url="spinnaker://000000"),
+        errors=Array("c", bytes(512))))
+
+
+def test_a_failed_capture_is_not_marked_running_by_a_later_loop_start():
+    # The command thread can find the recorder dead and set FAILED before the
+    # capture loop starts; the loop's start then wrote RUNNING over it.
+    status = Value("i", CaptureProcessStatus.UNKNOWN)
+    capture = _unstarted_capture(status)
+
+    capture._set_error("video_record thread dead")
+    capture._set_status(CaptureProcessStatus.RUNNING)
+    capture._set_status(CaptureProcessStatus.RECORDING)
+
+    assert status.value == CaptureProcessStatus.FAILED
+
+
+def test_a_capture_that_failed_before_its_loop_started_ends_failed_not_terminated():
+    # The whole sequence: FAILED, then the loop start's RUNNING, then the
+    # shutdown, which wrote TERMINATED because it no longer saw FAILED. The
+    # parent then took a failed camera for a clean stop.
+    status = Value("i", CaptureProcessStatus.UNKNOWN)
+    capture = _unstarted_capture(status)
+
+    capture._set_error("video_record thread dead")
+    capture._set_status(CaptureProcessStatus.RUNNING)
+    capture._terminate_capture_loop(None)
+
+    assert status.value == CaptureProcessStatus.FAILED
+    assert capture._errors.value == b"video_record thread dead"
+
+
+def test_a_new_capture_process_starts_initialized_on_a_status_its_predecessor_failed():
+    # The app model reuses one status Value across camera restarts; failure is
+    # sticky within one process, not across them.
+    status = Value("i", CaptureProcessStatus.FAILED)
+
+    _unstarted_capture(status)
+
+    assert status.value == CaptureProcessStatus.INITIALIZED

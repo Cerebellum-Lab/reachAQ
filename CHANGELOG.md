@@ -6,6 +6,14 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A camera process that fails before its capture loop starts now reports FAILED.** When the
+  recorder thread died early, the command thread set FAILED, the capture loop's start then wrote
+  RUNNING over it, and the shutdown that followed wrote TERMINATED, so the parent saw a clean stop
+  and the failure was only in the error text. FAILED is now final for that process: no later
+  RUNNING, RECORDING or TERMINATED replaces it. A new camera process still starts INITIALIZED.
+
 ## [4.5.1] - 2026-12-21
 
 ### Fixed
