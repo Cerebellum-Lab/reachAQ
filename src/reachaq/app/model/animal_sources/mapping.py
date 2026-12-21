@@ -426,7 +426,8 @@ class AnimalTableMapper:
                         subject_id_kind=profile.subject_id_kind,
                     ),
                     physical_rfid=rfid,
-                    new_animal_name_candidate=normalize_optional_text(
+                    # A numeric cell gives the same text as the ID would ("7", not "7.0").
+                    new_animal_name_candidate=_identifier_value(
                         self._value(values, resolved[profile.new_animal_name_column])
                     ),
                     state=state,

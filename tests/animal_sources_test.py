@@ -179,6 +179,23 @@ def test_database_integers_are_exact_but_spreadsheet_numbers_are_refused():
         mapper.preview_table(table(rows))
 
 
+def test_a_numeric_external_id_cell_is_kept_as_text_without_a_trailing_point_zero():
+    # B8-10, Ben's call: numeric ID cells keep importing; a whole number is stored as
+    # its digits ("7", not "7.0"), so a re-import matches the same identity. The
+    # new-animal name read from such a cell is the same text.
+    rows = (
+        (7.0, TAG_A, "alive", "F", None, None, None),
+        (12, "360002353933100", "alive", "F", None, None, None),
+        (7.5, "360002353933101", "alive", "F", None, None, None),
+    )
+    records = AnimalTableMapper(LAB_MAPPING, provider="spreadsheet").preview_table(
+        table(rows)
+    ).batch.records
+
+    assert [record.identity.subject_id for record in records] == ["7", "12", "7.5"]
+    assert [record.new_animal_name_candidate for record in records] == ["7", "12", "7.5"]
+
+
 def test_the_softmouse_mapping_keeps_its_historical_shape():
     mapping = softmouse_mapping("Cage Tag")
 
