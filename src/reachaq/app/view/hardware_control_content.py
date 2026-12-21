@@ -92,6 +92,13 @@ class HardwareControlContent(ContentWidget):
 
         self._commands_widgets = []
         add_cmd_widget = self._commands_widgets.append
+        #: The command widgets that move the stage or a servo. After a STOP, or with an
+        #: axis needing a home, only these disable: Home clears either state (B7-07).
+        self._motion_widgets = []
+
+        def add_motion_widget(widget):
+            add_cmd_widget(widget)
+            self._motion_widgets.append(widget)
         #: Set by a command's click until its command shows up (pending), or
         #: COMMAND_CLICK_HOLD_MS pass: the commands stay disabled meanwhile (B7-05).
         self._click_held = False
@@ -166,7 +173,7 @@ class HardwareControlContent(ContentWidget):
                 f"[ {_UI_POSITION_MIN:>5.1f} : {_UI_POSITION_MAX:<5.1f}]"
             )
             set_button = QPushButton("Set")
-            add_cmd_widget(set_button)
+            add_motion_widget(set_button)
             set_button.clicked.connect(partial(set_xyz, coord))
             sub_layout.addWidget(QLabel(f"{coord.upper()} :"), row, col)
             sub_layout.addWidget(pos, row, col + 1)
@@ -225,31 +232,31 @@ class HardwareControlContent(ContentWidget):
         button_layout.addWidget(button)
         #
         button = QPushButton("Load")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(
             lambda: log_hardware_cmd(partial(pellet_machine.load_pellet, force=True, reason="manual_button")))
         button_layout.addWidget(button)
         #
         button = QPushButton("Send")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(
             lambda: log_hardware_cmd(partial(app_model.request_pellet_send, force=True))
         )
         button_layout.addWidget(button)
         #
         button = QPushButton("Retract")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(lambda: log_hardware_cmd(partial(pellet_machine.move_retract, force=True)))
         button_layout.addWidget(button)
         #
         button = QPushButton("Release")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(
             lambda: log_hardware_cmd(partial(pellet_machine.release_pellet, force=True)))
         button_layout.addWidget(button)
         #
         button = QPushButton("Cover")
-        add_cmd_widget(button)
+        add_motion_widget(button)
         button.clicked.connect(
             lambda: log_hardware_cmd(partial(pellet_machine.cover_pellet, force=True)))
         button_layout.addWidget(button)
@@ -425,6 +432,19 @@ class HardwareControlContent(ContentWidget):
         )
         for widget in self._commands_widgets:
             widget.setToolTip(state_refusal or "")
+        # The model refuses motion after a STOP and while an axis needs a home; say so on
+        # the buttons rather than let a click be refused. Home and STOP stay as set above.
+        if self._hardware_model.pellet_estop is not None:
+            motion_refusal = "The stage was stopped: Home before moving it again."
+        elif self._hardware_model.pellet_axes_needing_home:
+            axes = ", ".join(self._hardware_model.pellet_axes_needing_home)
+            motion_refusal = f"Axis {axes} needs a home: Home before moving the stage."
+        else:
+            motion_refusal = None
+        if motion_refusal is not None:
+            for widget in self._motion_widgets:
+                widget.setEnabled(False)
+                widget.setToolTip(motion_refusal)
 
     @invoke_method
     def _on_app_model_property_changed(self, name, value, _):
@@ -458,10 +478,15 @@ class HardwareControlContent(ContentWidget):
             HardwareModel.SEND_Y,
             HardwareModel.SEND_Z,
             HardwareModel.DEVICE_PELLET_STATUS_TIMEOUT_ENGAGED,
+        }:
+            self._update_motor_feedback()
+
+        elif property_name in {
             HardwareModel.PELLET_ESTOP_PROPERTY,
             HardwareModel.PELLET_NEEDS_HOME_PROPERTY,
         }:
             self._update_motor_feedback()
+            self._refresh_enabled_state()
 
         elif property_name == HardwareModel.PENDING_COMMAND_PROPERTY:
             if value is not None:

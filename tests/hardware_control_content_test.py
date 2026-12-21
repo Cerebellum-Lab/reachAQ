@@ -366,6 +366,8 @@ def _mock_panel(monkeypatch=None, *, status=None, session=None):
     hardware.last_position = None
     hardware.motor_send_coordinates = Offset3DTuple(0.0, 0.0, 0.0)
     hardware.pellet_status_timeout_engaged = False
+    hardware.pellet_estop = None
+    hardware.pellet_axes_needing_home = ()
     return app_model, HardwareControlContent(app_model)
 
 
@@ -478,6 +480,44 @@ def test_stop_stops_the_stage_and_the_laser(qapp):
 
         app_model.hardware.estop.assert_called_once_with(OPERATOR_STOP_REASON)
         assert laser.wait(5.0)
+    finally:
+        content.deleteLater()
+        qapp.processEvents()
+
+
+_MOTION = ("Load", "Send", "Retract", "Release", "Cover")
+
+
+@pytest.mark.parametrize("estop, axes", [
+    ({"reason": "operator STOP"}, ()),
+    (None, ("Z",)),
+])
+def test_after_a_stop_or_with_an_axis_needing_home_only_the_motion_buttons_disable(qapp, estop, axes):
+    # B7-07: Set and Send stayed enabled after STOP (the model refused them). Home, STOP and
+    # the position readout stay usable: Home is how the operator clears either state.
+    app_model, content = _mock_panel()
+    hardware = app_model.hardware
+    prop = HardwareModel.PELLET_ESTOP_PROPERTY if estop else HardwareModel.PELLET_NEEDS_HOME_PROPERTY
+    try:
+        hardware.pellet_estop = estop
+        hardware.pellet_axes_needing_home = axes
+        content._on_hardware_model_property_changed(prop, None, None)
+
+        for text in _MOTION:
+            assert not _button(content, text).isEnabled(), text
+            assert "Home" in _button(content, text).toolTip(), text
+        for button in (content._x_set_button, content._y_set_button, content._z_set_button):
+            assert not button.isEnabled()
+        assert _button(content, "Home").isEnabled()
+        assert content._stop_button.isEnabled()
+        assert content._x_pos.isEnabled()
+
+        hardware.pellet_estop = None
+        hardware.pellet_axes_needing_home = ()
+        content._on_hardware_model_property_changed(prop, None, None)
+        assert all(_button(content, text).isEnabled() for text in _MOTION)
+        assert content._x_set_button.isEnabled()
+        assert _button(content, "Send").toolTip() == ""
     finally:
         content.deleteLater()
         qapp.processEvents()
