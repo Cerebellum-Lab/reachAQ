@@ -16,7 +16,8 @@ from reachaq.video import (
     VideoRecordProperties,
 )
 from reachaq.core.capture import CaptureProcessStatus
-from reachaq.core import ProjectInfo, clear_queue
+from reachaq.core import FixedArrayQueue, ProjectInfo, clear_queue
+from reachaq.core.multiproc import get_mp_ctx
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger('reachaq').setLevel(logging.DEBUG)
@@ -53,7 +54,10 @@ def wait_for_status(status: Value, expected: CaptureProcessStatus, timeout: int)
 def test_video_capture_process(camera_url: str, iterations: int, capture_duration: int,
                                project_info: ProjectInfo):
     cmd_queue = Queue()
-    image_queue = Queue()
+    # The capture loop writes frames with FixedArrayQueue.put(frame, frame_id), as the app's
+    # shared-memory queue expects. A multiprocessing.Queue pickles every frame into a pipe, and
+    # the child then cannot exit until the parent has read them all.
+    image_queue = FixedArrayQueue(3, (200, 300), name="repeat_img_q", mp_ctx=get_mp_ctx())
     status = Value("i", CaptureProcessStatus.UNKNOWN)
     frame = Value("i", 0)
     errors = Array(ctypes.c_char, bytes(512))
