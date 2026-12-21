@@ -8,6 +8,12 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ### Fixed
 
+- **An IO module digital ring that rolls over is reported once, as retention.** When a session
+  outlived the IO module digital ring, the dropped older reads were counted under
+  `retentionLimited` and also reported as a span with no reads from the session start ("board 8
+  sent no digital reads from +0.000 s to ..."), which failed the session with a false cause. The
+  spans with no reads are now measured from the oldest read kept when the ring has rolled; a real
+  gap after it still fails the session. (Audit B13-03.)
 - **Every stop writes the IO modules' TTL outputs low.** A TTL output set high stayed high
   through a pellet STOP, the IO modules' own ESTOP, the all-outputs-off of a session end or
   System Mode stop, and a disconnect, CAN failure or app exit: the firmware leaves TTL lines alone

@@ -3025,8 +3025,9 @@ class SessionDataRecorder:
         io_module_failure = "; ".join(filter(None, (
             io_module_failure,
             io_digital_publish_error,
-            SessionDataRecorder._io_digital_lost_spans(io_digital, start_perf=start_perf, end_perf=end_perf)
-            if io_digital_written else "",
+            SessionDataRecorder._io_digital_lost_spans(
+                io_digital, start_perf=start_perf, end_perf=end_perf, ring_rolled=io_digital_overruns > 0,
+            ) if io_digital_written else "",
         )))
         has_digital_source = any(str(source.get("id", "")) == "io_module.digital" for source in source_manifest)
         if io_module_failure and has_digital_source:
@@ -3493,17 +3494,21 @@ class SessionDataRecorder:
         }
 
     @staticmethod
-    def _io_digital_lost_spans(columns, *, start_perf, end_perf) -> str:
+    def _io_digital_lost_spans(columns, *, start_perf, end_perf, ring_rolled=False) -> str:
         """The spans of the session in which a module sent no digital read, as the failure of the
         io_module.digital source, or empty. A module reads its pins every 100 ms, so a span of
         _IO_DIGITAL_LOST_SPAN_S without one, from the start, between reads or to the end, is data lost.
-        A module with no read at all is sources.contract's to report."""
+        A module with no read at all is sources.contract's to report.
+
+        With ``ring_rolled`` the ring dropped the session's oldest reads, which retention reports. Those
+        were sent, so the spans are measured from the oldest read kept, not from the start."""
         perf = np.asarray(columns["perf_time"], dtype=np.float64)
         address = np.asarray(columns["board_address"], dtype=np.int64)
+        since = float(perf.min()) if ring_rolled and perf.size else start_perf
         lost = []
         for board in np.unique(address).tolist():
             times = np.sort(perf[address == board])
-            edges = np.concatenate(([start_perf], times, [end_perf]))
+            edges = np.concatenate(([since], times, [end_perf]))
             for gap in np.flatnonzero(np.diff(edges) > _IO_DIGITAL_LOST_SPAN_S).tolist():
                 lost.append(f"board {board} sent no digital reads from {edges[gap] - start_perf:+.3f} s "
                             f"to {edges[gap + 1] - start_perf:+.3f} s")

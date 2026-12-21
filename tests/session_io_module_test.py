@@ -2873,6 +2873,33 @@ def test_a_span_with_no_digital_read_makes_the_session_incomplete(tmp_path):
     assert result["sessionComplete"] is False
 
 
+def test_reads_the_ring_dropped_are_retention_and_not_a_span_with_no_reads(tmp_path):
+    # B13-03: the older reads went from a full ring, so they were sent; the drop is reported once.
+    def post(recorder):
+        for tick in range(1, 30):
+            _post_digital(recorder, _digital(0, 10.0 + tick * 0.1, sequence=tick), 10.0 + tick * 0.1)
+
+    result, _ = _record(tmp_path, 95, post, recorder_kwargs={**_io_hardware(), "io_digital_capacity": 10},
+                        source_manifest=IO_SOURCES, end_perf=13.0)
+
+    assert _sources(result)["io_module.digital"]["failure"] is None
+    assert [(item["stream"], item["dropped"]) for item in result["retentionLimited"]] == [("io_digital.csv", 19)]
+
+
+def test_a_span_with_no_digital_read_after_the_ring_rolled_is_still_lost(tmp_path):
+    # The ring keeps the last 10: 10.6 to 11.0, then 12.5 to 12.9. Only the span between them was not sent.
+    def post(recorder):
+        times = [10.0 + tick * 0.1 for tick in range(1, 11)] + [12.5 + tick * 0.1 for tick in range(5)]
+        for sequence, perf in enumerate(times, start=1):
+            _post_digital(recorder, _digital(0, perf, sequence=sequence), perf)
+
+    result, _ = _record(tmp_path, 96, post, recorder_kwargs={**_io_hardware(), "io_digital_capacity": 10},
+                        source_manifest=IO_SOURCES, end_perf=13.0)
+
+    assert _sources(result)["io_module.digital"]["failure"] == "board 8 sent no digital reads from +1.000 s to +2.500 s"
+    assert result["sessionComplete"] is False
+
+
 def test_digital_reads_every_100_ms_lose_nothing(tmp_path):
     def post(recorder):
         for tick in range(1, 30):
