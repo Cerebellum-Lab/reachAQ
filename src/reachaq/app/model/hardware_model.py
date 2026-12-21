@@ -2272,7 +2272,10 @@ class HardwareModel(ObservableObject, PelletDeviceProtocol):
     def io_release_estop(self) -> None:
         """Let every IO module accept a non-zero duty again. This turns nothing on: the outputs stay
         off until a caller asks. A module whose frame could not go stays latched, and so does this. With no
-        connection to carry the frame nothing is released: later connections' modules start latched."""
+        connection to carry the frame nothing is released: later connections' modules start latched.
+
+        It ends only this host's ESTOP. While a pellet stop is in force its hold on the modules stays, and
+        so does the refusal of every non-zero duty, until the pellet's own release."""
         bank = self._io_module_bank()
         if bank is None:
             logger.warning("IO module ESTOP release with no CAN connection to send it on: the ESTOP stays in force")

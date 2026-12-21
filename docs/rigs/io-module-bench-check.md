@@ -25,7 +25,7 @@ are the host's part, with the pellet on the same bus. Some move the pellet stage
 | 5 | Press Home in Hardware Control. | `candump` shows `ESTOP(0)` to 0x1F before the home. The row reads Ready. **The output stays off.** |
 | 6 | Turn PWR1 on again. | It comes on, and goes off at its deadline. |
 | 7 | Address filters: with the pellet moving a long move, send the module its ESTOP (`HardwareModel.io_estop`), then its release (`io_release_estop`). | The pellet goes on moving: neither frame stops it. The module's outputs go off on the ESTOP and stay off after the release. |
-| 8 | Address filters: stop the pellet with STOP on 2.4.0 while PWR1 is on, then release the module alone with `io_release_estop`. | The module's outputs stay off. The pellet stays stopped until its own Home. |
+| 8 | Address filters: stop the pellet with STOP on 2.4.0 while PWR1 is on, then release the module alone with `io_release_estop`. | The module's outputs stay off. Turn PWR1 on: refused, `estop_latched`, and nothing comes on. The pellet stays stopped until its own Home, and the module is released with it. |
 | 9 | Turn PWR1 on for 10 s, then drop the bus: `sudo ip link set can0 down`. | The output goes off within 2 s of the last HEARTBEAT. After the recovery, nothing comes back on. |
 | 10 | Record a 60 s session with the module, with the bus dropped for about 2 s in the middle. | The session is incomplete: `io_module.analog` names the missing blocks and `io_module.digital` the span with no reads. |
 

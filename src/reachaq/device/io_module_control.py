@@ -299,6 +299,9 @@ class IoModuleControl:
         #: The latch is from this host's ``estop``, so only ``release_estop`` takes it off. Otherwise it
         #: came with a broadcast, the pellet's, and the pellet's release takes it off.
         self._estop_ordered = False
+        #: A pellet stop is in force on this module, so only the pellet's release takes the latch off:
+        #: ``release_estop`` ends the host's own stop and leaves this one.
+        self._pellet_held = False
         # No supervisor is left to end a command: see end_pending.
         self._closed = False
         #: When each of the last new boots was seen, as far back as ``RESET_WINDOW_S``.
@@ -387,9 +390,18 @@ class IoModuleControl:
         since to refuse it, so it ends here: it must not go out after this. A frame already on its way
         goes first, while the board still refuses it. The latch goes before the frame, which ends the
         frames of a stop still going: a late one would undo this.
+
+        While a pellet stop is in force this ends only the host's own stop: no frame goes, and the latch
+        stays until the pellet's release (``note_broadcast_release``). A pellet stop that lands while the
+        frame goes latches the module again.
         """
         waiting = []
         with self._send_lock:
+            if self._pellet_held:
+                self._estop_ordered = False
+                logger.info("IO module %d: the host's ESTOP is over, but the pellet stop still holds it",
+                            self.board.address)
+                return
             was_latched, was_ordered = self._estop_latched, self._estop_ordered
             if was_latched:
                 with self._lock:
@@ -399,6 +411,9 @@ class IoModuleControl:
             if not self._send_estop(False) and was_latched:
                 self._estop_latched = True
                 self._estop_ordered = self._estop_ordered or was_ordered
+            if self._pellet_held and not self._estop_latched:  # a pellet stop came meanwhile
+                self._estop_latched = True
+                self._start_estop_frames()
         for order in waiting:
             self._refuse(order.command, order.channel, order.request, IoRefusal.ESTOP_LATCHED, future=order.future)
 
@@ -406,6 +421,11 @@ class IoModuleControl:
     def estop_ordered(self) -> bool:
         """The latch is this host's ``estop``, which only ``release_estop`` takes off."""
         return self._estop_ordered
+
+    @property
+    def pellet_held(self) -> bool:
+        """A pellet stop is in force on this module, which only the pellet's release takes off."""
+        return self._pellet_held
 
     def note_pellet_stop(self) -> None:
         """The pellet was stopped, so this module stops too: every power output off, a non-zero duty
@@ -415,6 +435,7 @@ class IoModuleControl:
         Called on the thread that stopped the pellet, after its frame. It takes neither of the
         control's locks and never waits for the bus.
         """
+        self._pellet_held = True
         self._estop_latched = True
         self.lease.stop()
         self._duties = [0] * len(self._duties)  # one assignment, so it needs no lock
@@ -440,6 +461,7 @@ class IoModuleControl:
         taken, as ``release_estop`` does. A non-zero decided before the stop can then still reach the
         board after the release. Its output is due off now, and the supervisor sends that behind it.
         """
+        self._pellet_held = False
         if self._estop_ordered:
             self._start_estop_frames()
             return

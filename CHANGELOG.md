@@ -6,6 +6,17 @@ All notable changes to reachAQ are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Releasing the IO modules' own ESTOP no longer lifts a pellet stop's hold on them.**
+  `HardwareModel.io_release_estop` sent `ESTOP(0)` to every module and cleared the pellet stop's
+  latch while the pellet was still stopped, so the next power request turned an output on and a
+  module first seen afterwards started unlatched. The release now ends only the host's own ESTOP:
+  a module the pellet stop latched stays latched, refuses non-zero duties (`estop_latched`) and is
+  sent no release frame, and a module first seen while the pellet is stopped starts latched, until
+  the pellet's own release. Bench check 8 now also checks that the next request is refused.
+  IO modules stay off by default. (Audit B13-01.)
+
 ## [4.5.0] - 2026-12-21
 
 ### Added

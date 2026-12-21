@@ -234,20 +234,23 @@ class IoModuleBank:
     def release_estop_all(self) -> bool:
         """Tell every module it may accept a non-zero duty again. This turns nothing on. Whether it is
         done: no module is left latched (a frame that could not go leaves its latch), or, with none seen,
-        the frame to each address went."""
+        the frame to each address went.
+
+        It ends only the host's own stop. A pellet stop in force keeps its hold: a module it latched
+        stays latched, no frame goes while none is seen, and ``broadcast_estop`` stays set, so that a module
+        first seen later starts latched. Only the pellet's release (``note_pellet_release``) ends that, and
+        a latch the pellet holds does not count against done."""
         boards = self.boards()
         sent = True
-        if not boards:
+        if not boards and not self.broadcast_estop.is_set():
             sent = self._estop_every_address(False)
         for board in boards:
             try:
                 board.control.release_estop()
             except Exception:  # the other modules must not depend on this one
                 logger.exception("IO module %d: could not release its ESTOP", board.address)
-        done = sent and not any(board.control.estop_latched for board in boards)
-        if done:
-            self.broadcast_estop.clear()
-        return done
+        return sent and not any(board.control.estop_latched and not board.control.pellet_held
+                                for board in boards)
 
     def follow_pellet_stop(self, reason: str) -> None:
         """The pellet was just stopped, with STOP or ESTOP: stop every module as well. Each is sent its own

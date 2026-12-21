@@ -738,6 +738,32 @@ def test_release_acts_on_every_module_and_turns_nothing_on(hardware):
     assert not hardware.io_outputs(10).estop_latched
 
 
+def test_release_during_a_pellet_stop_ends_the_hosts_estop_and_keeps_the_pellets(hardware):
+    # B13-01: the pellet stop's hold on the modules is the pellet's, and outlives io_release_estop.
+    device = hardware._can_device
+    device.io_modules.broadcast_estop = hardware._io_broadcast_estop
+    hardware.io_estop("operator")
+    device.io_modules.follow_pellet_stop("operator STOP")
+    _estop_frames_done()
+    device.jc.EStop.reset_mock()
+
+    hardware.io_release_estop()
+
+    control = hardware.io_outputs(8)
+    assert control.estop_latched and not control.estop_ordered
+    assert hardware._io_broadcast_estop.is_set()
+    assert not hardware._io_estop_latched  # the host's own is over
+    device.jc.EStop.assert_not_called()
+    control.set_commands_allowed(True, "test")
+    assert control.set_power("PWR1", 5000, max_on_s=5.0).result(timeout=0).refusal == "estop_latched"
+    device.io_modules.board(9)
+    assert hardware.io_outputs(9).estop_latched and not hardware.io_outputs(9).estop_ordered
+
+    device.io_modules.note_pellet_release()
+    assert not hardware.io_outputs(8).estop_latched and not hardware.io_outputs(9).estop_latched
+    _estop_frames_done()
+
+
 def test_release_with_no_module_seen_goes_to_each_module_address_and_never_to_the_pellet(hardware):
     hardware._can_device = _Device()
     hardware.io_estop("operator")

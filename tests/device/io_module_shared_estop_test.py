@@ -288,6 +288,59 @@ def test_a_module_the_host_stopped_stays_stopped_through_a_pellet_release():
     assert not control.estop_latched
 
 
+def test_the_hosts_release_does_not_lift_a_pellet_stop_still_in_force():
+    # B13-01: the module's latch is the pellet's, so only the pellet's release takes it off.
+    rig = _rig()
+    control = _module(rig)
+    _turned_on(rig, control)
+    rig.device.estop("operator STOP")
+    _frames_done()
+    rig.sent.clear()
+
+    assert rig.bank.release_estop_all() is True  # nothing of the host's own is left to release
+
+    assert control.estop_latched
+    assert rig.bank.broadcast_estop.is_set()
+    assert _estops(rig) == []  # no ESTOP(0): the board stays in ESTOP with the pellet
+    assert control.set_power("PWR1", 5000, max_on_s=5.0).result(timeout=0).refusal == "estop_latched"
+    assert rig.bank.board(9).control.estop_latched  # first seen now, still under the pellet's stop
+    assert _non_zero(rig) == []
+
+    _released(rig)
+    _frames_done()
+    assert not control.estop_latched and not rig.bank.board(9).control.estop_latched
+
+
+def test_the_hosts_release_during_a_pellet_stop_leaves_the_pellets_release_to_end_it():
+    rig = _rig()
+    control = _module(rig)
+    control.estop("operator")
+    rig.device.estop("operator STOP")
+    _frames_done()
+    rig.sent.clear()
+
+    rig.bank.release_estop_all()
+
+    assert control.estop_latched and not control.estop_ordered
+    assert _estops(rig) == []
+    _released(rig)
+    _frames_done()
+    assert not control.estop_latched
+    assert _estops(rig) == [(BROADCAST_ADDRESS, 0)]  # the pellet's own, and no host ESTOP sent again
+
+
+def test_the_hosts_release_with_no_module_seen_sends_nothing_while_the_pellet_is_stopped():
+    rig = _rig()
+    rig.device.estop("operator STOP")
+    _frames_done()
+    rig.sent.clear()
+
+    assert rig.bank.release_estop_all() is True
+
+    assert _estops(rig) == []
+    assert rig.bank.broadcast_estop.is_set()
+
+
 def test_a_board_that_says_it_is_in_estop_is_released_by_the_pellets_release():
     # No estop was ordered here, so the board can only have it from a stop the host did not follow.
     rig = _rig()
